@@ -2,8 +2,9 @@
 
 Measurement: every Claude CLI/SDK run reports ``rate_limit_event`` with the
 unified windows (``five_hour`` / ``seven_day``: utilization 0..1 + resetsAt).
-agent-team-chat records the ones its sessions see and, when nothing ran for a
-while, probes with a one-token haiku call (``probe_due``). Samples go to
+agent-team-chat records the ones its sessions see, the workers forward theirs
+(``worker/usage.py``), and only when nothing reported for an hour while the user
+has the app open, a one-token haiku call probes (``probe_due``). Samples go to
 ``<data>/budget/samples.jsonl``.
 
 Policy (``evaluate``) — may *autonomous* work start now (scouts, autopilot
@@ -44,7 +45,11 @@ from . import projects
 
 WEEK_S = 7 * 24 * 3600
 SAMPLE_STALE_S = 3 * 3600
-PROBE_EVERY_S = 30 * 60
+# The probe is a paid haiku call: only when the user has the app open and no
+# run (chat, task, scout) reported usage for an hour (user 2026-11-27).
+PROBE_EVERY_S = 60 * 60
+APP_ACTIVE_S = 10 * 60
+_app_touched = 0.0
 _lock = threading.Lock()
 
 
@@ -179,8 +184,32 @@ def spend(now: Optional[float] = None) -> tuple[float, float]:
     return round(day, 2), round(week, 2)
 
 
+def touch_app_active() -> None:
+    """The user used the web app (called per request, written at most once a minute)."""
+    global _app_touched
+    now = time.time()
+    if now - _app_touched < 60:
+        return
+    _app_touched = now
+    try:
+        d = budget_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "app_active").touch()
+    except OSError:
+        pass
+
+
+def app_active(now: Optional[float] = None) -> bool:
+    try:
+        return (now or time.time()) - (budget_dir() / "app_active").stat().st_mtime < APP_ACTIVE_S
+    except OSError:
+        return False
+
+
 def probe_due(now: Optional[float] = None) -> bool:
-    if usd_mode():
+    """Probe only while the user is in the app and nothing reported usage for
+    PROBE_EVERY_S — chats, tasks and scouts report it for free."""
+    if usd_mode() or not app_active(now):
         return False
     s = latest()
     return s is None or (now or time.time()) - s.get("ts", 0) >= PROBE_EVERY_S

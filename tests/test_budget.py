@@ -102,3 +102,42 @@ def test_user_activity_pauses_scouts_not_approved_tasks(monkeypatch):
     monkeypatch.setattr(budget.Config, "load", classmethod(lambda cls: budget.Config()))
     assert budget.decision().reason == "du arbeitest gerade selbst"
     assert budget.decision(for_tasks=True).allowed
+
+
+def test_probe_only_while_the_user_is_in_the_app_and_data_is_an_hour_old(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(budget, "_app_touched", 0.0)
+    assert not budget.probe_due()                          # no samples, but app not open
+    budget.touch_app_active()
+    assert budget.app_active() and budget.probe_due()      # app open, nothing measured yet
+    raw = {"unifiedWindows": {"seven_day": {"utilization": 0.2, "resetsAt": 2}}}
+    budget.record(raw, "test")
+    now = time.time()
+    assert not budget.probe_due(now + 30 * 60)             # fresh enough
+    assert not budget.probe_due(now + 2 * 3600)            # stale, but the app is no longer open
+    (tmp_path / "budget" / "app_active").touch()
+    import os
+    os.utime(tmp_path / "budget" / "app_active", (now + 2 * 3600, now + 2 * 3600))
+    assert budget.probe_due(now + 2 * 3600 + 60)
+
+
+def test_worker_usage_samples(tmp_path, monkeypatch):
+    from agent_team.worker import usage
+    line = ('{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":'
+            '{"five_hour":{"utilization":0.5,"resetsAt":1}}}}')
+    raw = "\n".join(['{"type":"assistant"}', line.replace("0.5", "0.4"), line, "not json"])
+    assert usage.last_info(raw)["unifiedWindows"]["five_hour"]["utilization"] == 0.5
+    sent = []
+
+    class Resp:
+        def close(self):
+            pass
+
+    monkeypatch.setenv("TASKS_API_URL", "http://web.invalid/p/demo")
+    monkeypatch.setattr(usage.urllib.request, "urlopen", lambda req, timeout: sent.append(req) or Resp())
+    monkeypatch.setattr(usage, "_last", 0.0)
+    assert usage.forward({"x": 1}, "task-1")
+    assert not usage.forward({"x": 1}, "task-1")           # throttled
+    assert usage.forward({"x": 1}, "scout", force=True)
+    assert not usage.forward(None, "scout", force=True)
+    assert sent[0].full_url == "http://web.invalid/p/demo/api/budget/sample"

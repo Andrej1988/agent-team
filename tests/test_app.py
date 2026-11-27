@@ -132,3 +132,16 @@ def test_version_endpoint_hashes_index(monkeypatch, tmp_path):
     (tmp_path / "index.html").write_text("<script src=/assets/index-def.js>")
     b = c.get("/api/version").json()["build"]
     assert a and b and a != b
+
+
+def test_worker_usage_sample_is_recorded(monkeypatch, demo_project, tmp_path):
+    import agent_team.app as mod
+    from agent_team import budget, projects
+    c = _client(monkeypatch, configured=True)
+    monkeypatch.setattr(mod, "_internal_client", lambda r: True)
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    info = {"unifiedWindows": {"five_hour": {"utilization": 0.3, "resetsAt": 1}}}
+    r = c.post("/p/demo/api/budget/sample", json={"info": info, "source": "Task-7!"})
+    assert r.status_code == 200 and r.json() == {"recorded": True}
+    assert budget.latest()["source"] == "demo:task-7"
+    assert c.post("/p/demo/api/budget/sample", json={"info": "x"}).json() == {"recorded": False}

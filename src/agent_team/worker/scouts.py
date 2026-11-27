@@ -46,7 +46,7 @@ from typing import Any, Optional
 import tasks_api
 
 from .. import budget, decisions, guard
-from . import pipeline
+from . import pipeline, usage
 
 log = logging.getLogger("tasks-worker")
 
@@ -289,7 +289,9 @@ async def _run_agent(prompt: str, model: Optional[str], cwd: str,
         raise RuntimeError(f"scout timed out after {RUN_TIMEOUT_S:.0f}s")
     if proc.returncode:
         raise RuntimeError(f"claude exited {proc.returncode}: {err.decode(errors='replace')[-500:]}")
-    return parse_stream(out.decode(errors="replace"))
+    raw = out.decode(errors="replace")
+    usage.forward(usage.last_info(raw), "scout", force=True)
+    return parse_stream(raw)
 
 
 def parse_stream(raw: str) -> tuple[str, dict[str, int]]:

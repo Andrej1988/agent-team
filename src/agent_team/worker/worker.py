@@ -38,12 +38,13 @@ from .. import log_redaction
 from .. import budget, git_identity, guard
 from ..agent_notes import QUIET_NOTE
 from ..chat import claude_login
-from . import evidence, monitor_control, pipeline, scouts, suites, task_containers, test_gate, workspace
+from . import evidence, monitor_control, pipeline, scouts, suites, task_containers, test_gate, usage, workspace
 
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    RateLimitEvent,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -583,6 +584,10 @@ async def _run_agent_session(
             parts_before = len(final_text_parts)
             turns = None
             async for msg in client.receive_response():
+                if isinstance(msg, RateLimitEvent):
+                    raw = getattr(getattr(msg, "rate_limit_info", None), "raw", None)
+                    await asyncio.to_thread(usage.forward, raw, f"task-{tid}")
+                    continue
                 if isinstance(msg, SystemMessage) and msg.subtype == "init":
                     data = msg.data or {}
                     model = data.get("model")

@@ -231,6 +231,8 @@ async def access_gate(request: Request, call_next):
         if not _loopback(request):
             return PlainTextResponse("forbidden", status_code=403)
         request.state.user = "local"
+        if request.headers.get("x-at-visible") == "1":
+            budget.touch_app_active()
         return await call_next(request)
     if _jwks is None:
         return PlainTextResponse("access not configured", status_code=503)
@@ -238,6 +240,8 @@ async def access_gate(request: Request, call_next):
     if who is None:
         return PlainTextResponse("forbidden", status_code=403)
     request.state.user = who
+    if request.headers.get("x-at-visible") == "1":   # the user is looking at the app
+        budget.touch_app_active()
     return await call_next(request)
 
 
@@ -486,6 +490,17 @@ def watchdog_dismiss(project: str, key: str, request: Request) -> dict:
 def project_budget(project: str) -> dict:
     """For autonomous jobs on the internal network (scouts): may I run?"""
     return budget.decision().as_dict()
+
+
+@app.post("/p/{project}/api/budget/sample")
+async def project_budget_sample(project: str, request: Request) -> dict:
+    """A worker run's rate_limit_info (worker/usage.py) — keeps the usage
+    display current while only tasks and scouts work."""
+    body = await request.json()
+    info = (body or {}).get("info")
+    src = re.sub(r"[^a-z0-9:_-]", "", str((body or {}).get("source") or "worker").lower())[:40]
+    sample = budget.record(info if isinstance(info, dict) else {}, f"{project}:{src}")
+    return {"recorded": sample is not None}
 
 
 @app.get("/api/inbox")

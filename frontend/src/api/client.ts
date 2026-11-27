@@ -20,8 +20,13 @@ const P = () => {
   return `/p/${project}`
 }
 
+// The usage probe (a paid haiku call) only runs while the user is looking at
+// the app — background polling of a hidden tab does not count.
+const seen = (): Record<string, string> =>
+  typeof document !== 'undefined' && document.visibilityState === 'visible' ? { 'X-AT-Visible': '1' } : {}
+
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path, { credentials: 'same-origin' })
+  const res = await fetch(path, { credentials: 'same-origin', headers: seen() })
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
   return res.json()
 }
@@ -30,7 +35,7 @@ async function send<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body !== undefined ? { 'Content-Type': 'application/json', ...seen() } : seen(),
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   if (!res.ok) {
