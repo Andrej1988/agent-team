@@ -172,6 +172,17 @@ def test_closed_task_drops_branch(system):
     assert workspace.task_ids(system) == []
 
 
+def test_folder_without_worktrees_is_not_a_task(system):
+    """Files a container wrote as root survive the cleanup; the leftover
+    folder must not be swept (and its task number "cleaned") every round."""
+    workspace.ensure(system, 13, ["swing"])
+    assert workspace.task_ids(system) == [13]
+    workspace.cleanup(system, 13)
+    (system.ws(13) / "swing" / "logs").mkdir(parents=True)   # what root left behind
+    (system.ws(13) / "swing" / "logs" / "run.log").write_text("x\n")
+    assert workspace.task_ids(system) == []
+
+
 def test_root_repo_project(tmp_path, monkeypatch):
     """Single-repo-like: the root is a repo, sub-repos are ignored in it."""
     monkeypatch.setenv("HOME", str(tmp_path))

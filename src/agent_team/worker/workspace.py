@@ -38,6 +38,7 @@ prefix (e.g. ``agent/``).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -45,6 +46,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+log = logging.getLogger("agent-team")
 
 MAX_DIFF_CHARS = 400_000
 # Never committed from a worktree, whatever .gitignore says.
@@ -428,15 +431,22 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False) -> None:
         _git(main, "worktree", "remove", "--force", str(p), check=False)
         _git(main, "branch", "-D" if drop_branch else "-d", b, check=False)
     shutil.rmtree(lay.ws(task_id), ignore_errors=True)
+    if lay.ws(task_id).exists():
+        log.warning("task %s: workspace folder kept files it could not delete (%s)", task_id, lay.ws(task_id))
     for name in [""] + sub_repos(lay.main_root):
         if _is_repo(_main_repo(lay, name)):
             _git(_main_repo(lay, name), "worktree", "prune", check=False)
 
 
 def task_ids(lay: Layout) -> list[int]:
+    """Tasks that still have a worktree. A folder whose worktrees are gone
+    but which kept files a container wrote as root (caches, logs) is not a
+    workspace any more: the sweep would otherwise "remove" it every round
+    and, with it, try to remove containers named after that task number."""
     if not lay.wt_root.is_dir():
         return []
-    return sorted(int(d.name) for d in lay.wt_root.iterdir() if d.name.isdigit())
+    return sorted(int(d.name) for d in lay.wt_root.iterdir()
+                  if d.name.isdigit() and worktrees(lay, int(d.name)))
 
 
 def stage_env(lay: Layout, task_id: int, base: dict) -> dict:
