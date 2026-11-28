@@ -135,6 +135,38 @@ def test_baseline_red_asks_then_repairs_or_stops(system):
     assert action == "stop" and '"blocked"' in out
 
 
+def test_baseline_retry_measures_again_on_todays_live_branch(system):
+    """Red starting point, then the live branch gets repaired: "retry" runs
+    the suite again, on the worktree caught up to the live branch."""
+    app = system.main_root / "app"
+    (app / "a.py").write_text("x = 2\n")
+    git(app, "commit", "-qam", "break")
+    workspace.ensure(system, 6, ["app"])
+    assert test_gate.baseline(system, 6, {"repos": ["app"]}, CFG, "")[0] == "ask"
+    (app / "a.py").write_text("x = 1\n")
+    git(app, "commit", "-qam", "repair")
+    assert test_gate.baseline(system, 6, {"repos": ["app"]}, CFG, "") == ("go", "")
+    assert (system.ws(6) / "app" / "a.py").read_text() == "x = 1\n"
+
+
+def test_catch_up_never_moves_a_worktree_with_own_work(system):
+    app = system.main_root / "app"
+    ws = workspace.ensure(system, 7, ["app", "lib"])
+    (ws / "app" / "own.py").write_text("z = 1\n")
+    git(ws / "app", "add", "-A")
+    git(ws / "app", "commit", "-qm", "own")
+    (app / "a.py").write_text("x = 3\n")
+    git(app, "commit", "-qam", "live moved")
+    (system.main_root / "lib" / "b.py").write_text("y = 2\n")
+    git(system.main_root / "lib", "commit", "-qam", "live moved")
+    (ws / "lib" / "dirty.txt").write_text("wip\n")
+    assert workspace.catch_up(system, 7) == []
+    assert (ws / "app" / "a.py").read_text() == "x = 1\n"
+    (ws / "lib" / "dirty.txt").unlink()
+    assert workspace.catch_up(system, 7) == ["lib"]
+    assert (ws / "lib" / "b.py").read_text() == "y = 2\n"
+
+
 def test_end_gate_runs_changed_repos_only(system):
     ws = workspace.ensure(system, 5, ["app", "lib"])
     assert test_gate.end_gate(system, 5, CFG) is None          # nothing changed

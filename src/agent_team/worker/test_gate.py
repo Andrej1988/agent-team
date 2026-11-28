@@ -77,12 +77,19 @@ def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.
     Returns ``("go", note for the prompt)``, ``("ask", stage output with the
     question)`` or ``("stop", stage output, verdict blocked)``."""
     base = read_state(lay, tid).get("suites_baseline")
-    if base is None:
+    # Red, not yet accepted, no answer: the user pressed "retry" — measure
+    # again (the live branch may have been repaired meanwhile), never re-ask
+    # with the old result.
+    rerun = base is not None and not (base.get("ok") or base.get("accepted")) and not answer
+    if base is None or rerun:
         names = {str(r) for r in task.get("repos") or []}
         paths = suite_paths(lay, tid, cfg, names=names) if names else {}
         if not paths:
             save(lay, tid, suites_baseline={"ok": True, "skipped": True})
             return "go", ""
+        # A worktree without own work yet starts from today's live branch
+        # (fixes made there since the task was created count).
+        workspace.catch_up(lay, tid, set(paths))
         results = suites.run_many(cfg, paths, str(tid), env)
         _record(lay, tid, results)
         base = suites.evidence(results)

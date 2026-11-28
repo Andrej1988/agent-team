@@ -224,6 +224,31 @@ def state(lay: Layout, task_id: int) -> dict:
             "pending": any(r.get("ahead") for r in repos.values())}
 
 
+def catch_up(lay: Layout, task_id: int, names: Optional[set[str]] = None) -> list[str]:
+    """Fast-forward worktrees that hold no work of the task yet (nothing
+    committed, nothing changed) to the current live branch, so checks run on
+    today's code instead of the state of the day the task was created.
+    Returns the repos moved; a repo with own work is never touched."""
+    moved = []
+    for name, p in worktrees(lay, task_id):
+        key = name or "."
+        if names is not None and key not in names:
+            continue
+        try:
+            base = live_branch(_main_repo(lay, name))
+            if _ok(p, "merge-base", "--is-ancestor", base, "HEAD"):
+                continue
+            if _git(p, "status", "--porcelain").strip():
+                continue
+            if int(_git(p, "rev-list", "--count", f"{base}..HEAD").strip() or 0):
+                continue   # own commits: the gates and "Übernehmen" rebase those
+            _git(p, "merge", "--ff-only", "--quiet", base)
+            moved.append(key)
+        except GitError:
+            continue
+    return moved
+
+
 def diff(lay: Layout, task_id: int) -> str:
     b = branch(task_id)
     parts = []
