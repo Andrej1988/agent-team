@@ -39,6 +39,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -138,8 +139,36 @@ def _kill(name: str) -> None:
         pass
 
 
+# One suite at a time per worker (tasks' gates and the daily run alike):
+# parallel runs — several tasks checking their starting point at once, each
+# with a big ML suite — filled the shared memory slice, the kernel killed test
+# processes and healthy suites came back red (2026-11-27).
+_RUN_LOCK = threading.Lock()
+
+
+def abnormal(res: "Result") -> bool:
+    """Ended without pytest's final line (killed, OOM, crashed runner) or
+    not with a test verdict (exit 0 = green, 1 = tests failed)."""
+    return not res.ok and (res.code not in (1,) or not _SUMMARY_RE.search(res.summary or ""))
+
+
 def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Result:
-    """Run one suite; never raises."""
+    """Run one suite (serialized per worker); never raises. A run that ended
+    abnormally (``abnormal``) is repeated once — only a test verdict counts."""
+    with _RUN_LOCK:
+        res = _run_once(suite, path, name, env)
+        if abnormal(res) and res.code is not None:   # not after a timeout: that would double it
+            log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
+                        suite.repo, res.code, res.summary[:120])
+            first = res
+            res = _run_once(suite, path, name, env)
+            if abnormal(res):
+                res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
+                            + res.tail)
+        return res
+
+
+def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Result:
     head = ""
     try:
         head = git_head(path)
@@ -170,7 +199,8 @@ def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Resu
 
 def run_many(suites: dict[str, Suite], paths: dict[str, Path], scope: str,
              env: Optional[dict] = None) -> list[Result]:
-    """Run the suites of the given repos one after another (sorted)."""
+    """Run the suites of the given repos one after another (sorted; never two
+    at once in this worker, see ``_RUN_LOCK``)."""
     return [run(suites[r], paths[r], container_name(scope, r), env) for r in sorted(paths) if r in suites]
 
 
@@ -191,6 +221,9 @@ def report(results: list[Result], tail: bool = True) -> str:
         if r.ok:
             continue
         block = f"\n**{r.repo}** — Exit {r.code if r.code is not None else '–'}"
+        if abnormal(r):
+            block += (" — **ohne Testergebnis beendet** (abgebrochen, z. B. Speicher/Zeit) — "
+                      "das ist kein Testfehler, sondern ein Problem der Ausführung")
         if r.failed:
             block += "\n" + "\n".join(f"- {t}" for t in r.failed)
         if tail and r.tail:

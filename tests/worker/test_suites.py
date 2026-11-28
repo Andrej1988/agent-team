@@ -191,3 +191,46 @@ def test_suites_run_after_the_last_implement_stage_only():
     stages.append({"seq": 4, "role": "fixer", "status": "pending"})   # re-plan added a fix
     assert not test_gate.last_implement(stages, 2, impl)
     assert test_gate.last_implement(stages, 4, impl)
+
+
+def test_abnormal_end_is_repeated_once_and_marked(tmp_path):
+    flag = tmp_path / "ran"
+    # first run dies without a verdict (like an OOM kill), the second passes
+    cmd = f"if [ -e {flag} ]; then echo '2 passed in 0.1s'; else touch {flag}; echo '....'; exit 137; fi"
+    res = suites.run(suites.Suite("r", cmd), tmp_path, "n")
+    assert res.ok and res.summary == "2 passed in 0.1s"
+    dead = suites.run(suites.Suite("r", "echo '....'; exit 137"), tmp_path, "n")
+    assert not dead.ok and suites.abnormal(dead) and "zweiter Versuch" in dead.tail
+    assert "ohne Testergebnis" in suites.report([dead])
+    red = suites.Result("r", False, 1, 1.0, "1 failed, 2 passed in 0.1s", ["t::x"])
+    assert not suites.abnormal(red)                   # a real test failure is not repeated
+
+
+def test_suites_never_run_in_parallel(tmp_path):
+    import threading
+    log_file = tmp_path / "log"
+    cmd = f"echo start >> {log_file}; sleep 0.3; echo end >> {log_file}; echo '1 passed in 0.3s'"
+    ts = [threading.Thread(target=suites.run, args=(suites.Suite(f"r{i}", cmd), tmp_path, "n")) for i in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert log_file.read_text().split() == ["start", "end"] * 3
+
+
+def test_worker_functions_do_not_shadow_its_module_imports():
+    """A local named like an imported module makes the whole function see the
+    local (UnboundLocalError) — a `usage = …` broke every task run (2026-11-27)."""
+    import ast
+    src = Path(__file__).resolve().parents[2] / "src" / "agent_team" / "worker" / "worker.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    modules = {a.asname or a.name.split(".")[0] for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))
+               for a in n.names if not (isinstance(n, ast.ImportFrom) and n.module and n.level == 0
+                                        and a.name[:1].isupper())}
+    bad = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in modules:
+                    bad.append(f"{fn.name}: {node.id}")
+    assert not bad, bad
