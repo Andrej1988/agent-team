@@ -170,6 +170,15 @@ Container ein `--memory`, Namen mit `{name}` (beginnt mit `task-`). Repo nur
 lesend einhängen (`:ro`) und Caches abschalten (`-p no:cacheprovider`,
 `PYTHONDONTWRITEBYTECODE=1`), damit der Lauf nichts im Repo hinterlässt.
 
+**Neuer Code braucht Tests** (Ende der letzten Umsetzungs-Stufe, je geändertem
+Repo mit Suite): Code geändert, aber keine Testdatei → `fail` mit
+`TESTS-FEHLEN-<repo>`. Mit `selects_tests: true` (der Befehl reicht
+`$AT_PYTEST_ARGS` an pytest weiter) laufen die neuen Testdateien zusätzlich
+gegen den Stand vor dem Task; sind sie dort grün, gibt es den Befund
+`TESTS-LEER-<repo>` für den Reviewer (bei reinem Refactor richtig). Eine
+Folgeregel `follow_up: {implementation-engineer: {role: test-engineer}}`
+sorgt dafür, dass nach jeder Umsetzung eine Test-Stufe kommt (vor dem Review).
+
 **Speicher passt sich an:** Gibt der Container am Ende seinen Höchstverbrauch
 aus (`echo "AT_MEMORY_PEAK $AT_KEY $(cat /sys/fs/cgroup/memory.peak)"`, Schlüssel
 = Containername ohne `task-<scope>-suite-`), merkt sich der Worker die letzten

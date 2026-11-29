@@ -8,6 +8,7 @@ team.yaml::
           docker run --rm --name {name} --memory 4g -v {repo}:/app:ro -w /app
           backend:latest python -m pytest -q -p no:cacheprovider
         timeout_min: 15             # default 20
+        selects_tests: true         # the command passes $AT_PYTEST_ARGS to pytest
     test_suites_live:               # daily run on the live checkout
       hour: 3                       # local time, default 3
       channel: myproject-tests      # where a red suite is reported
@@ -78,6 +79,9 @@ class Suite:
     repo: str
     run: str
     timeout_s: int = DEFAULT_TIMEOUT_MIN * 60
+    # The command passes $AT_PYTEST_ARGS to pytest (selected test files
+    # only): needed for the "new tests fail without the change" check.
+    selects: bool = False
 
 
 @dataclass
@@ -112,7 +116,7 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
         cmd = " ".join(str(spec["run"]).split())
         if team_dir is not None:
             cmd = cmd.replace("{team}", shlex.quote(str(team_dir)))
-        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60))
+        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")))
     return out
 
 

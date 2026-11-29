@@ -858,6 +858,13 @@ def test_pipeline_summary_keeps_full_stage_summaries(db):
     assert out.endswith(long)
 
 
+def test_missing_follow_up_goes_before_the_review(db):
+    out = db._normalise_stages([{"role": "backtest-engineer"}, {"role": "reviewer"}])
+    assert [s["role"] for s in out] == ["backtest-engineer", "backtest-auditor", "reviewer"]
+    out = db._normalise_stages([{"role": "backtest-engineer"}, {"role": "reviewer"}, {"role": "integration-ops"}])
+    assert [s["role"] for s in out] == ["backtest-engineer", "backtest-auditor", "reviewer", "integration-ops"]
+
+
 def test_deploy_planned_before_the_review_moves_after_it(db):
     out = db._normalise_stages([{"role": "implementation-engineer"}, {"role": "integration-ops"},
                                 {"role": "reviewer"}])
@@ -888,6 +895,27 @@ def test_green_or_missing_suites_leave_the_verdict(db):
     db.request_next_stage(t["id"])
     db.complete_stage(t["id"], 1, 1, stage_text("pass"), {"suites": {"ok": True, "repos": {}}})
     assert _stages(db, t["id"])[1]["verdict"] == "pass"
+
+
+def test_new_code_without_test_fails_vacuous_tests_only_note(db):
+    t, _ = make_pipeline(db, ["implementation-engineer", "reviewer"], max_rounds=5)
+    db.request_next_stage(t["id"])
+    ev = {"suites": {"ok": True, "repos": {}, "tests": {
+        "missing": ["demo-app"], "notes": {"demo-app": "Code geändert (a.py), kein Test"},
+        "vacuous": {}}}}
+    db.complete_stage(t["id"], 1, 1, stage_text("pass", "done"), ev)
+    st = _stages(db, t["id"])[1]
+    assert st["verdict"] == "fail" and "ohne Test" in st["summary"]
+    assert any(f["id"] == "TESTS-FEHLEN-demo-app" for f in st["findings"])
+
+    t2, _ = make_pipeline(db, ["implementation-engineer", "reviewer"])
+    db.request_next_stage(t2["id"])
+    ev = {"suites": {"ok": True, "repos": {}, "tests": {
+        "missing": [], "notes": {}, "vacuous": {"demo-app": {"tests": ["tests/test_a.py"], "summary": "2 passed"}}}}}
+    db.complete_stage(t2["id"], 1, 1, stage_text("pass", "done"), ev)
+    st = _stages(db, t2["id"])[1]
+    assert st["verdict"] == "pass"
+    assert any(f["id"] == "TESTS-LEER-demo-app" and f["severity"] == "medium" for f in st["findings"])
 
 
 def test_needs_input_is_not_overridden_by_red_suites(db):

@@ -9,6 +9,8 @@ exact commit was already green. Free of SDK imports (tests/test_test_gate.py).
 from __future__ import annotations
 
 import json
+import re
+import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -130,16 +132,106 @@ def last_implement(stages: list[dict], seq: int, is_implement: Callable[[str], b
                    and is_implement(str(s.get("role") or "")) for s in stages)
 
 
+# What counts as program code and as a test (by path).
+CODE_RE = re.compile(r"\.(py|js|jsx|ts|tsx|mjs|go|rs|java|kt|rb|php|cs|swift)$")
+TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]+$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$"
+                     r"|(^|/)conftest\.py$")
+
+
+def changed_files(lay: workspace.Layout, tid: int, key: str, path: Path) -> list[str]:
+    """Files the task changed in this repo vs the live branch (committed)."""
+    main = workspace._main_repo(lay, "" if key == "." else key)
+    base = workspace.live_branch(main)
+    out = workspace._git(path, "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD")
+    return [f for f in out.splitlines() if f.strip()]
+
+
+def classify(files: list[str]) -> tuple[list[str], list[str]]:
+    """(changed code files, changed test files)."""
+    tests = [f for f in files if TEST_RE.search(f)]
+    code = [f for f in files if CODE_RE.search(f) and f not in tests]
+    return code, tests
+
+
+def red_first(lay: workspace.Layout, tid: int, key: str, path: Path, suite: suites.Suite,
+              test_files: list[str], env: Optional[dict] = None) -> Optional[suites.Result]:
+    """Run the task's new/changed test files against the code before the
+    task (merge base, with only those test files copied in). Green there
+    means they do not test what the task changed. None = not checkable."""
+    tests = [t for t in test_files if t.endswith(".py") and "conftest" not in t]
+    if not suite.selects or not tests:
+        return None
+    main = workspace._main_repo(lay, "" if key == "." else key)
+    base = workspace._git(path, "merge-base", workspace.live_branch(main), "HEAD").strip()
+    tmp = lay.wt_root / f".vorher-{tid}-{suites._SLUG_RE.sub('-', key.lower()).strip('-') or 'root'}"
+    workspace._git(main, "worktree", "remove", "--force", str(tmp), check=False)
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        workspace._git(main, "worktree", "add", "--quiet", "--detach", str(tmp), base)
+        for t in tests:
+            dst = tmp / t
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path / t, dst)
+        name = suites.container_name(str(tid), key) + "-vorher"
+        return suites.run(suites.Suite(key, suite.run, suite.timeout_s, True), tmp, name,
+                          {**(env or {}), "AT_PYTEST_ARGS": " ".join(tests)})
+    finally:
+        workspace._git(main, "worktree", "remove", "--force", str(tmp), check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+        workspace._git(main, "worktree", "prune", check=False)
+
+
+def coverage_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
+                   paths: dict[str, Path], env: Optional[dict] = None) -> dict:
+    """New code needs tests: ``missing`` = repos with changed code and no
+    changed test (hard: the backend turns pass into fail), ``vacuous`` =
+    repos whose new tests are green on the code before the task too (soft:
+    a finding for the reviewer — right for a pure refactor)."""
+    missing, vacuous, notes = [], {}, {}
+    for key, p in sorted(paths.items()):
+        try:
+            code, tests = classify(changed_files(lay, tid, key, p))
+        except workspace.GitError as e:
+            notes[key] = f"Änderungen nicht lesbar: {e}"
+            continue
+        if not code:
+            continue
+        if not tests:
+            missing.append(key)
+            notes[key] = "Code geändert (" + ", ".join(code[:6]) + (" …" if len(code) > 6 else "") + "), kein Test"
+            continue
+        try:
+            res = red_first(lay, tid, key, p, cfg[key], tests, env)
+        except workspace.GitError as e:
+            notes[key] = f"Gegenprobe nicht möglich: {e}"
+            continue
+        if res is not None and res.ok and "passed" in (res.summary or ""):
+            vacuous[key] = {"tests": tests[:10], "summary": res.summary}
+    return {"missing": missing, "vacuous": vacuous, "notes": notes}
+
+
 def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
              env: Optional[dict] = None) -> Optional[dict]:
-    """Run the suites of the repos the task changed; evidence for the
-    backend gate, or None when no changed repo has a suite."""
+    """Run the suites of the repos the task changed and check that new code
+    came with tests; evidence for the backend gate, or None when no changed
+    repo has a suite."""
     paths = suite_paths(lay, tid, cfg, only_changed=True)
     if not paths:
         return None
     results = suites.run_many(cfg, paths, str(tid), env)
     _record(lay, tid, results)
-    return suites.evidence(results)
+    ev = suites.evidence(results)
+    cov = coverage_check(lay, tid, cfg, paths, env)
+    ev["tests"] = cov
+    lines = []
+    for key in cov["missing"]:
+        lines.append(f"❌ {key}: neuer Code ohne Test — {cov['notes'].get(key, '')}")
+    for key, v in cov["vacuous"].items():
+        lines.append(f"⚠️ {key}: die neuen Tests sind auch ohne die Änderung grün ({v['summary']}) — "
+                     "prüfen sie das Neue? (" + ", ".join(v["tests"][:4]) + ")")
+    if lines:
+        ev["report"] = (ev.get("report") or "") + "\n\n" + "\n".join(lines)
+    return ev
 
 
 def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],

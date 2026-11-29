@@ -949,8 +949,15 @@ def _normalise_stages(stages: list[dict]) -> list[dict]:
             elif s["role"] == rule.role:
                 open_trigger = False
         if open_trigger:
+            # Before the closing block (review, deploy …), not after it:
+            # "impl → review" becomes "impl → tests → review".
+            closing = set(agent_roles.FINAL_MAY_FOLLOW) | ({agent_roles.FINAL.role} if agent_roles.FINAL else set())
+            at = len(out)
+            last_trigger = max(i for i, s in enumerate(out) if s["role"] == trigger)
+            while at > last_trigger + 1 and out[at - 1]["role"] in closing:
+                at -= 1
             r = by_id[rule.role]
-            out.append({"role": r.id, "kind": r.kind, "goal": rule.goal, "model": None})
+            out.insert(at, {"role": r.id, "kind": r.kind, "goal": rule.goal, "model": None})
     final = agent_roles.FINAL
     if final is not None:
         # "… → deploy → review" (the planner put the deploy first): the user
@@ -1624,7 +1631,10 @@ def _suite_gate(res, evidence: Optional[dict]) -> None:
     (``worker/test_gate.py``): red turns pass into fail. Stable finding ids
     per repo, so the same repo red twice in a row blocks the task."""
     ev = (evidence or {}).get("suites")
-    if not isinstance(ev, dict) or ev.get("ok") is not False or res.verdict not in ("pass", "fail"):
+    if not isinstance(ev, dict) or res.verdict not in ("pass", "fail"):
+        return
+    _tests_gate(res, ev.get("tests"))
+    if ev.get("ok") is not False:
         return
     red = [(str(k), v) for k, v in (ev.get("repos") or {}).items() if isinstance(v, dict) and not v.get("ok")]
     res.verdict = "fail"
@@ -1636,6 +1646,34 @@ def _suite_gate(res, evidence: Optional[dict]) -> None:
                      + (" — " + ", ".join(failed) if failed else "")),
         }]
     res.summary = (res.summary + " — Test-Suite rot: " + ", ".join(r for r, _ in red)).strip(" —")
+
+
+def _tests_gate(res, cov: Optional[dict]) -> None:
+    """New code needs tests (``worker/test_gate.coverage_check``): a repo
+    with changed code and no changed test turns pass into fail (stable id,
+    so twice in a row blocks); tests that are green on the code before the
+    task too become a finding for the reviewer, the verdict stays."""
+    if not isinstance(cov, dict):
+        return
+    notes = cov.get("notes") or {}
+    missing = [str(r) for r in cov.get("missing") or []]
+    for repo in missing:
+        res.findings = list(res.findings) + [{
+            "id": f"TESTS-FEHLEN-{repo}", "severity": "high", "resolved": False,
+            "text": (f"{repo}: neuer Code ohne Test ({notes.get(repo, '')}). Jede Verhaltensänderung "
+                     "braucht einen Test, der ohne sie fehlschlägt — reine Doku/Config ausgenommen."),
+        }]
+    if missing:
+        res.verdict = "fail"
+        res.summary = (res.summary + " — neuer Code ohne Test: " + ", ".join(missing)).strip(" —")
+    for repo, v in (cov.get("vacuous") or {}).items():
+        res.findings = list(res.findings) + [{
+            "id": f"TESTS-LEER-{repo}", "severity": "medium", "resolved": False,
+            "text": (f"{repo}: die neuen Tests sind auch auf dem Stand vor dem Task grün "
+                     f"({(v or {}).get('summary', '')}): sie prüfen das Neue vermutlich nicht. "
+                     "Bei einem reinen Refactor ist das richtig — sonst einen Test ergänzen, der ohne "
+                     "die Änderung fehlschlägt. Dateien: " + ", ".join((v or {}).get("tests") or [])),
+        }]
 
 
 def complete_stage(task_id: int, seq: int, attempt: int, output: str,

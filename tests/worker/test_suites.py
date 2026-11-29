@@ -199,6 +199,45 @@ def test_catch_up_never_moves_a_worktree_with_own_work(system):
     assert (ws / "lib" / "b.py").read_text() == "y = 2\n"
 
 
+def test_classify_code_and_tests():
+    code, tests = test_gate.classify(["src/a.py", "tests/test_a.py", "README.md", "web/x.test.ts",
+                                      "pkg/b_test.go", "conftest.py", "config.yaml", "app/main.ts"])
+    assert code == ["src/a.py", "app/main.ts"]
+    assert tests == ["tests/test_a.py", "web/x.test.ts", "pkg/b_test.go", "conftest.py"]
+
+
+# "Tests" of app that can select files: runs the given test scripts (sh), or check.sh.
+SEL = {"app": suites.Suite("app", "cd {repo} && for t in ${AT_PYTEST_ARGS:-check.sh}; do sh $t || "
+                                  "{ echo 'FAILED t::x'; exit 1; }; done; echo '1 passed'", 60, True)}
+
+
+def test_new_code_without_test_is_missing(system):
+    ws = workspace.ensure(system, 20, ["app"])
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    workspace.commit(system, 20, "code only", ENV)
+    ev = test_gate.end_gate(system, 20, SEL)
+    assert ev["tests"]["missing"] == ["app"] and "neuer Code ohne Test" in ev["report"]
+
+
+def test_new_test_green_without_the_change_is_vacuous(system):
+    ws = workspace.ensure(system, 21, ["app"])
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_new.py").write_text("true\n")               # passes anywhere
+    workspace.commit(system, 21, "code + empty test", ENV)
+    ev = test_gate.end_gate(system, 21, SEL)
+    assert ev["tests"]["missing"] == [] and "app" in ev["tests"]["vacuous"]
+
+    ws = workspace.ensure(system, 22, ["app"])
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_new.py").write_text("test -f new.py\n")    # fails before the task
+    workspace.commit(system, 22, "code + real test", ENV)
+    ev = test_gate.end_gate(system, 22, SEL)
+    assert ev["tests"]["missing"] == [] and ev["tests"]["vacuous"] == {}
+    assert not list(system.wt_root.glob(".vorher-*"))                       # temp tree gone
+
+
 def test_end_gate_runs_changed_repos_only(system):
     ws = workspace.ensure(system, 5, ["app", "lib"])
     assert test_gate.end_gate(system, 5, CFG) is None          # nothing changed

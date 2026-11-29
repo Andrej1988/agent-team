@@ -106,7 +106,12 @@ real bots. Edit files in the working tree only:
   without a limit and names any further required flag, e.g.
   `--cgroup-parent`). Run heavy jobs one after another, not in parallel.
 - No deploy, not even paper. List every deploy/recreate step the user must
-  run in `next_hint`."""
+  run in `next_hint`.
+- Every behaviour change ships with a test that fails without it (write the
+  test with the code; a test stage adds edge cases). The worker checks at the
+  end: changed code without a changed test fails the stage, and new tests that
+  are green on the code before the task are flagged. Docs/config-only changes
+  need no test."""
 
 
 _RELEASE_COMMIT_RULES = """### You are the release stage — commit the task's work
