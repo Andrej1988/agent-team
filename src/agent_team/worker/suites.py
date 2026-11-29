@@ -12,6 +12,15 @@ team.yaml::
       hour: 3                       # local time, default 3
       channel: myproject-tests      # where a red suite is reported
 
+Memory: a suite's run reports its container's peak (a line
+``AT_MEMORY_PEAK <key> <bytes>``, key = container name without the
+``task-<scope>-suite-`` prefix); the worker keeps the last peaks per key and
+passes ``AT_SUITE_MEMORY="<key>=<size> …"`` (1.5 × the highest recent peak,
+at least 1 GiB) to the next run, which uses it instead of its configured
+limit. Containers in a shared memory budget then reserve what they need, not
+a generous guess. A run that ends abnormally is repeated with the configured
+limit (``run``).
+
 ``{repo}`` is the repo's absolute host path (shell-quoted), ``{name}`` a
 container name prefix the worker kills on a timeout (``{name}`` and
 ``{name}-…``), ``{team}`` the team folder
@@ -53,6 +62,15 @@ MAX_FAILED = 30
 _FAILED_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)")
 _SUMMARY_RE = re.compile(r"\b\d+ (passed|failed|errors?|error)\b")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_PEAK_RE = re.compile(r"^AT_MEMORY_PEAK (\S+) (\d+)\s*$", re.M)
+
+# Adaptive memory limits (see the module doc). Set by the worker.
+MEMORY_FILE: Optional[Path] = None
+MEM_MIN = 1 << 30
+MEM_MAX = 16 << 30
+MEM_STEP = 256 << 20
+MEM_HEADROOM = 1.5
+PEAKS_KEPT = 5
 
 
 @dataclass(frozen=True)
@@ -156,21 +174,67 @@ def abnormal(res: "Result") -> bool:
 
 def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Result:
     """Run one suite (serialized per worker); never raises. A run that ended
-    abnormally (``abnormal``) is repeated once — only a test verdict counts."""
+    abnormally (``abnormal``) is repeated once, with the configured memory
+    limit instead of the measured one — only a test verdict counts."""
     with _RUN_LOCK:
         res = _run_once(suite, path, name, env)
         if abnormal(res) and res.code is not None:   # not after a timeout: that would double it
             log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
                         suite.repo, res.code, res.summary[:120])
             first = res
-            res = _run_once(suite, path, name, env)
+            res = _run_once(suite, path, name, env, adaptive=False)   # configured limit: maybe it was memory
             if abnormal(res):
                 res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
                             + res.tail)
         return res
 
 
-def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Result:
+def _load_memory() -> dict:
+    try:
+        return json.loads(MEMORY_FILE.read_text(encoding="utf-8")) if MEMORY_FILE else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def memory_for(peaks: list[int]) -> int:
+    """Limit for the next run: headroom over the highest recent peak,
+    rounded up to MEM_STEP, within [MEM_MIN, MEM_MAX]."""
+    need = int(max(peaks) * MEM_HEADROOM)
+    need = -(-need // MEM_STEP) * MEM_STEP
+    return min(max(need, MEM_MIN), MEM_MAX)
+
+
+def memory_plan() -> str:
+    """``AT_SUITE_MEMORY`` value: "<key>=<MiB>m …" for every measured key."""
+    out = []
+    for key, rec in sorted(_load_memory().items()):
+        peaks = [int(p) for p in (rec.get("peaks") or []) if int(p) > 0]
+        if peaks:
+            out.append(f"{key}={memory_for(peaks) >> 20}m")
+    return " ".join(out)
+
+
+def record_peaks(output: str) -> dict[str, int]:
+    """Store the peaks a run reported; returns them."""
+    found = {m.group(1): int(m.group(2)) for m in _PEAK_RE.finditer(output or "") if int(m.group(2)) > 0}
+    if found and MEMORY_FILE:
+        data = _load_memory()
+        for key, peak in found.items():
+            rec = data.setdefault(key, {})
+            rec["peaks"] = ([int(p) for p in rec.get("peaks") or []] + [peak])[-PEAKS_KEPT:]
+            rec["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        try:
+            MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = MEMORY_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            tmp.replace(MEMORY_FILE)
+        except OSError as e:
+            log.warning("suite memory peaks not saved: %s", e)
+    return found
+
+
+def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
+              adaptive: bool = True) -> Result:
     head = ""
     try:
         head = git_head(path)
@@ -179,10 +243,17 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -
     t0 = time.monotonic()
     cmd = command(suite, path, name)
     try:
+        run_env = {**os.environ, **(env or {})}
+        run_env.pop("AT_SUITE_MEMORY", None)
+        plan = memory_plan() if adaptive else ""
+        if plan:
+            run_env["AT_SUITE_MEMORY"] = plan
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
-                           timeout=suite.timeout_s, env={**os.environ, **(env or {})})
+                           timeout=suite.timeout_s, env=run_env)
         out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
         code: Optional[int] = r.returncode
+        record_peaks(out)
+        out = _PEAK_RE.sub("", out)
     except subprocess.TimeoutExpired as e:
         _kill(name)
         raw = e.stdout or b""

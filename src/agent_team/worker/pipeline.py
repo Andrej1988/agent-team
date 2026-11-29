@@ -97,10 +97,14 @@ real bots. Edit files in the working tree only:
 - New throwaway containers for tests are fine: `docker run --rm` with a
   unique `--name task-<id>-...`, no `--restart`, no broker keys / `.env`
   of a live or paper bot, and never a name of an existing service.
-- Give every container a memory limit (`--memory 8g`, more only if needed;
-  the hook refuses `docker run` without one and names any further required
-  flag, e.g. `--cgroup-parent`) and run heavy jobs (backtests
-  over years) one after another, not several in parallel.
+- Give every container a memory limit: `--memory 2g` for tests, scripts and
+  checks; only a job that loads a lot of data (a backtest over years, model
+  training) declares more, up to `16g`. All test containers share one memory
+  budget and a container waits until its declared limit fits, so a generous
+  guess blocks other tasks. Exit code 137 / "Killed" means the limit was too
+  small: run it again with a higher one (the hook refuses `docker run`
+  without a limit and names any further required flag, e.g.
+  `--cgroup-parent`). Run heavy jobs one after another, not in parallel.
 - No deploy, not even paper. List every deploy/recreate step the user must
   run in `next_hint`."""
 

@@ -170,6 +170,15 @@ Container ein `--memory`, Namen mit `{name}` (beginnt mit `task-`). Repo nur
 lesend einhängen (`:ro`) und Caches abschalten (`-p no:cacheprovider`,
 `PYTHONDONTWRITEBYTECODE=1`), damit der Lauf nichts im Repo hinterlässt.
 
+**Speicher passt sich an:** Gibt der Container am Ende seinen Höchstverbrauch
+aus (`echo "AT_MEMORY_PEAK $AT_KEY $(cat /sys/fs/cgroup/memory.peak)"`, Schlüssel
+= Containername ohne `task-<scope>-suite-`), merkt sich der Worker die letzten
+Werte (`<control>/suites/memory.json`) und gibt dem nächsten Lauf
+`AT_SUITE_MEMORY="<schlüssel>=<größe> …"` mit: das 1,5-Fache des höchsten
+jüngsten Werts, mindestens 1 GiB. Der Befehl nimmt diesen Wert statt seines
+festen `--memory` (der feste bleibt die Rückfallgrenze). Endet ein Lauf ohne
+Testergebnis, wiederholt der Worker ihn einmal mit dem festen Wert.
+
 ## Rollen-Datei `roles/<id>.md`
 
 ```markdown

@@ -66,6 +66,38 @@ def test_run_green_red_and_timeout(tmp_path):
     assert "tests/test_a.py::test_b" in suites.report([red])
 
 
+def test_memory_adapts_to_measured_peaks(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "MEMORY_FILE", tmp_path / "memory.json")
+    assert suites.memory_plan() == ""                                   # nothing measured: configured limit
+    G, M = 1 << 30, 1 << 20
+    assert suites.memory_for([100 * M]) == G                            # floor
+    assert suites.memory_for([2 * G]) == 3 * G                          # 1.5 x
+    assert suites.memory_for([40 * G]) == suites.MEM_MAX                # ceiling
+    out = "5 passed in 1s\nAT_MEMORY_PEAK repo-a 2147483648\nAT_MEMORY_PEAK repo-a-sub 104857600\n"
+    assert suites.record_peaks(out) == {"repo-a": 2 * G, "repo-a-sub": 100 * M}
+    assert suites.memory_plan() == "repo-a=3072m repo-a-sub=1024m"
+    for _ in range(suites.PEAKS_KEPT):                                  # the old high peak ages out
+        suites.record_peaks("AT_MEMORY_PEAK repo-a 104857600\n")
+    assert "repo-a=1024m" in suites.memory_plan()
+
+
+def test_run_passes_the_plan_and_hides_the_marker(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "MEMORY_FILE", tmp_path / "memory.json")
+    suites.record_peaks("AT_MEMORY_PEAK r 2147483648\n")
+    cmd = "echo \"plan=$AT_SUITE_MEMORY\"; echo AT_MEMORY_PEAK r 1073741824; echo '3 passed in 0.1s'"
+    res = suites.run(suite("r", cmd), tmp_path, "n")
+    assert res.ok and "plan=r=3072m" in res.tail and "AT_MEMORY_PEAK" not in res.tail
+    assert suites._load_memory()["r"]["peaks"] == [2 << 30, 1 << 30]
+
+
+def test_abnormal_retry_uses_the_configured_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "MEMORY_FILE", tmp_path / "memory.json")
+    suites.record_peaks("AT_MEMORY_PEAK r 104857600\n")
+    cmd = ('if [ -n "$AT_SUITE_MEMORY" ]; then echo Killed; exit 137; fi; echo "1 passed in 0.1s"')
+    res = suites.run(suite("r", cmd), tmp_path, "n")
+    assert res.ok                       # first run "OOM" with the measured limit, retry without it
+
+
 def test_live_due_once_a_day_from_the_hour():
     at = lambda h: time.strptime(f"2026-01-02 {h:02d}", "%Y-%m-%d %H")  # noqa: E731
     assert not suites.live_due({}, 3, at(2))

@@ -318,6 +318,8 @@ HANDS_OFF_ALLOW: tuple[str, ...] = tuple(str(a) for a in TEAM.get("hands_off_all
 WS = workspace.layout(monitor_control.CONTROL_DIR)
 # Test suites the worker runs itself (suites.py): task gates + daily live run.
 SUITES = suites.load(TEAM, TEAM_DIR)
+if monitor_control.CONTROL_DIR:
+    suites.MEMORY_FILE = monitor_control.CONTROL_DIR / "suites" / "memory.json"
 LIVE_SUITES = suites.live_config(TEAM)
 _REPO_LIST = ", ".join(f"`{r}`" for r in sorted(VALID_REPOS)) or "(none configured)"
 _REPO_EXAMPLE = ", ".join(sorted(VALID_REPOS)[:2]) or "repo-a, repo-b"
