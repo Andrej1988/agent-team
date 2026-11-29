@@ -125,7 +125,7 @@ function DeploySection() {
           )}
           {busy.length > 0 && (
             <div className="rounded border border-amber-700 bg-amber-900/30 p-2 text-xs text-amber-200">
-              Gerade aktiv (wird abgebrochen): {busy.map((b) => `${b.label}${b.kind === 'task' ? ' (Task-Stufe)' : ''}`).join(', ')}
+              Gerade aktiv: {busy.map((b) => `${b.label}${b.kind === 'task' ? ' (Task-Stufe)' : ''}`).join(', ')} — der Deploy lässt laufende Stufen erst fertig werden (keine neuen starten, höchstens 90 min), Chat-Antworten bis zu 10 min
             </div>
           )}
           {!running && !confirm && (

@@ -45,7 +45,7 @@ def _read(name: str) -> dict:
 
 async def _busy() -> list[dict]:
     """Chats with a running turn and tasks whose worker is busy — a deploy
-    restarts the chat service and the workers and cuts them off."""
+    restarts them; the deployer lets running stages finish first (drain)."""
     from .chat import web as chat_web
     out: list[dict] = []
     try:
