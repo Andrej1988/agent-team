@@ -1146,6 +1146,8 @@ async def plan_one(task: dict) -> None:
     model = pipeline.orchestrator_model(role, REFINE_MODEL, task.get("plan_model"))
     backend = _backend_for(model)
     prompt = pipeline.build_plan_prompt(task, stages, catalog)
+    if WS and WS.ws(tid).is_dir():
+        workspace.share_memory(WS.ws(tid), Path(CWD))
     opts = ClaudeAgentOptions(
         permission_mode="bypassPermissions",
         hooks=headless_hooks(),
@@ -1247,6 +1249,7 @@ async def stage_one(task: dict, stage: dict) -> None:
             else:
                 await asyncio.to_thread(workspace.ensure, WS, tid, task.get("repos") or [], ISOLATE_REPOS)
                 cwd, env, isolated = str(WS.ws(tid)), workspace.stage_env(WS, tid, identity), True
+                workspace.share_memory(WS.ws(tid), Path(CWD))
         except (workspace.GitError, OSError) as e:
             msg = (f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if role.id in CONFIRM_ROLES
                    else f"Arbeitsordner für den Task nicht angelegt: {e}")

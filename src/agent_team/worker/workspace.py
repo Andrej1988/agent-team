@@ -180,6 +180,45 @@ def ensure(lay: Layout, task_id: int, repos: list[str], only: Optional[frozenset
     return ws
 
 
+def _claude_projects() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+
+def _claude_key(path: Path) -> str:
+    """Claude Code's folder name for a working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def share_memory(path: Path, main: Path) -> bool:
+    """Let an agent working in ``path`` (a task workspace) read and write the
+    project's memory — Claude Code keys it by the working directory, so a
+    stage in ``.task-worktrees/<project>/<id>`` started with an empty one and
+    never saw what the project had learned. Links ``<path>/memory`` to the
+    memory of ``main`` (the live checkout the chat and scouts run in). An
+    existing non-empty memory folder there is left alone. True when linked."""
+    root = _claude_projects()
+    src = root / _claude_key(main) / "memory"
+    dst = root / _claude_key(path) / "memory"
+    if path == main or not src.is_dir():
+        return False
+    try:
+        if dst.is_symlink():
+            if os.readlink(dst) == str(src):
+                return True
+            dst.unlink()
+        elif dst.is_dir():
+            if any(dst.iterdir()):
+                log.warning("task memory %s not empty — not linked to the project memory", dst)
+                return False
+            dst.rmdir()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(src)
+        return True
+    except OSError as e:
+        log.warning("task memory not linked (%s): %s", dst, e)
+        return False
+
+
 def worktrees(lay: Layout, task_id: int) -> list[tuple[str, Path]]:
     """(repo name, path) of the task's worktrees; '' = the project root."""
     ws = lay.ws(task_id)

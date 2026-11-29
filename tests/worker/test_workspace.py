@@ -259,3 +259,23 @@ def test_isolate_repos_only_the_projects_repos(system):
     ws = workspace.ensure(system, 10, ["frontend"], frozenset({"swing", "frontend"}))
     assert (ws / "frontend" / ".git").is_file() and (ws / "swing").is_symlink()   # the app's other repo, to read
     assert {name for name, _ in workspace.worktrees(system, 10)} == {"frontend"}
+
+
+def test_task_workspace_shares_the_project_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cfg"))
+    main, ws = Path("/workspaces/shop"), tmp_path / "wt" / "shop" / "7"
+    src = tmp_path / "cfg" / "projects" / "-workspaces-shop" / "memory"
+    assert workspace.share_memory(ws, main) is False            # project has no memory yet
+    src.mkdir(parents=True)
+    (src / "MEMORY.md").write_text("- note\n")
+    dst = tmp_path / "cfg" / "projects" / workspace._claude_key(ws) / "memory"
+    dst.mkdir(parents=True)                                     # what Claude created, empty
+    assert workspace.share_memory(ws, main) is True
+    assert (dst / "MEMORY.md").read_text() == "- note\n"
+    assert workspace.share_memory(ws, main) is True              # idempotent
+    other = tmp_path / "wt" / "shop" / "8"
+    own = tmp_path / "cfg" / "projects" / workspace._claude_key(other) / "memory"
+    own.mkdir(parents=True)
+    (own / "x.md").write_text("own notes\n")
+    assert workspace.share_memory(other, main) is False          # never overwrites notes
+    assert (own / "x.md").exists()
