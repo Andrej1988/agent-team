@@ -337,3 +337,81 @@ def test_worker_functions_do_not_shadow_its_module_imports():
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in modules:
                     bad.append(f"{fn.name}: {node.id}")
     assert not bad, bad
+
+
+# ---- line coverage -----------------------------------------------------------
+
+def test_coverage_is_asked_for_parsed_per_subdir_and_hidden(tmp_path):
+    cmd = ("echo \"cov=${AT_COVERAGE:-}\"; "
+           "echo 'AT_COVERAGE k1 . {\"a.py\":[[1,[3,4]],[2]]}'; "
+           "echo 'AT_COVERAGE k2 sub {\"b.py\":[[[1,2]],[]],\"./c.py\":[[],[5]]}'; echo '3 passed in 0.1s'")
+    res = suites.run(suite("r", cmd), tmp_path, "n", coverage=True)
+    assert res.ok and "cov=1" in res.tail and "AT_COVERAGE" not in res.tail
+    assert res.coverage == {"a.py": {"run": [1, [3, 4]], "miss": [2]},
+                            "sub/b.py": {"run": [[1, 2]], "miss": []},
+                            "sub/c.py": {"run": [], "miss": [5]}}
+    res = suites.run(suite("r", "echo \"cov=${AT_COVERAGE:-}\"; echo '1 passed'"), tmp_path, "n")
+    assert "cov=\n" in res.tail + "\n" and res.coverage == {}
+
+
+def test_ranges_round_trip():
+    assert suites.to_ranges([5, 1, 2, 3, 9, 10]) == [[1, 3], 5, [9, 10]]
+    assert suites.from_ranges([[1, 3], 5]) == {1, 2, 3, 5}
+    assert suites.ranges_text({7, 8, 9, 12}) == "7-9, 12"
+
+
+def test_diff_coverage_counts_changed_statements_only():
+    cov = {"a.py": {"run": [[1, 4]], "miss": [[5, 6]]}}
+    d = suites.diff_coverage(cov, {"a.py": {2, 5, 6, 20}, "new.py": {1}})   # 20: no statement
+    assert (d["covered"], d["relevant"], d["pct"]) == (1, 3, 33.3)
+    assert d["uncovered"] == {"a.py": "5-6"} and d["unmeasured"] == ["new.py"]
+
+
+def test_diff_min_from_team():
+    assert suites.diff_min({}) == 80.0
+    assert suites.diff_min({"test_coverage": {"diff_min": 0}}) == 0.0
+    assert suites.diff_min({"test_coverage": {"diff_min": "x"}}) == 80.0
+
+
+def test_coverage_history_and_prompt_text(tmp_path):
+    r = suites.Result("app", True, 0, 1.0, "1 passed", coverage={
+        "a.py": {"run": [[1, 3]], "miss": [4]}, "b.py": {"run": [], "miss": [[1, 4]]},
+        "tests/test_a.py": {"run": [[1, 9]], "miss": []}})
+    suites.save_coverage(tmp_path, [r], test_gate.is_test, day="2026-01-01")
+    r.coverage["b.py"] = {"run": [[1, 4]], "miss": []}
+    data = suites.save_coverage(tmp_path, [r], test_gate.is_test, day="2026-01-02")
+    rec = data["app"]
+    assert rec["history"] == [["2026-01-01", 37.5], ["2026-01-02", 87.5]] and rec["pct"] == 87.5
+    assert rec["files"][0][0] == "a.py" and all("tests/" not in f[0] for f in rec["files"])
+    text = suites.coverage_text(suites.load_coverage(tmp_path))
+    assert "app: 87.5 %" in text and "2026-01-01: 37.5 %" in text and "- a.py: 75.0 % of 4" in text
+
+
+# Suite that reports coverage of new.py: line 1 executed, 2-3 not.
+COV = {"app": suites.Suite("app", "cd {repo} && sh check.sh && echo '1 passed'; "
+                                  "[ -n \"$AT_COVERAGE\" ] && echo 'AT_COVERAGE app . "
+                                  "{\"new.py\":[[1],[[2,3]]],\"a.py\":[[1],[]]}'; true")}
+
+
+def test_end_gate_measures_the_changed_lines(system):
+    ws = workspace.ensure(system, 23, ["app"])
+    (ws / "app" / "new.py").write_text("a = 1\nb = 2\nc = 3\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_new.py").write_text("x\n")
+    workspace.commit(system, 23, "code + test", ENV)
+    ev = test_gate.end_gate(system, 23, COV)
+    d = ev["tests"]["diff"]["app"]
+    assert (d["covered"], d["relevant"]) == (1, 3) and d["uncovered"] == {"new.py": "2-3"}
+    assert ev["tests"]["low"] == ["app"] and "1 von 3 geänderten Codezeilen" in ev["report"]
+    assert "new.py: 2-3" in ev["report"]
+    ev = test_gate.end_gate(system, 23, COV, diff_min=0)          # only measured
+    assert ev["tests"]["low"] == [] and "📏 app" in ev["report"]
+
+
+def test_changed_lines_skip_tests_and_deleted_lines(system):
+    ws = workspace.ensure(system, 24, ["app"])
+    (ws / "app" / "a.py").write_text("x = 1\ny = 2\n")
+    (ws / "app" / "test_a.py").write_text("t\n")
+    (ws / "app" / "notes.md").write_text("n\n")
+    workspace.commit(system, 24, "edit", ENV)
+    assert test_gate.changed_lines(system, 24, "app", ws / "app") == {"a.py": {2}}

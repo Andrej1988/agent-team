@@ -321,6 +321,7 @@ SUITES = suites.load(TEAM, TEAM_DIR)
 if monitor_control.CONTROL_DIR:
     suites.MEMORY_FILE = monitor_control.CONTROL_DIR / "suites" / "memory.json"
 LIVE_SUITES = suites.live_config(TEAM)
+COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
 _REPO_LIST = ", ".join(f"`{r}`" for r in sorted(VALID_REPOS)) or "(none configured)"
 _REPO_EXAMPLE = ", ".join(sorted(VALID_REPOS)[:2]) or "repo-a, repo-b"
 
@@ -1362,7 +1363,7 @@ def _stage_suites(tid: int, seq: int, kind: str, role, stage: dict, env: dict) -
     try:
         workspace.commit(WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), env)
         tasks_api.append_event(tid, kind, _event("text", text="🧪 Test-Suiten der geänderten Repos laufen …"))
-        ev = test_gate.end_gate(WS, tid, SUITES, env)
+        ev = test_gate.end_gate(WS, tid, SUITES, env, diff_min=COVERAGE_DIFF_MIN)
     except Exception as e:  # noqa: BLE001 — a gate that cannot run must not pass
         log.exception("[task %s] %s: test suites failed to run", tid, kind)
         ev = {"ok": False, "repos": {"(worker)": {"ok": False, "summary": f"Suiten nicht ausführbar: {e}"}},
@@ -1511,10 +1512,12 @@ def _run_live_suites(before: dict) -> None:
         root = WS.main_root if WS is not None else Path(os.environ.get("WORKER_HOST_ROOT") or CWD)
         paths = {r: (root if r == "." else root / r) for r in SUITES}
         paths = {r: p for r, p in paths.items() if p.is_dir()}
-        results = suites.run_many(SUITES, paths, "live")
+        results = suites.run_many(SUITES, paths, "live", coverage=True)
         suites.save_live_state(control, {
             "day": time.strftime("%Y-%m-%d"), "at": _now_iso(),
-            "repos": {r.repo: {k: v for k, v in r.to_dict().items() if k != "tail"} for r in results}})
+            "repos": {r.repo: {k: v for k, v in r.to_dict().items() if k not in ("tail", "coverage")}
+                      for r in results}})
+        suites.save_coverage(control, results, test_gate.is_test)
         msg = suites.live_message(results, before)
         if msg and LIVE_SUITES["channel"]:
             scouts._notify(_api_url, LIVE_SUITES["channel"], msg[0], msg[1][:3500], "test-suites", msg[2])

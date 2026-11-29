@@ -44,6 +44,7 @@ Where they run:
 from __future__ import annotations
 
 import json
+import posixpath
 import logging
 import os
 import re
@@ -64,6 +65,9 @@ _FAILED_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)")
 _SUMMARY_RE = re.compile(r"\b\d+ (passed|failed|errors?|error)\b")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _PEAK_RE = re.compile(r"^AT_MEMORY_PEAK (\S+) (\d+)\s*$", re.M)
+# Line coverage the run reported (``AT_COVERAGE=1``): "AT_COVERAGE <key> <subdir>
+# <json>", json = {file relative to the subdir: [executed ranges, missing ranges]}.
+_COV_RE = re.compile(r"^AT_COVERAGE (\S+) (\S+) (.*)$", re.M)
 
 # Adaptive memory limits (see the module doc). Set by the worker.
 MEMORY_FILE: Optional[Path] = None
@@ -94,6 +98,8 @@ class Result:
     failed: list[str] = field(default_factory=list)
     tail: str = ""
     head: str = ""
+    # repo-relative file -> {"run": ranges, "miss": ranges}; empty = not measured
+    coverage: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -176,12 +182,15 @@ def abnormal(res: "Result") -> bool:
     return not res.ok and (res.code not in (1,) or not _SUMMARY_RE.search(res.summary or ""))
 
 
-def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None) -> Result:
+def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
+        coverage: bool = False) -> Result:
     """Run one suite (serialized per worker); never raises. A run that ended
     abnormally (``abnormal``) is repeated once, with the configured memory
-    limit instead of the measured one — only a test verdict counts."""
+    limit instead of the measured one and without coverage — only a test
+    verdict counts. ``coverage``: ask the command for line coverage
+    (``AT_COVERAGE=1``; a command that ignores it just reports none)."""
     with _RUN_LOCK:
-        res = _run_once(suite, path, name, env)
+        res = _run_once(suite, path, name, env, coverage=coverage)
         if abnormal(res) and res.code is not None:   # not after a timeout: that would double it
             log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
                         suite.repo, res.code, res.summary[:120])
@@ -238,7 +247,7 @@ def record_peaks(output: str) -> dict[str, int]:
 
 
 def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
-              adaptive: bool = True) -> Result:
+              adaptive: bool = True, coverage: bool = False) -> Result:
     head = ""
     try:
         head = git_head(path)
@@ -249,6 +258,9 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     try:
         run_env = {**os.environ, **(env or {})}
         run_env.pop("AT_SUITE_MEMORY", None)
+        run_env.pop("AT_COVERAGE", None)
+        if coverage:
+            run_env["AT_COVERAGE"] = "1"
         plan = memory_plan() if adaptive else ""
         if plan:
             run_env["AT_SUITE_MEMORY"] = plan
@@ -257,28 +269,202 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
         out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
         code: Optional[int] = r.returncode
         record_peaks(out)
-        out = _PEAK_RE.sub("", out)
+        cov = parse_coverage(out)
+        out = _COV_RE.sub("", _PEAK_RE.sub("", out))
     except subprocess.TimeoutExpired as e:
+        cov = {}
         _kill(name)
         raw = e.stdout or b""
         out = (raw.decode(errors="replace") if isinstance(raw, bytes) else raw)
         out += f"\nZeitüberschreitung nach {suite.timeout_s // 60} min — abgebrochen."
         code = None
     except OSError as e:
-        out, code = f"Suite nicht startbar: {e}", None
+        out, code, cov = f"Suite nicht startbar: {e}", None, {}
     summary, failed = parse(out)
     tail = "\n".join(out.strip().splitlines()[-TAIL_LINES:])
-    res = Result(suite.repo, code == 0, code, round(time.monotonic() - t0, 1), summary, failed, tail, head)
+    res = Result(suite.repo, code == 0, code, round(time.monotonic() - t0, 1), summary, failed, tail, head,
+                 cov)
     log.info("suite %s (%s): %s in %.0fs — %s", suite.repo, path, "green" if res.ok else "RED",
              res.seconds, summary)
     return res
 
 
 def run_many(suites: dict[str, Suite], paths: dict[str, Path], scope: str,
-             env: Optional[dict] = None) -> list[Result]:
+             env: Optional[dict] = None, coverage: bool = False) -> list[Result]:
     """Run the suites of the given repos one after another (sorted; never two
     at once in this worker, see ``_RUN_LOCK``)."""
-    return [run(suites[r], paths[r], container_name(scope, r), env) for r in sorted(paths) if r in suites]
+    return [run(suites[r], paths[r], container_name(scope, r), env, coverage)
+            for r in sorted(paths) if r in suites]
+
+
+# ---- line coverage -----------------------------------------------------------
+
+def to_ranges(lines) -> list:
+    """Sorted line numbers as compact ranges: [1, [3, 7], 9]."""
+    out: list = []
+    for n in sorted(set(int(x) for x in lines)):
+        last = out[-1] if out else None
+        if isinstance(last, list) and last[1] == n - 1:
+            last[1] = n
+        elif isinstance(last, int) and last == n - 1:
+            out[-1] = [last, n]
+        else:
+            out.append(n)
+    return out
+
+
+def from_ranges(ranges) -> set[int]:
+    out: set[int] = set()
+    for r in ranges or []:
+        if isinstance(r, list) and len(r) == 2:
+            out.update(range(int(r[0]), int(r[1]) + 1))
+        else:
+            out.add(int(r))
+    return out
+
+
+def ranges_text(lines) -> str:
+    return ", ".join(f"{r[0]}-{r[1]}" if isinstance(r, list) else str(r) for r in to_ranges(lines))
+
+
+def parse_coverage(output: str) -> dict:
+    """Merge the AT_COVERAGE lines of a run (one per subdir) into
+    repo-relative file -> {"run": ranges, "miss": ranges}."""
+    out: dict = {}
+    for m in _COV_RE.finditer(output or ""):
+        sub = m.group(2).strip("/")
+        try:
+            data = json.loads(m.group(3))
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for f, v in data.items():
+            if not (isinstance(v, list) and len(v) == 2):
+                continue
+            rel = posixpath.normpath(f if sub in ("", ".") else f"{sub}/{f}")
+            old = out.get(rel)
+            run_, miss = from_ranges(v[0]), from_ranges(v[1])
+            if old:   # the same file measured by two subdir runs: executed in either counts
+                run_ |= from_ranges(old["run"])
+                miss = (miss | from_ranges(old["miss"])) - run_
+            out[rel] = {"run": to_ranges(run_), "miss": to_ranges(miss)}
+    return out
+
+
+def diff_coverage(cov: dict, changed: dict[str, set[int]]) -> dict:
+    """How many changed code lines the tests executed. ``changed``: file ->
+    changed line numbers (new side). Only lines that are statements count;
+    a changed file the run did not measure at all counts as not executed."""
+    covered = relevant = 0
+    uncovered: dict[str, str] = {}
+    unmeasured: list[str] = []
+    for f, lines in sorted(changed.items()):
+        rec = cov.get(f)
+        if rec is None:
+            unmeasured.append(f)
+            continue
+        run_, miss = from_ranges(rec["run"]), from_ranges(rec["miss"])
+        rel = lines & (run_ | miss)
+        hit = lines & run_
+        relevant += len(rel)
+        covered += len(hit)
+        if rel - hit:
+            uncovered[f] = ranges_text(rel - hit)
+    pct = round(100.0 * covered / relevant, 1) if relevant else None
+    return {"pct": pct, "covered": covered, "relevant": relevant,
+            "uncovered": uncovered, "unmeasured": unmeasured}
+
+
+def coverage_totals(cov: dict, is_test=None) -> dict:
+    """Repo summary: total pct and the files with the most unexecuted
+    statements (tests themselves excluded via ``is_test``)."""
+    files = []
+    stm = hit = 0
+    for f, rec in cov.items():
+        if is_test and is_test(f):
+            continue
+        r, m = len(from_ranges(rec["run"])), len(from_ranges(rec["miss"]))
+        if r + m == 0:
+            continue
+        stm += r + m
+        hit += r
+        files.append([f, r + m, round(100.0 * r / (r + m), 1)])
+    files.sort(key=lambda x: (-(x[1] - x[1] * x[2] / 100), x[0]))
+    return {"pct": round(100.0 * hit / stm, 1) if stm else None, "statements": stm, "files": files}
+
+
+DIFF_MIN_DEFAULT = 80.0
+
+
+def diff_min(team: dict) -> float:
+    """``test_coverage: {diff_min: 80}`` — share (%) of the changed code lines
+    the tests must execute; below it the reviewer gets a finding. 0 = off."""
+    cfg = team.get("test_coverage") or {}
+    try:
+        return min(max(float(cfg.get("diff_min", DIFF_MIN_DEFAULT)), 0.0), 100.0)
+    except (TypeError, ValueError):
+        return DIFF_MIN_DEFAULT
+
+
+COVERAGE_KEPT_DAYS = 60
+COVERAGE_TOP_FILES = 40
+
+
+def coverage_path(control: Path) -> Path:
+    return control / "suites" / "coverage.json"
+
+
+def load_coverage(control: Path) -> dict:
+    try:
+        return json.loads(coverage_path(control).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_coverage(control: Path, results: list[Result], is_test=None, day: Optional[str] = None) -> dict:
+    """After the daily run: per repo the total, the history and the files
+    with the most unexecuted code (what the test scout reads)."""
+    day = day or time.strftime("%Y-%m-%d")
+    data = load_coverage(control)
+    for r in results:
+        if not r.coverage:
+            continue
+        t = coverage_totals(r.coverage, is_test)
+        if t["pct"] is None:
+            continue
+        rec = data.setdefault(r.repo, {})
+        hist = [h for h in rec.get("history") or [] if h and h[0] != day]
+        rec["history"] = (hist + [[day, t["pct"]]])[-COVERAGE_KEPT_DAYS:]
+        rec.update({"day": day, "pct": t["pct"], "statements": t["statements"],
+                    "files": t["files"][:COVERAGE_TOP_FILES]})
+    p = coverage_path(control)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(p)
+    except OSError as e:
+        log.warning("coverage not saved: %s", e)
+    return data
+
+
+def coverage_text(data: dict, top: int = 12) -> str:
+    """Readable summary for a prompt (scouts with ``coverage: true``)."""
+    if not data:
+        return ""
+    parts = []
+    for repo, rec in sorted(data.items(), key=lambda kv: (kv[1].get("pct") or 0)):
+        hist = rec.get("history") or []
+        trend = ""
+        if len(hist) > 1:
+            old = hist[-8] if len(hist) >= 8 else hist[0]
+            trend = f", {old[0]}: {old[1]} %"
+        parts.append(f"### {repo}: {rec.get('pct')} % of {rec.get('statements')} statements "
+                     f"executed by the suite (measured {rec.get('day')}{trend})")
+        for f, n, pct in (rec.get("files") or [])[:top]:
+            parts.append(f"- {f}: {pct} % of {n}")
+    return "\n".join(parts)
 
 
 def all_green(results: list[Result]) -> bool:

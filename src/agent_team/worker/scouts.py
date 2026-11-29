@@ -18,6 +18,7 @@
         report: true               # optional: the weekly report instead (worker/report.py)
         artifacts: .claude/skills/app-test/laeufe   # optional: where screenshots go (cwd-relative)
         prepare: watchdog-digest.sh  # optional: scouts/<file> builds an input file first
+        coverage: true             # optional: the nightly line coverage per repo in the prompt
         always: true               # optional: run even when the pacer says wait (not when paused)
         post_report: true          # optional: the message above the block goes to the channel as is
 
@@ -46,7 +47,7 @@ from typing import Any, Optional
 import tasks_api
 
 from .. import budget, decisions, guard
-from . import pipeline, usage
+from . import pipeline, suites, usage
 
 log = logging.getLogger("tasks-worker")
 
@@ -355,6 +356,12 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
     if scout.get("post_report"):
         prompt += ("\n\n## Report\nEverything you write above the `# Proposals` block is posted "
                    "to the user's chat as your report, unchanged — write it for them, not for a log.\n")
+    if scout.get("coverage"):
+        cov = suites.coverage_text(suites.load_coverage(control))
+        prompt += ("\n\n## Test coverage (nightly run on the live checkout)\n"
+                   + (cov + "\n\nPer file: share of its statements the whole suite executes, "
+                      "most unexecuted code first. Decide from this where tests matter most."
+                      if cov else "Not measured yet (the nightly run has not reported coverage)."))
     if scout.get("prepare"):
         prepared = await run_prepare(scout, state, team_dir, control, cwd)
         prompt += (f"\n\n## Prepared input\nRead `{prepared}` first — built for this run "

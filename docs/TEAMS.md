@@ -179,6 +179,19 @@ gegen den Stand vor dem Task; sind sie dort grün, gibt es den Befund
 Folgeregel `follow_up: {implementation-engineer: {role: test-engineer}}`
 sorgt dafür, dass nach jeder Umsetzung eine Test-Stufe kommt (vor dem Review).
 
+**Abdeckung messen:** Der Worker setzt bei der Abschluss-Prüfung und beim
+täglichen Live-Lauf `AT_COVERAGE=1`. Ein Befehl, der das unterstützt, misst die
+Zeilenabdeckung (z. B. pytest-cov) und gibt eine Zeile
+`AT_COVERAGE <schlüssel> <unterordner> <json>` aus, json =
+`{datei: [ausgeführte Zeilen, fehlende Zeilen]}` als Bereiche (`[1, [3, 7]]`).
+Bei der Abschluss-Prüfung zählt der Worker, wie viele *geänderte* Codezeilen die
+Suite ausführt; unter `test_coverage: {diff_min: 80}` (Prozent, 0 = nur messen)
+bekommt der Reviewer den Befund `TESTS-ABDECKUNG-<repo>` mit den nicht
+ausgeführten Zeilen (Urteil bleibt). Der Live-Lauf legt je Repo Gesamtwert,
+Verlauf und die Dateien mit dem meisten ungetesteten Code in
+`<control>/suites/coverage.json` ab; ein Scout mit `coverage: true` bekommt das
+in den Prompt und entscheidet danach, wo Tests fehlen.
+
 **Speicher passt sich an:** Gibt der Container am Ende seinen Höchstverbrauch
 aus (`echo "AT_MEMORY_PEAK $AT_KEY $(cat /sys/fs/cgroup/memory.peak)"`, Schlüssel
 = Containername ohne `task-<scope>-suite-`), merkt sich der Worker die letzten

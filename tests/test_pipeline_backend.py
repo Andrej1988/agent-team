@@ -923,3 +923,17 @@ def test_needs_input_is_not_overridden_by_red_suites(db):
     db.request_next_stage(t["id"])
     r = db.complete_stage(t["id"], 1, 1, stage_text("needs_input", questions=["?"]), _red_suites())
     assert r["status"] == "awaiting_input"
+
+
+def test_changed_lines_not_executed_are_a_finding_not_a_fail(db):
+    t, _ = make_pipeline(db, ["implementation-engineer", "reviewer"])
+    db.request_next_stage(t["id"])
+    ev = {"suites": {"ok": True, "repos": {}, "tests": {
+        "missing": [], "notes": {}, "vacuous": {}, "low": ["demo-app"], "diff_min": 80,
+        "diff": {"demo-app": {"pct": 50.0, "covered": 2, "relevant": 4,
+                              "uncovered": {"a.py": "7-8"}, "unmeasured": []}}}}}
+    db.complete_stage(t["id"], 1, 1, stage_text("pass", "done"), ev)
+    st = _stages(db, t["id"])[1]
+    assert st["verdict"] == "pass"
+    f = [f for f in st["findings"] if f["id"] == "TESTS-ABDECKUNG-demo-app"]
+    assert f and f[0]["severity"] == "medium" and "a.py: 7-8" in f[0]["text"] and "2 von 4" in f[0]["text"]

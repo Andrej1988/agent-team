@@ -1652,7 +1652,8 @@ def _tests_gate(res, cov: Optional[dict]) -> None:
     """New code needs tests (``worker/test_gate.coverage_check``): a repo
     with changed code and no changed test turns pass into fail (stable id,
     so twice in a row blocks); tests that are green on the code before the
-    task too become a finding for the reviewer, the verdict stays."""
+    task too become a finding for the reviewer, the verdict stays; so do
+    changed code lines the suite did not execute (below ``diff_min``)."""
     if not isinstance(cov, dict):
         return
     notes = cov.get("notes") or {}
@@ -1673,6 +1674,19 @@ def _tests_gate(res, cov: Optional[dict]) -> None:
                      f"({(v or {}).get('summary', '')}): sie prüfen das Neue vermutlich nicht. "
                      "Bei einem reinen Refactor ist das richtig — sonst einen Test ergänzen, der ohne "
                      "die Änderung fehlschlägt. Dateien: " + ", ".join((v or {}).get("tests") or [])),
+        }]
+    diff, minimum = cov.get("diff") or {}, cov.get("diff_min") or 0
+    for repo in cov.get("low") or []:
+        d = diff.get(repo) or {}
+        where = [f"{f}: {ln}" for f, ln in list((d.get("uncovered") or {}).items())[:8]]
+        where += [f"{f}: gar nicht gemessen" for f in (d.get("unmeasured") or [])[:4]]
+        res.findings = list(res.findings) + [{
+            "id": f"TESTS-ABDECKUNG-{repo}", "severity": "medium", "resolved": False,
+            "text": (f"{repo}: nur {d.get('covered', 0)} von {d.get('relevant', 0)} geänderten Codezeilen "
+                     f"laufen in den Tests ({d.get('pct') if d.get('pct') is not None else '–'} %, "
+                     f"Mindestwert {minimum:g} %). Tests für die nicht ausgeführten Zweige ergänzen "
+                     "oder begründen, warum sie nicht testbar sind. Nicht ausgeführt: "
+                     + ("; ".join(where) or "–")),
         }]
 
 

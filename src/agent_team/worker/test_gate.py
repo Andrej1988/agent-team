@@ -9,12 +9,15 @@ exact commit was already green. Free of SDK imports (tests/test_test_gate.py).
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
 from . import suites, workspace
+
+log = logging.getLogger("tasks-worker")
 
 REPAIR_OPTION = "Mitreparieren – der Task macht weiter und muss am Ende alles grün haben"
 STOP_OPTION = "Anhalten – ich repariere den Ausgangsstand selbst"
@@ -146,6 +149,35 @@ def changed_files(lay: workspace.Layout, tid: int, key: str, path: Path) -> list
     return [f for f in out.splitlines() if f.strip()]
 
 
+def is_test(f: str) -> bool:
+    return bool(TEST_RE.search(f))
+
+
+_HUNK_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+def changed_lines(lay: workspace.Layout, tid: int, key: str, path: Path) -> dict[str, set[int]]:
+    """Code files (no tests) the task changed vs the live branch -> the
+    changed line numbers on the new side."""
+    main = workspace._main_repo(lay, "" if key == "." else key)
+    base = workspace.live_branch(main)
+    out = workspace._git(path, "diff", "-U0", "--no-color", "--diff-filter=AMR", f"{base}...HEAD")
+    res: dict[str, set[int]] = {}
+    cur = None
+    for line in out.splitlines():
+        if line.startswith("+++ "):
+            f = line[4:].strip()
+            f = f[2:] if f.startswith("b/") else f
+            cur = f if f != "/dev/null" and CODE_RE.search(f) and not is_test(f) else None
+            continue
+        m = _HUNK_RE.match(line)
+        if m and cur:
+            start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            if n:
+                res.setdefault(cur, set()).update(range(start, start + n))
+    return res
+
+
 def classify(files: list[str]) -> tuple[list[str], list[str]]:
     """(changed code files, changed test files)."""
     tests = [f for f in files if TEST_RE.search(f)]
@@ -210,18 +242,54 @@ def coverage_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite]
     return {"missing": missing, "vacuous": vacuous, "notes": notes}
 
 
+def diff_check(lay: workspace.Layout, tid: int, results: list[suites.Result],
+               paths: dict[str, Path], minimum: float) -> tuple[dict, list[str]]:
+    """Share of the changed code lines the suite executed, per repo with a
+    measurement; ``low`` = repos below ``minimum`` (0 = only measure)."""
+    diff, low = {}, []
+    for r in results:
+        if not r.coverage or r.repo not in paths:
+            continue
+        try:
+            changed = changed_lines(lay, tid, r.repo, paths[r.repo])
+        except workspace.GitError as e:
+            log.warning("[task %s] changed lines of %s not readable: %s", tid, r.repo, e)
+            continue
+        if not changed:
+            continue
+        d = suites.diff_coverage(r.coverage, changed)
+        if d["pct"] is None and not d["unmeasured"]:
+            continue
+        diff[r.repo] = d
+        if minimum > 0 and (d["pct"] is None or d["pct"] < minimum):
+            low.append(r.repo)
+    return diff, low
+
+
+def _diff_line(key: str, d: dict, minimum: float) -> str:
+    bad = minimum > 0 and (d["pct"] is None or d["pct"] < minimum)
+    head = (f"{'⚠️' if bad else '📏'} {key}: {d['covered']} von {d['relevant']} geänderten Codezeilen "
+            f"laufen in den Tests ({d['pct'] if d['pct'] is not None else '–'} %"
+            + (f", Mindestwert {minimum:g} %" if minimum > 0 else "") + ")")
+    miss = [f"{f}: {ln}" for f, ln in list(d["uncovered"].items())[:8]]
+    miss += [f"{f}: gar nicht gemessen" for f in d["unmeasured"][:4]]
+    return head + ("\n   nicht ausgeführt: " + "; ".join(miss) if miss and bad else "")
+
+
 def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
-             env: Optional[dict] = None) -> Optional[dict]:
-    """Run the suites of the repos the task changed and check that new code
-    came with tests; evidence for the backend gate, or None when no changed
-    repo has a suite."""
+             env: Optional[dict] = None, diff_min: float = suites.DIFF_MIN_DEFAULT) -> Optional[dict]:
+    """Run the suites of the repos the task changed (with line coverage) and
+    check that new code came with tests that execute it; evidence for the
+    backend gate, or None when no changed repo has a suite."""
     paths = suite_paths(lay, tid, cfg, only_changed=True)
     if not paths:
         return None
-    results = suites.run_many(cfg, paths, str(tid), env)
+    results = suites.run_many(cfg, paths, str(tid), env, coverage=True)
     _record(lay, tid, results)
     ev = suites.evidence(results)
     cov = coverage_check(lay, tid, cfg, paths, env)
+    cov["diff"], cov["low"] = diff_check(lay, tid, results, paths, diff_min)
+    cov["diff_min"] = diff_min
     ev["tests"] = cov
     lines = []
     for key in cov["missing"]:
@@ -229,6 +297,8 @@ def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
     for key, v in cov["vacuous"].items():
         lines.append(f"⚠️ {key}: die neuen Tests sind auch ohne die Änderung grün ({v['summary']}) — "
                      "prüfen sie das Neue? (" + ", ".join(v["tests"][:4]) + ")")
+    for key, d in sorted(cov["diff"].items()):
+        lines.append(_diff_line(key, d, diff_min))
     if lines:
         ev["report"] = (ev.get("report") or "") + "\n\n" + "\n".join(lines)
     return ev
