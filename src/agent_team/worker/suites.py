@@ -128,13 +128,15 @@ def parse(output: str) -> tuple[str, list[str]]:
 
 
 def _kill(name: str) -> None:
-    """Stop the suite's containers: ``{name}`` and any ``{name}-…`` (a command
-    may run several, e.g. one per sub-folder with its own image)."""
+    """Stop and remove the suite's containers: ``{name}`` and any ``{name}-…``
+    (a command may run several, e.g. one per sub-folder with its own image).
+    ``-a`` and ``rm -f``: a run cut off between create and start stays
+    "Created" for good otherwise (``--rm`` only acts on a container that ran)."""
     try:
-        r = subprocess.run(["docker", "ps", "-q", "--filter", f"name=^/{name}"],
+        r = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{name}"],
                            capture_output=True, text=True, timeout=60)
         ids = r.stdout.split() if r.returncode == 0 else []
-        subprocess.run(["docker", "kill", *(ids or [name])], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", *(ids or [name])], capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         pass
 
