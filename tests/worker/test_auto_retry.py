@@ -100,3 +100,10 @@ def test_planning_stopped_by_the_login_plans_again(monkeypatch):
                "last_busy_kind": "plan", "updated_at": _iso(t)}]
     assert _run(monkeypatch, FakeApi(failed, [], {}), t + 60) == [(9, "plan")]
     assert _run(monkeypatch, FakeApi(failed, [], {}), t - 60) == []
+
+
+def test_drain_file_signals_a_waiting_deploy(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker.monitor_control, "CONTROL_DIR", tmp_path)
+    assert worker.draining() is False
+    (tmp_path / "drain").touch()
+    assert worker.draining() is True

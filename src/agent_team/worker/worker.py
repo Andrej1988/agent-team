@@ -1851,6 +1851,21 @@ async def _auto_retry(now: float) -> None:
                 break  # without a known reset: one probe at a time
 
 
+def _drain_file() -> Path:
+    return monitor_control.CONTROL_DIR / "drain"
+
+
+def draining() -> bool:
+    """``<control>/drain`` exists: a deploy is waiting. Start nothing new
+    (stages, plans, refines, retries, "Übernehmen", scouts, live suites),
+    let what runs finish — then the restart costs no work. The file belongs
+    to this worker process: a fresh start removes it."""
+    try:
+        return _drain_file().exists()
+    except OSError:
+        return False
+
+
 async def poll_loop() -> None:
     """Main loop. Spawns refines, orchestrator runs and pipeline stages
     (implement stages gated per sub-repo) as background tasks."""
@@ -1885,6 +1900,11 @@ async def poll_loop() -> None:
     global _cli_refresh_last
     _cli_refresh_last = loop.time()
     monitor_control.write_env()
+    try:
+        _drain_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+    was_draining = False
     while not stop.is_set():
         # Reap finished background tasks.
         for t in [t for t in bg if t.done()]:
@@ -1892,6 +1912,18 @@ async def poll_loop() -> None:
             exc = t.exception()
             if exc is not None:
                 log.error("background task crashed: %r", exc)
+
+        drain = draining()
+        if drain != was_draining:
+            log.info("deploy waiting: starting nothing new, %d running" % len(bg) if drain
+                     else "deploy wait lifted: back to normal")
+            was_draining = drain
+        if drain:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=POLL_INTERVAL_S)
+            except asyncio.TimeoutError:
+                pass
+            continue
 
         await _maybe_refresh_clis(loop.time())
         if api_was_up:
