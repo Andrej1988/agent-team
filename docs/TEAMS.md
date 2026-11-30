@@ -192,6 +192,18 @@ Verlauf und die Dateien mit dem meisten ungetesteten Code in
 `<control>/suites/coverage.json` ab; ein Scout mit `coverage: true` bekommt das
 in den Prompt und entscheidet danach, wo Tests fehlen.
 
+**Unnötige Läufe fallen weg:**
+- Ausgangsstand: Steht ein Repo noch auf dem Commit, den der tägliche Live-Lauf
+  (höchstens 30 h alt) grün getestet hat, und hat der Task dort noch nichts
+  geändert, gilt dieses Ergebnis — die Suite läuft nicht noch einmal.
+- Abschluss und „Übernehmen": Hat der Task in einem Repo nur Doku geändert
+  (`.md`, `.txt`, `.rst`) und liest kein Test eine dieser Dateien, wird dessen
+  Suite übersprungen („nur Doku geändert").
+- `code_only_roles: [test-engineer]`: Hat der Task bis zu dieser Stufe weder Code
+  noch Tests geändert, besteht der Worker sie selbst, ohne Agent. Ist sie die
+  letzte Umsetzungs-Stufe, läuft die Abschluss-Prüfung trotzdem (eine
+  Konfigurationsänderung kann eine Suite rot machen).
+
 **Speicher passt sich an:** Gibt der Container am Ende seinen Höchstverbrauch
 aus (`echo "AT_MEMORY_PEAK $AT_KEY $(cat /sys/fs/cgroup/memory.peak)"`, Schlüssel
 = Containername ohne `task-<scope>-suite-`), merkt sich der Worker die letzten

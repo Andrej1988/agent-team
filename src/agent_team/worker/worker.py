@@ -322,6 +322,9 @@ if monitor_control.CONTROL_DIR:
     suites.MEMORY_FILE = monitor_control.CONTROL_DIR / "suites" / "memory.json"
 LIVE_SUITES = suites.live_config(TEAM)
 COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
+# Roles that only run when the task changed code (``code_only_roles: [test-engineer]``):
+# otherwise the worker passes the stage itself, no agent.
+CODE_ONLY_ROLES = {str(r) for r in TEAM.get("code_only_roles") or []}
 _REPO_LIST = ", ".join(f"`{r}`" for r in sorted(VALID_REPOS)) or "(none configured)"
 _REPO_EXAMPLE = ", ".join(sorted(VALID_REPOS)[:2]) or "repo-a, repo-b"
 
@@ -1260,11 +1263,33 @@ async def stage_one(task: dict, stage: dict) -> None:
         if applied:
             await asyncio.to_thread(_notify_task, tid, "⇢ In den Live-Ordner übernommen",
                                     "\n".join(applied) + "\n\nDeployt wird jetzt aus diesem Stand.")
+    if isolated and role.id in CODE_ONLY_ROLES and not answer:
+        try:
+            changed = await asyncio.to_thread(test_gate.code_changed, WS, tid)
+        except Exception:  # noqa: BLE001 — cannot tell: let the stage run
+            log.exception("[task %s] %s: code-change check failed", tid, kind)
+            changed = True
+        if not changed:
+            log.info("[task %s] %s: %s skipped — no code changed", tid, kind, role.id)
+            text = test_gate.stage_output(
+                "pass", f"Übersprungen: der Task hat bisher keinen Code und keine Tests geändert "
+                        f"(nur Doku/Konfiguration) — für {role.label} gibt es nichts zu prüfen.")
+            await _safe_append(tid, kind, _event("text", text="⏭️ Keine Codeänderung — Stufe ohne Agent bestanden."))
+            ev: dict = {}
+            if role.kind == pipeline.KIND_IMPLEMENT and SUITES and await asyncio.to_thread(_last_implement, tid, seq):
+                # still the end gate: config changes can turn a suite red (doc-only repos are skipped there)
+                ev = await asyncio.to_thread(_stage_suites, tid, seq, kind, role, stage, env)
+            try:
+                await asyncio.to_thread(tasks_api.stage_complete, tid, seq, attempt, text, ev)
+            except Exception:  # noqa: BLE001
+                log.exception("[task %s] %s: skip result not saved", tid, kind)
+            return
     if isolated:
         prompt += "\n\n" + workspace.prompt_section(WS, tid)
         if role.kind == pipeline.KIND_IMPLEMENT and SUITES:
             await _safe_append(tid, kind, _event("text", text="🧪 Prüfe den Ausgangsstand (Test-Suiten) …"))
-            action, text = await asyncio.to_thread(test_gate.baseline, WS, tid, task, SUITES, answer, env)
+            live = suites.load_live_state(monitor_control.CONTROL_DIR)
+            action, text = await asyncio.to_thread(test_gate.baseline, WS, tid, task, SUITES, answer, env, live)
             if action != "go":
                 await _safe_append(tid, kind, _event("text", text="🧪 Ausgangsstand rot — Rückfrage an dich."
                                                      if action == "ask" else "🧪 Angehalten (Ausgangsstand rot)."))

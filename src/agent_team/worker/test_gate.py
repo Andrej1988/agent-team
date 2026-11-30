@@ -12,6 +12,8 @@ import json
 import logging
 import re
 import shutil
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -75,9 +77,49 @@ def stage_output(verdict: str, summary: str, questions: Optional[list[str]] = No
     return "# Stage result\n```json\n" + json.dumps(obj, ensure_ascii=False) + "\n```"
 
 
+LIVE_REUSE_S = 30 * 3600
+
+
+def _live_reusable(live: Optional[dict], now: Optional[float] = None) -> dict:
+    """repo -> record of the daily live run, when it is recent enough to
+    stand in for a baseline run (same commit = same result)."""
+    if not live:
+        return {}
+    try:
+        at = datetime.fromisoformat(str(live.get("at"))).timestamp()
+    except (TypeError, ValueError):
+        return {}
+    if (now or time.time()) - at > LIVE_REUSE_S:
+        return {}
+    return {k: v for k, v in (live.get("repos") or {}).items() if isinstance(v, dict)}
+
+
+def _baseline_run(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite], paths: dict[str, Path],
+                  env: Optional[dict], live: Optional[dict]) -> list[suites.Result]:
+    """Suites of the starting point; a repo still on the commit the daily
+    live run found green (and without own work) takes that result."""
+    known = _live_reusable(live)
+    repos = workspace.state(lay, tid)["repos"] if known else {}
+    reused, todo = [], {}
+    for key, p in paths.items():
+        rec, st = known.get(key) or {}, repos.get(key) or {}
+        head = suites.git_head(p) if rec.get("ok") and rec.get("head") else ""
+        if head and head == rec["head"] and not st.get("ahead") and not st.get("dirty"):
+            reused.append(suites.Result(key, True, 0, 0.0,
+                                        f"{rec.get('summary') or 'grün'} (Nachtlauf, gleicher Commit)",
+                                        head=head))
+        else:
+            todo[key] = p
+    if reused:
+        log.info("[task %s] baseline: live run reused for %s", tid, ", ".join(sorted(r.repo for r in reused)))
+    results = reused + (suites.run_many(cfg, todo, str(tid), env) if todo else [])
+    return sorted(results, key=lambda r: r.repo)
+
+
 def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.Suite],
-             answer: str, env: Optional[dict] = None) -> tuple[str, str]:
+             answer: str, env: Optional[dict] = None, live: Optional[dict] = None) -> tuple[str, str]:
     """Check the task's starting point before its first implement stage.
+    ``live``: the daily live run's state (``suites.load_live_state``).
 
     Returns ``("go", note for the prompt)``, ``("ask", stage output with the
     question)`` or ``("stop", stage output, verdict blocked)``."""
@@ -95,7 +137,7 @@ def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.
         # A worktree without own work yet starts from today's live branch
         # (fixes made there since the task was created count).
         workspace.catch_up(lay, tid, set(paths))
-        results = suites.run_many(cfg, paths, str(tid), env)
+        results = _baseline_run(lay, tid, cfg, paths, env, live)
         _record(lay, tid, results)
         base = suites.evidence(results)
         save(lay, tid, suites_baseline=base)
@@ -176,6 +218,56 @@ def changed_lines(lay: workspace.Layout, tid: int, key: str, path: Path) -> dict
             if n:
                 res.setdefault(cur, set()).update(range(start, start + n))
     return res
+
+
+DOC_RE = re.compile(r"\.(md|markdown|txt|rst)$", re.I)
+
+
+def is_doc(f: str) -> bool:
+    return bool(DOC_RE.search(f)) and not is_test(f)
+
+
+def docs_only(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
+    """The task changed only documentation in this repo (committed) and no
+    test reads one of those files — its suite cannot change its verdict."""
+    files = changed_files(lay, tid, key, path)
+    if not files or not all(is_doc(f) for f in files):
+        return False
+    tests = [f for f in workspace._git(path, "ls-files", check=False).splitlines() if is_test(f)]
+    for f in files:
+        name = f.rsplit("/", 1)[-1]
+        for i in range(0, len(tests), 200):
+            hit = workspace._git(path, "grep", "-l", "-F", name, "--", *tests[i:i + 200], check=False)
+            if hit.strip():
+                return False
+    return True
+
+
+def task_changes(lay: workspace.Layout, tid: int) -> dict[str, list[str]]:
+    """Every repo of the task -> files changed vs the live branch, committed
+    or still in the working tree (untracked included)."""
+    out: dict[str, list[str]] = {}
+    for name, p in workspace.worktrees(lay, tid):
+        key = name or "."
+        files = set(changed_files(lay, tid, key, p))
+        for line in workspace._git(p, "status", "--porcelain", "--untracked-files=all", check=False).splitlines():
+            f = line[3:].strip()
+            if " -> " in f:
+                f = f.split(" -> ", 1)[1]
+            if f:
+                files.add(f.strip('"'))
+        if files:
+            out[key] = sorted(files)
+    return out
+
+
+def code_changed(lay: workspace.Layout, tid: int) -> bool:
+    """Did the task change any program code or test so far?"""
+    for files in task_changes(lay, tid).values():
+        code, tests = classify(files)
+        if code or tests:
+            return True
+    return False
 
 
 def classify(files: list[str]) -> tuple[list[str], list[str]]:
@@ -284,9 +376,20 @@ def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
     paths = suite_paths(lay, tid, cfg, only_changed=True)
     if not paths:
         return None
+    docs = sorted(k for k, p in paths.items() if _docs_only_safe(lay, tid, k, p))
+    for k in docs:
+        paths.pop(k)
+    if docs:
+        _record_docs(lay, tid, docs)
+    if not paths:
+        return {"ok": True, "repos": {}, "docs_only": docs,
+                "report": "📄 Nur Doku geändert (" + ", ".join(docs) + ") — Test-Suiten übersprungen."}
     results = suites.run_many(cfg, paths, str(tid), env, coverage=True)
     _record(lay, tid, results)
     ev = suites.evidence(results)
+    if docs:
+        ev["docs_only"] = docs
+        ev["report"] = ev["report"] + "\n📄 Nur Doku geändert, Suite übersprungen: " + ", ".join(docs)
     cov = coverage_check(lay, tid, cfg, paths, env)
     cov["diff"], cov["low"] = diff_check(lay, tid, results, paths, diff_min)
     cov["diff_min"] = diff_min
@@ -304,6 +407,21 @@ def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
     return ev
 
 
+def _docs_only_safe(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
+    try:
+        return docs_only(lay, tid, key, path)
+    except workspace.GitError as e:
+        log.warning("[task %s] docs-only check of %s failed: %s", tid, key, e)
+        return False
+
+
+def _record_docs(lay: workspace.Layout, tid: int, keys: list[str]) -> None:
+    known = dict(read_state(lay, tid).get("suites") or {})
+    for k in keys:
+        known[k] = {"head": "", "ok": True, "docs_only": True}
+    save(lay, tid, suites=known)
+
+
 def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
                 env: Optional[dict] = None,
                 on_run: Optional[Callable[[str], None]] = None) -> Callable[[list[tuple[str, Path]]], None]:
@@ -317,6 +435,8 @@ def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
                 continue
             rec = known.get(key) or {}
             if rec.get("ok") and rec.get("head") and rec.get("head") == suites.git_head(p):
+                continue
+            if _docs_only_safe(lay, tid, key, p):        # after the rebase still only docs
                 continue
             paths[key] = p
         if not paths:

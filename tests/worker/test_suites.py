@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -415,3 +416,62 @@ def test_changed_lines_skip_tests_and_deleted_lines(system):
     (ws / "app" / "notes.md").write_text("n\n")
     workspace.commit(system, 24, "edit", ENV)
     assert test_gate.changed_lines(system, 24, "app", ws / "app") == {"a.py": {2}}
+
+
+# ---- skipping work that cannot change a verdict --------------------------------
+
+# A suite that must not run: it is red and leaves a trace.
+NORUN = {"app": suites.Suite("app", "cd {repo} && touch /tmp/at-norun-$$ && echo 'FAILED t::x' && exit 1")}
+
+
+def _live(head: str, at: str = "", ok: bool = True) -> dict:
+    return {"at": at or datetime.now().astimezone().isoformat(timespec="seconds"),
+            "repos": {"app": {"ok": ok, "head": head, "summary": "7 passed"}}}
+
+
+def test_baseline_takes_the_nightly_result_on_the_same_commit(system):
+    ws = workspace.ensure(system, 30, ["app"])
+    head = suites.git_head(ws / "app")
+    task = {"repos": ["app"]}
+    action, _ = test_gate.baseline(system, 30, task, NORUN, "", live=_live(head))
+    assert action == "go"
+    base = test_gate.read_state(system, 30)["suites_baseline"]
+    assert base["ok"] and "Nachtlauf" in base["repos"]["app"]["summary"]
+
+
+def test_baseline_runs_when_the_nightly_result_does_not_fit(system):
+    ws = workspace.ensure(system, 31, ["app"])
+    head = suites.git_head(ws / "app")
+    task = {"repos": ["app"]}
+    for live in (_live("0" * 40), _live(head, at="2020-01-01T03:00:00+01:00"), _live(head, ok=False)):
+        test_gate.save(system, 31, suites_baseline=None)          # fresh measurement
+        action, _ = test_gate.baseline(system, 31, task, NORUN, "", live=live)
+        assert action == "ask"                     # the (red) suite really ran
+
+
+def test_docs_only_change_skips_the_suite_unless_a_test_reads_it(system):
+    ws = workspace.ensure(system, 32, ["app"])
+    (ws / "app" / "CLAUDE.md").write_text("kurz\n")
+    workspace.commit(system, 32, "docs", ENV)
+    ev = test_gate.end_gate(system, 32, NORUN)
+    assert ev["ok"] is True and ev["docs_only"] == ["app"] and "Nur Doku" in ev["report"]
+    check = test_gate.apply_check(system, 32, NORUN, ENV)
+    check([("app", ws / "app")])                      # Übernehmen: no suite either
+
+    main = system.main_root
+    (main / "app" / "tests").mkdir()
+    (main / "app" / "tests" / "test_docs.py").write_text("open('README.md')\n")
+    git(main / "app", "add", "-A")
+    git(main / "app", "commit", "-qm", "test reads README")
+    ws = workspace.ensure(system, 33, ["app"])
+    (ws / "app" / "README.md").write_text("neu\n")
+    workspace.commit(system, 33, "docs", ENV)
+    assert test_gate.end_gate(system, 33, NORUN)["ok"] is False   # a test reads it: suite ran
+
+
+def test_code_changed_sees_uncommitted_code_but_not_docs(system):
+    ws = workspace.ensure(system, 34, ["app"])
+    (ws / "app" / "notes.md").write_text("x\n")
+    assert test_gate.code_changed(system, 34) is False
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    assert test_gate.code_changed(system, 34) is True
