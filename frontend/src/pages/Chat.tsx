@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   Archive, ArrowLeft, Check, ChevronDown, ChevronRight, CircleHelp, Copy, ImagePlus, Paperclip, Search, Loader2, Quote, RotateCcw, Send,
   Settings2, ShieldAlert, Square, Trash2, TriangleAlert, Wrench, X,
-  Globe,
+  Globe, Repeat,
 } from 'lucide-react'
 import TaskStatusBar from '../components/tasks/TaskStatusBar'
 import { CARD_TASK, cardOutdated, mentionedActions, replanHint, taskMovedOn } from '../components/tasks/cards'
@@ -999,6 +999,23 @@ export default function Chat() {
               <Square size={12} /> Stopp
             </button>
           )}
+          {info?.live?.autopilot?.allowed && !service && (() => {
+            // Autonomous research loop: next round after each turn while the usage budget allows.
+            const ap = info.live.autopilot
+            const toggle = () => api.chat.autopilot(channel, !ap.on).then(loadInfo, (e) => setError(String(e)))
+            return (
+              <button onClick={toggle}
+                title={ap.on
+                  ? `Autopilot läuft (Runde ${ap.rounds})${ap.wait ? ` — wartet: ${ap.wait}` : ''}. Klick stoppt ihn.`
+                  : 'Autopilot: forscht Runde für Runde selbst weiter, bis du stoppst oder das Nutzungsbudget pausiert'}
+                className={ap.on
+                  ? 'flex items-center gap-1 whitespace-nowrap rounded border border-amber-500/70 bg-amber-950/40 px-2 py-1 text-xs text-amber-200'
+                  : 'flex items-center gap-1 whitespace-nowrap rounded border border-slate-600 px-2 py-1 text-xs text-slate-300 hover:text-white'}>
+                <Repeat size={12} className={ap.on && !ap.wait ? 'animate-pulse' : ''} />
+                {ap.on ? `Autopilot · R${ap.rounds}${ap.wait ? ' ⏸' : ''}` : 'Autopilot'}
+              </button>
+            )
+          })()}
           {info?.check_of && (
             // Verdict "löschen": drop the original alert and file this chat away.
             <button onClick={dropCheckedAlert}

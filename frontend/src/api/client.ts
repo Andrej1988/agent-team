@@ -85,6 +85,7 @@ export const api = {
       send<ChatLive>(`/api/chat/${c}/settings`, 'POST', body),
     stop: (c: string) => send<{ stopped: boolean }>(`/api/chat/${c}/stop`, 'POST'),
     reset: (c: string) => send<{ ok: boolean }>(`/api/chat/${c}/reset`, 'POST'),
+    autopilot: (c: string, on: boolean) => send<ChatAutopilot>(`/api/chat/${c}/autopilot`, 'POST', { on }),
     models: () => get<Record<'claude' | 'codex', { models?: CatalogModel[]; error?: string | null }>>('/api/chat-models'),
     // "Mit Agent lesen" on the Idee page: the project's lead reads the link and files an idea.
     idea: (body: { project: string; link: string; text?: string; note?: string }) =>
@@ -275,6 +276,16 @@ export interface ProjectInfo {
 
 // ---- Chat -------------------------------------------------------------------
 
+export interface ChatAutopilot {
+  allowed: boolean
+  on: boolean
+  rounds: number
+  since: number | null
+  holdout_from: string | null
+  wait: string | null
+  journal: string
+}
+
 export interface ChatLive {
   id: string
   project: string
@@ -287,6 +298,7 @@ export interface ChatLive {
   perm: string
   busy: boolean
   session: string | null
+  autopilot?: ChatAutopilot
   defaults: { backend: string; claude_model: string | null; codex_model: string | null; perm: string }
 }
 

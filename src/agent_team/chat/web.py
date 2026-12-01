@@ -307,9 +307,9 @@ async def delete_events(channel: str, request: Request) -> dict:
 @router.post("/api/chat/{channel}/{action}")
 async def command(channel: str, action: str, request: Request) -> Any:
     _channel(channel)
-    if action not in ("message", "settings", "stop", "reset"):
+    if action not in ("message", "settings", "stop", "reset", "autopilot"):
         raise HTTPException(404)
-    body = await request.json() if action in ("message", "settings") else None
+    body = await request.json() if action in ("message", "settings", "autopilot") else None
     return await _forward("POST", f"/channels/{channel}/{action}", body)
 
 

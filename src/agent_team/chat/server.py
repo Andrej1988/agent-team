@@ -52,9 +52,11 @@ async def lifespan(_app: FastAPI):
     log.info("chat service up: %d channel(s): %s", len(runtimes), ", ".join(runtimes))
     prober = asyncio.create_task(_probe_loop())
     reaper = asyncio.create_task(_idle_loop())
+    pilot = asyncio.create_task(_autopilot_loop())
     yield
     prober.cancel()
     reaper.cancel()
+    pilot.cancel()
     for rt in runtimes.values():
         await rt.drop_client(keep_session=True)
 
@@ -172,6 +174,18 @@ async def reset(channel: str) -> dict:
         await rt.stop()
     await rt.reset()
     return {"ok": True}
+
+
+class Autopilot(BaseModel):
+    on: bool
+
+
+@app.post("/channels/{channel}/autopilot")
+def autopilot(channel: str, body: Autopilot) -> dict:
+    try:
+        return _rt(channel).set_autopilot(body.on, "von dir ausgeschaltet")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/channels/{channel}/permission/{req_id}")
@@ -411,6 +425,22 @@ async def _idle_loop() -> None:
                 await rt.retry_after_login(creds)
             except Exception:  # noqa: BLE001 — one channel must not stop the rest
                 log.exception("[%s] idle/login check failed", rt.ch.id)
+
+
+AUTOPILOT_POLL_S = 10.0
+
+
+async def _autopilot_loop() -> None:
+    """Start the next round in every chat whose autopilot is on (runtime.py)."""
+    while True:
+        await asyncio.sleep(AUTOPILOT_POLL_S)
+        for rt in list(runtimes.values()):
+            if not rt.state.autopilot.get("on"):
+                continue
+            try:
+                await rt.autopilot_tick()
+            except Exception:  # noqa: BLE001 — one channel must not stop the rest
+                log.exception("[%s] autopilot tick failed", rt.ch.id)
 
 
 async def _probe_loop() -> None:

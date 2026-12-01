@@ -1,0 +1,134 @@
+"""Chat autopilot: rounds start while the budget allows, stop on markers,
+errors or the stop button; the holdout date is fixed once set."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+runtime = pytest.importorskip("agent_team.chat.runtime")  # needs claude_agent_sdk (chat image)
+
+from agent_team import projects  # noqa: E402
+from agent_team.chat import log as chatlog  # noqa: E402
+
+ALLOW = lambda: SimpleNamespace(allowed=True, reason="im Plan")  # noqa: E731
+BLOCK = lambda: SimpleNamespace(allowed=False, reason="5-h-Fenster über 80 %")  # noqa: E731
+
+
+@pytest.fixture()
+def rt(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    ch = projects.Channel(id="demo-research", project="demo", label="Research", cwd="/tmp")
+    r = runtime.ChannelRuntime(ch, None)
+    r.answers: list[str] = []
+
+    async def fake_turn(prompt):
+        # what _claude_turn would log, then the real bookkeeping of _turn
+        r.prompts.append(prompt)
+        r.log.append("assistant", text=r.answers.pop(0) if r.answers else "Runde erledigt.")
+
+    r.prompts: list[str] = []
+    monkeypatch.setattr(r, "_claude_turn", fake_turn)
+    return r
+
+
+def run_round(rt, decide=ALLOW, now=None):
+    async def go():
+        res = await rt.autopilot_tick(decide, now=now or 1e10)
+        if rt.turn_task:
+            await rt.turn_task
+        return res
+    return asyncio.run(go())
+
+
+def test_on_creates_journal_and_fixes_holdout(rt):
+    info = rt.set_autopilot(True)
+    assert info["on"] and info["holdout_from"]
+    d = rt.autopilot_dir()
+    assert info["holdout_from"] in (d / "JOURNAL.md").read_text()
+    assert (d / "trials.jsonl").exists()
+    held = info["holdout_from"]
+    rt.state.autopilot["holdout_from"] = held
+    rt.set_autopilot(False)
+    assert rt.set_autopilot(True)["holdout_from"] == held  # never moves
+    saved = json.loads(rt.state_path.read_text())["autopilot"]
+    assert saved["on"] and saved["holdout_from"] == held
+
+
+def test_round_runs_with_rules_and_counts(rt):
+    rt.set_autopilot(True)
+    assert run_round(rt) == "round"
+    assert run_round(rt) == "round"
+    assert rt.state.autopilot["rounds"] == 2
+    p = rt.prompts[0]
+    assert "round 1" in p and rt.state.autopilot["holdout_from"] in p and "trials.jsonl" in p
+    notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
+    assert "🔁 Autopilot · Runde 2" in notes
+    # automatic prompts are not shown as user bubbles
+    assert not [e for e in chatlog.read_events(rt.ch.id) if e["type"] == "user"]
+
+
+def test_off_or_busy_or_recent_user_message_waits(rt):
+    assert run_round(rt) is None  # off
+    rt.set_autopilot(True)
+    rt.last_user_msg = 1e10 - 10
+    assert run_round(rt) is None
+    rt.last_user_msg = 0
+    rt.last_turn_end = 1e10 - 5
+    assert run_round(rt) is None
+    assert rt.prompts == []
+
+
+def test_budget_block_pauses_once_then_resumes(rt):
+    rt.set_autopilot(True)
+    assert run_round(rt, BLOCK) == "wait"
+    assert run_round(rt, BLOCK) == "wait"
+    waits = [e for e in chatlog.read_events(rt.ch.id) if "wartet" in str(e.get("text"))]
+    assert len(waits) == 1 and rt.autopilot_info()["wait"]
+    assert run_round(rt, ALLOW) == "round"
+    assert rt.autopilot_info()["wait"] is None and rt.state.autopilot["on"]
+
+
+@pytest.mark.parametrize("marker,title", [
+    ("AUTOPILOT_FOUND: Funding-Spread übersteht den Holdout", "Autopilot: Kandidat gefunden"),
+    ("**AUTOPILOT_STOP:** brauche Zugriff auf Bybit-Historie", "Autopilot wartet auf dich"),
+])
+def test_marker_stops_and_alerts(rt, marker, title):
+    rt.set_autopilot(True)
+    rt.answers = [f"Ergebnis …\n{marker}"]
+    run_round(rt)
+    assert not rt.state.autopilot["on"]
+    alerts = [e for e in chatlog.read_events(rt.ch.id) if e["type"] == "alert"]
+    assert alerts and alerts[-1]["title"] == title and "level" not in alerts[-1]  # important → push
+
+
+def test_repeated_errors_switch_off(rt, monkeypatch):
+    rt.set_autopilot(True)
+
+    async def boom(prompt):
+        raise RuntimeError("kaputt")
+    monkeypatch.setattr(rt, "_claude_turn", boom)
+    for _ in range(runtime.AUTOPILOT_MAX_ERRORS):
+        assert rt.state.autopilot["on"]
+        run_round(rt)
+    assert not rt.state.autopilot["on"]
+    assert any(e["type"] == "alert" for e in chatlog.read_events(rt.ch.id))
+
+
+def test_stop_button_switches_off(rt):
+    rt.set_autopilot(True)
+    asyncio.run(rt.stop())
+    assert not rt.state.autopilot["on"]
+
+
+def test_not_in_lead_or_task_chats(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    for kw in ({"lead": True}, {"task_id": 5}, {"service": True}, {"check_of": "x:1"}):
+        ch = projects.Channel(id="demo-x", project="demo", label="X", cwd="/tmp", **kw)
+        r = runtime.ChannelRuntime(ch, None)
+        assert not r.autopilot_info()["allowed"]
+        with pytest.raises(ValueError):
+            r.set_autopilot(True)

@@ -58,7 +58,7 @@ from ..agent_notes import QUIET_NOTE
 from .. import browser_guard
 from ..log_redaction import redact
 from . import claude_login, scope
-from .log import ChannelLog, channel_dir, open_requests
+from .log import ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
 
 log = logging.getLogger("agent_team.chat")
 
@@ -156,6 +156,64 @@ logins and cookies stay between turns and restarts. Rules:
   only after the user approved exactly that text and place in this chat, in
   their own words. Show the final text first. One approval = one action.
 - Do not read or copy cookies, tokens or saved passwords.
+"""
+
+
+# ---- autopilot (autonomous research loop, docs/AUTOPILOT.md) -----------------
+# The user switches it on per chat; after every finished turn the chat service
+# sends the next round while the usage budget allows (budget.decision with
+# for_tasks=True: week / 5-h limits, not the user-activity pause) until the
+# user stops it or the agent ends it with a marker line.
+AUTOPILOT_HOLDOUT_DAYS = 365       # final test period, locked at the first switch-on
+AUTOPILOT_GAP_S = 20.0             # pause between two rounds
+AUTOPILOT_USER_QUIET_S = 180.0     # after a message the user typed, wait this long
+AUTOPILOT_MAX_ERRORS = 3           # consecutive failed rounds switch it off
+_AP_MARK = re.compile(r"^\W*AUTOPILOT_(FOUND|STOP)\b\W*(.*)$", re.M)
+
+AUTOPILOT_PROMPT = """[Autopilot round {n} — automatic message; the user is not watching live.]
+
+You are running an autonomous research loop: keep searching for a strategy or \
+test with a genuinely positive, robust result. One experiment per round, then \
+end your turn — the next round starts automatically while the usage budget \
+allows. The user stops the loop with a button.
+
+Fixed rules (set by the user; you cannot change or relax them):
+1. Holdout locked: data from {holdout} onward is the final test period. During \
+the search never load, plot, fit, tune, select or evaluate anything on data \
+with timestamps on or after {holdout} — set every backtest's end date before it.
+2. One-shot holdout: only a candidate that passed all search criteria may be \
+run on the holdout — once, unchanged. Before that run write its exact spec and \
+the pass criterion into the journal. The result is final: a failed candidate \
+is not tweaked and run on the holdout again.
+3. Count every trial: append each experiment (failed and aborted ones too) to \
+{trials} as one JSON line (ts, round, hypothesis, data window, variants tried, \
+key metrics, verdict). Judge significance against the total number of trials \
+so far (deflated Sharpe / multiple-testing correction), never the best single \
+run. Fees, funding and slippage always included; no survivorship-biased universes.
+4. Pre-register: write hypothesis and pass/fail criterion into {journal} BEFORE \
+running the experiment.
+5. Research only: no orders, no changes to live or paper bots, no deploys, no \
+task starts. Heavy jobs one at a time, with --memory limits as always.
+6. No repeats: read {journal} and {trials} first. Don't redo an idea already \
+tested unless the journal names a concrete flaw in the earlier test.
+
+Each round: read the journal → pick the most promising untested idea (or \
+continue the running one) → pre-register → run → record → reply to the user in \
+German with 3–5 short lines (what was tested, result, next idea).
+
+To end the loop yourself, put one of these on its own line in your reply:
+- AUTOPILOT_FOUND: <one line> — a candidate passed its one-shot holdout test. \
+Write it up in the journal and propose a task (do not start it).
+- AUTOPILOT_STOP: <reason> — you need the user (a decision, missing access, \
+or the idea space is exhausted).
+"""
+
+JOURNAL_HEAD = """# Autopilot-Journal
+
+Testzeitraum (Holdout) ab **{holdout}** gesperrt — fest seit {since}.
+Jede Runde: Hypothese + Kriterium VOR dem Lauf eintragen, danach das Ergebnis.
+Alle Versuche zusätzlich als JSON-Zeile in trials.jsonl.
+
 """
 
 
@@ -388,6 +446,8 @@ class ChannelState:
     models: dict[str, str] = field(default_factory=dict)       # backend -> model override
     perm: Optional[str] = None
     session_ids: dict[str, str] = field(default_factory=dict)  # backend -> session/thread id
+    # on, since, rounds, holdout_from (fixed once set), wait (budget reason), errors
+    autopilot: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "ChannelState":
@@ -398,6 +458,7 @@ class ChannelState:
         return cls(
             backend=raw.get("backend"), models=dict(raw.get("models") or {}),
             perm=raw.get("perm"), session_ids=dict(raw.get("session_ids") or {}),
+            autopilot=dict(raw.get("autopilot") or {}),
         )
 
     def save(self, path: Path) -> None:
@@ -461,6 +522,9 @@ class ChannelRuntime:
         # once the login is renewed (retry_after_login).
         self.auth_retry: Optional[tuple[str, float]] = None
         self.last_active = time.monotonic()
+        self.last_turn_end = 0.0      # wall time
+        self.last_user_msg = 0.0      # wall time of the last message the user typed
+        self._ap_start_seq: Optional[int] = None  # set while an autopilot round runs
 
     # ---- settings ------------------------------------------------------------
 
@@ -483,6 +547,7 @@ class ChannelRuntime:
             "model_override": self.state.models.get(self.backend), "active_model": self.active_model,
             "perm": self.perm, "busy": self.lock.locked(),
             "session": self.state.session_ids.get(self.backend),
+            "autopilot": self.autopilot_info(),
             "defaults": {"backend": self.ch.backend, "claude_model": self.ch.claude_model,
                          "codex_model": self.ch.codex_model, "perm": self.ch.perm},
         }
@@ -966,6 +1031,7 @@ class ChannelRuntime:
             self.log.append("system", text=note)
         else:
             self.log.append("user", text=text, quote=quote, images=image_paths or None)
+            self.last_user_msg = time.time()
         prompt = text
         if quote:
             prompt = f"[The user is replying to this earlier message:]\n{quote}\n\n[Their reply:]\n{text}"
@@ -1018,8 +1084,12 @@ class ChannelRuntime:
                 self._check_auth(str(e))
             finally:
                 self.last_active = time.monotonic()
+                self.last_turn_end = time.time()
                 self.log.append("busy", busy=False)
                 self.log.append("turn_end")
+                if self._ap_start_seq is not None:
+                    start, self._ap_start_seq = self._ap_start_seq, None
+                    self._autopilot_after(start)
             if self._auth_failed:
                 self._auth_failed = False
                 self.auth_retry = (prompt, time.time())
@@ -1101,6 +1171,8 @@ class ChannelRuntime:
                 break
 
     async def stop(self) -> bool:
+        if self.state.autopilot.get("on"):
+            self.set_autopilot(False, "gestoppt")
         if not self.lock.locked():
             return False
         if self.codex_proc is not None and self.codex_proc.returncode is None:
@@ -1113,6 +1185,106 @@ class ChannelRuntime:
     async def reset(self) -> None:
         await self.drop_client()
         self.log.append("system", text="Sitzung zurückgesetzt — die nächste Nachricht startet eine neue.")
+
+    # ---- autopilot -------------------------------------------------------------
+
+    @property
+    def autopilot_allowed(self) -> bool:
+        """Ordinary agent chats only (not service, lead, task or check chats)."""
+        return not (self.ch.service or self.ch.lead or self.ch.task_id is not None or self.ch.check_of)
+
+    def autopilot_dir(self) -> Path:
+        return channel_dir(self.ch.id) / "autopilot"
+
+    def autopilot_info(self) -> dict:
+        ap = self.state.autopilot
+        return {"allowed": self.autopilot_allowed, "on": bool(ap.get("on")), "rounds": ap.get("rounds", 0),
+                "since": ap.get("since"), "holdout_from": ap.get("holdout_from"), "wait": ap.get("wait"),
+                "journal": str(self.autopilot_dir() / "JOURNAL.md")}
+
+    def set_autopilot(self, on: bool, reason: str = "") -> dict:
+        if on and not self.autopilot_allowed:
+            raise ValueError("Autopilot gibt es nur in normalen Chats")
+        ap = self.state.autopilot
+        if on == bool(ap.get("on")):
+            return self.autopilot_info()
+        if on:
+            from datetime import date, timedelta
+            if not ap.get("holdout_from"):  # locked for good: never moves again
+                ap["holdout_from"] = (date.today() - timedelta(days=AUTOPILOT_HOLDOUT_DAYS)).isoformat()
+            d = self.autopilot_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            journal = d / "JOURNAL.md"
+            if not journal.exists():
+                journal.write_text(JOURNAL_HEAD.format(holdout=ap["holdout_from"],
+                                                       since=time.strftime("%Y-%m-%d")))
+            (d / "trials.jsonl").touch()
+            ap.update(on=True, since=time.time(), rounds=0, wait=None, errors=0)
+            self.log.append("system", text=(
+                f"🔁 Autopilot an — läuft Runde für Runde, bis du stoppst oder das Nutzungsbudget "
+                f"pausiert. Testzeitraum ab {ap['holdout_from']} gesperrt."))
+        else:
+            ap.update(on=False, wait=None)
+            self.log.append("system", text=f"⏹ Autopilot aus{f' ({reason})' if reason else ''} — "
+                                           f"{ap.get('rounds', 0)} Runde(n).")
+        self._save()
+        return self.autopilot_info()
+
+    def autopilot_prompt(self, n: int) -> str:
+        d = self.autopilot_dir()
+        return AUTOPILOT_PROMPT.format(n=n, holdout=self.state.autopilot.get("holdout_from"),
+                                       journal=d / "JOURNAL.md", trials=d / "trials.jsonl")
+
+    async def autopilot_tick(self, decide=None, now: Optional[float] = None) -> Optional[str]:
+        """Start the next round if it is due. Returns what happened (tests)."""
+        ap = self.state.autopilot
+        if not ap.get("on") or self.lock.locked() or self.pending or self.turn_task and not self.turn_task.done():
+            return None
+        now = now or time.time()
+        if now - self.last_turn_end < AUTOPILOT_GAP_S or now - self.last_user_msg < AUTOPILOT_USER_QUIET_S:
+            return None
+        d = (decide or (lambda: budget.decision(for_tasks=True)))()
+        if not d.allowed:
+            if ap.get("wait") != d.reason:
+                ap["wait"] = d.reason
+                self._save()
+                self.log.append("system", text=f"⏸ Autopilot wartet: {d.reason}")
+            return "wait"
+        if ap.get("wait"):
+            ap["wait"] = None
+            self.log.append("system", text="▶ Autopilot geht weiter")
+        ap["rounds"] = n = int(ap.get("rounds", 0)) + 1
+        self._save()
+        self._ap_start_seq = self.log.append("system", text=f"🔁 Autopilot · Runde {n}")["seq"]
+        self.auth_retry = None
+        self.turn_task = asyncio.create_task(self._turn(self.autopilot_prompt(n)), name=f"turn-{self.ch.id}")
+        return "round"
+
+    def _autopilot_after(self, start_seq: int) -> None:
+        """After a round: count failures, honour the agent's end markers."""
+        ap = self.state.autopilot
+        if not ap.get("on"):
+            return
+        evs = [e for e in chatlog_tail(self.ch.id) if e.get("seq", 0) > start_seq]
+        texts = [str(e.get("text") or "") for e in evs if e.get("type") == "assistant"]
+        if any(e.get("type") == "error" for e in evs) and not texts:
+            ap["errors"] = int(ap.get("errors", 0)) + 1
+            if ap["errors"] >= AUTOPILOT_MAX_ERRORS:
+                self.set_autopilot(False, f"{ap['errors']} Runden hintereinander fehlgeschlagen")
+                self.alert("Der Autopilot ist mehrmals hintereinander fehlgeschlagen und hat sich "
+                           "abgeschaltet — Details im Chat.", title="Autopilot gestoppt")
+                return
+        else:
+            ap["errors"] = 0
+        self._save()
+        for text in reversed(texts):
+            m = _AP_MARK.search(text)
+            if m:
+                kind, why = m.group(1), m.group(2).strip() or "—"
+                self.set_autopilot(False, "Kandidat gefunden" if kind == "FOUND" else "Agent braucht dich")
+                self.alert(why, title="Autopilot: Kandidat gefunden" if kind == "FOUND"
+                           else "Autopilot wartet auf dich")
+                return
 
     def alert(self, text: str, title: Optional[str] = None, source: Optional[str] = None,
               level: Optional[str] = None) -> dict:
