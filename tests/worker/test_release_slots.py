@@ -1,4 +1,4 @@
-"""One release (confirm-role stage) per project at a time, and stage slots
+"""Releases (confirm-role stages) only side by side in disjoint repos, and stage slots
 are claimed before the stage coroutine runs."""
 
 from __future__ import annotations
@@ -26,16 +26,23 @@ def _stage(seq, role, kind=pipeline.KIND_IMPLEMENT):
     return {"seq": seq, "role": role, "kind": kind}
 
 
-def test_a_running_release_blocks_releases_of_other_tasks_even_in_other_repos():
+def test_releases_in_disjoint_repos_run_side_by_side_shared_ones_wait():
     assert "integration-ops" in worker.CONFIRM_ROLES
-    a = {"id": 1, "repos": ["shop-app"]}
+    a = {"id": 1, "repos": ["shop-app", "shop-lib"]}
     claimed = worker._claim_stage_slot(a, _stage(3, "integration-ops"))
-    assert worker._release_blocker(2) == 1
-    assert worker._release_blocker(1) is None
-    # disjoint repos would pass the repo gate — only the release lock holds it
-    assert worker._can_acquire_execute({"id": 2, "repos": ["shop-data"]})
+    assert worker._release_blocker(2, frozenset({"shop-data"})) is None       # disjoint: may start
+    assert worker._release_blocker(2, frozenset({"shop-lib", "x"})) == 1     # shared repo: waits
+    assert worker._release_blocker(2, None) == 1                             # no repos named: waits
+    assert worker._release_blocker(1, frozenset({"shop-app"})) is None       # never blocks itself
     worker._release_stage_slot(a, _stage(3, "integration-ops"), *claimed)
-    assert worker._release_blocker(2) is None and not worker._execute_slots
+    assert worker._release_blocker(2, frozenset({"shop-lib"})) is None and not worker._execute_slots
+
+
+def test_a_release_without_repos_holds_every_other_release():
+    a = {"id": 1, "repos": []}
+    worker._claim_stage_slot(a, _stage(3, "integration-ops"))
+    assert worker._release_blocker(2, frozenset({"shop-data"})) == 1
+    assert worker._release_repos({"repos": [".", ""]}) is None
 
 
 def test_slots_are_taken_before_the_stage_coroutine_runs():

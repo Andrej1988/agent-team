@@ -36,6 +36,8 @@ Vorlagen:
    - `follow_up`: Nach Rolle X kommt immer Prüfer Y.
    - `metric_gates`: Zahlen müssen Schwellen erreichen.
    - `confirm_roles`: Diese Stufe startet nur nach Klick des Nutzers.
+     Zwei solche Stufen laufen nur dann gleichzeitig, wenn beide Tasks ihre Repos
+     nennen und keines teilen; sonst wartet die zweite, bis die erste fertig ist.
      Für alles, was nach außen wirkt: Deploy, Veröffentlichen, Versenden.
 4. **Scouts festlegen:** Woher kommen Ideen? Den Lead-Lauf und den
    Wochenbericht gibt es immer. Dazu je nach Datenquelle eigene Scouts: das

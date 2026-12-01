@@ -1585,10 +1585,12 @@ _execute_slots: list[tuple[int, frozenset[str] | None]] = []
 _in_flight_plans: set[int] = set()
 _in_flight_advise: set[tuple[int, int]] = set()   # (task_id, seq)
 _in_flight_stage_tasks: set[int] = set()
-# Release stages (confirm roles) fast-forward the live checkout — including
-# the root repo, which no task lists in its repos — and deploy. One at a
-# time per worker (= per project), whatever repos the tasks name.
-_release_slots: dict[int, int] = {}               # task_id -> seq
+# Release stages (confirm roles) bring the task's repos into the live
+# checkout and deploy. Two releases may run at once only when both name their
+# repos and the sets are disjoint (only those repos are task worktrees; the
+# rest of the workspace links to the live checkout). A task without repos
+# releases alone.
+_release_slots: dict[int, tuple[int, frozenset[str] | None]] = {}   # task_id -> (seq, repos)
 _release_wait_noted: set[tuple[int, int]] = set()  # waits already posted
 
 
@@ -1695,9 +1697,18 @@ async def _run_plan_slot(task: dict) -> None:
         _in_flight_plans.discard(tid)
 
 
-def _release_blocker(tid: int) -> int | None:
-    """Another task whose release stage is in flight, if any."""
-    return next((t for t in _release_slots if t != tid), None)
+def _release_repos(task: dict) -> frozenset[str] | None:
+    repos = frozenset(str(r) for r in task.get("repos") or [] if str(r).strip() not in ("", "."))
+    return repos or None
+
+
+def _release_blocker(tid: int, repos: frozenset[str] | None = None) -> int | None:
+    """Another task whose release stage is in flight and shares a repo with
+    this one (``repos`` None = all repos: waits for any release)."""
+    for other, (_seq, held) in _release_slots.items():
+        if other != tid and (repos is None or held is None or repos & held):
+            return other
+    return None
 
 
 def _claim_stage_slot(task: dict, stage: dict, isolated: bool = False):
@@ -1713,7 +1724,7 @@ def _claim_stage_slot(task: dict, stage: dict, isolated: bool = False):
     else:
         _in_flight_advise.add((tid, seq))
     if stage.get("role") in CONFIRM_ROLES:
-        _release_slots[tid] = seq
+        _release_slots[tid] = (seq, _release_repos(task))
     return slot, implement
 
 
@@ -1727,7 +1738,7 @@ def _release_stage_slot(task: dict, stage: dict, slot, implement: bool) -> None:
             pass
     else:
         _in_flight_advise.discard((tid, seq))
-    if _release_slots.get(tid) == seq:
+    if (_release_slots.get(tid) or (None,))[0] == seq:
         del _release_slots[tid]
     _release_wait_noted.discard((tid, seq))
 
@@ -2026,10 +2037,11 @@ async def poll_loop() -> None:
             if stage is None:
                 continue  # backend flipped it meanwhile; next poll re-checks
             isolated = stage.get("role") not in CONFIRM_ROLES and _uses_workspace(task, stages)
-            if stage.get("role") in CONFIRM_ROLES and (other := _release_blocker(task["id"])) is not None:
+            if stage.get("role") in CONFIRM_ROLES and \
+                    (other := _release_blocker(task["id"], _release_repos(task))) is not None:
                 if (task["id"], int(stage["seq"])) not in _release_wait_noted:
                     bg.add(asyncio.create_task(_note_release_wait(task, stage, other)))
-                continue  # one release per project at a time
+                continue  # a release on a shared repo is running
             if stage.get("kind") == pipeline.KIND_IMPLEMENT:
                 if not _can_acquire_execute(task, isolated):
                     continue  # repo held by another execute/implement stage
