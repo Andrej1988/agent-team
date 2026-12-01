@@ -16,6 +16,44 @@ function hhmm(ts: string): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })
 }
 
+function fullDate(ts: string): string {
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+function dayKey(ts: string): string {
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? '' : d.toDateString()
+}
+
+// Label for the separator shown where the day changes between messages.
+function dayLabel(ts: string): string {
+  const d = new Date(ts)
+  if (Number.isNaN(d.getTime())) return ''
+  const today = new Date()
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
+  if (d.toDateString() === today.toDateString()) return 'Heute'
+  if (d.toDateString() === yesterday.toDateString()) return 'Gestern'
+  return d.toLocaleDateString('de-DE', {
+    weekday: 'short', day: '2-digit', month: '2-digit',
+    ...(d.getFullYear() !== today.getFullYear() ? { year: 'numeric' } : {}),
+  })
+}
+
+function blockTs(b: Block): string {
+  return b.kind === 'tools' ? b.events[0].ts : b.ev.ts
+}
+
+function DaySeparator({ ts }: { ts: string }) {
+  return (
+    <div className="my-3 flex items-center gap-2 text-[11px] text-slate-500">
+      <div className="h-px flex-1 bg-slate-800" />
+      <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5">{dayLabel(ts)}</span>
+      <div className="h-px flex-1 bg-slate-800" />
+    </div>
+  )
+}
+
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024
 
 function fileToDataUrl(f: File): Promise<string> {
@@ -246,7 +284,7 @@ function EventView({ ev, open, channel, onQuote, onDelete, onButton, pressed, do
             <div className="whitespace-pre-wrap break-words">{ev.label ? `▸ ${ev.label}` : ev.text}</div>
             <div className="mt-0.5 flex items-center justify-end gap-2 text-[10px] text-slate-300/60">
               <DeleteButton onClick={del} />
-              {hhmm(ev.ts)}
+              <span title={fullDate(ev.ts)}>{hhmm(ev.ts)}</span>
             </div>
           </div>
         </div>
@@ -260,7 +298,7 @@ function EventView({ ev, open, channel, onQuote, onDelete, onButton, pressed, do
             {ev.images && ev.images.length > 0 && <div className="mt-1 break-all text-xs text-sky-100/80">📎 {ev.images.map((p) => p.split('/').pop()?.replace(/^[0-9a-f]{8}_/, '')).join(', ')}</div>}
             <div className="mt-0.5 flex items-center justify-end gap-2 text-[10px] text-sky-100/60">
               <DeleteButton onClick={del} />
-              {hhmm(ev.ts)}
+              <span title={fullDate(ev.ts)}>{hhmm(ev.ts)}</span>
             </div>
           </div>
         </div>
@@ -275,7 +313,7 @@ function EventView({ ev, open, channel, onQuote, onDelete, onButton, pressed, do
             <div className="mt-0.5 flex items-center justify-end gap-2 text-[10px] text-slate-500">
               <button onClick={() => onQuote(ev.text ?? '')} className="opacity-60 hover:opacity-100" aria-label="Zitieren"><Quote size={11} /></button>
               <DeleteButton onClick={del} />
-              {hhmm(ev.ts)}
+              <span title={fullDate(ev.ts)}>{hhmm(ev.ts)}</span>
             </div>
           </div>
         </div>
@@ -288,7 +326,7 @@ function EventView({ ev, open, channel, onQuote, onDelete, onButton, pressed, do
           <div className={`flex min-w-0 flex-wrap items-center gap-1.5 font-medium ${calm ? 'text-slate-100' : 'text-amber-200'}`}>
             {!calm && <TriangleAlert size={15} />} <span className="min-w-0 break-words">{ev.title || 'Meldung'}</span>
             {ev.source && <span className="text-xs font-normal text-amber-200/60">· {ev.source}</span>}
-            <span className="ml-auto text-[10px] font-normal text-slate-400">{hhmm(ev.ts)}</span>
+            <span className="ml-auto text-[10px] font-normal text-slate-400" title={fullDate(ev.ts)}>{hhmm(ev.ts)}</span>
           </div>
           <div className="mt-1 whitespace-pre-wrap break-words text-slate-200">{ev.text}</div>
           {done !== undefined && (
@@ -1017,10 +1055,14 @@ export default function Chat() {
       <div ref={scrollerRef} className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-2"
         onScroll={(e) => { const el = e.currentTarget; followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }}>
         {blocks.length === 0 && !error && <div className="mt-8 text-center text-sm text-slate-500">Noch keine Nachrichten in diesem Kanal.</div>}
-        {blocks.map((b) => b.kind === 'tools'
-          ? <ToolsBlock key={`t${b.events[0].seq}`} events={b.events} onDelete={deleteSeqs} />
+        {blocks.map((b, i) => {
+          const day = dayKey(blockTs(b))
+          const sep = day && day !== (i > 0 ? dayKey(blockTs(blocks[i - 1])) : '') ? <DaySeparator ts={blockTs(b)} /> : null
+          return b.kind === 'tools'
+          ? <div key={`t${b.events[0].seq}`}>{sep}<ToolsBlock events={b.events} onDelete={deleteSeqs} /></div>
           : (
             <div key={b.ev.seq}>
+              {sep}
               {/* Deleting the message also deletes the tool calls hanging on it. */}
               <EventView channel={channel} onQuote={setQuote}
                 onButton={service || info?.lead ? pressButton : undefined} pressed={pressed[b.ev.seq]} done={cardDone[b.ev.seq] ?? staleCards[b.ev.seq]}
@@ -1040,7 +1082,8 @@ export default function Chat() {
                 </div>
               )}
             </div>
-          ))}
+          )
+        })}
         {busy && <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400"><Loader2 size={13} className="animate-spin" /> arbeitet …</div>}
         {!busy && info?.task?.working && (
           <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
