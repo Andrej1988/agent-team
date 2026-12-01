@@ -253,6 +253,10 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
         head = git_head(path)
     except (OSError, subprocess.SubprocessError):
         pass
+    # A leftover with the same name (an earlier run cut off between create
+    # and start stays "Created") makes docker refuse at once: exit 125, no
+    # test ran, and every retry fails the same way (seen 2026-12-01).
+    _kill(name)
     t0 = time.monotonic()
     cmd = command(suite, path, name)
     try:

@@ -67,6 +67,14 @@ def test_run_green_red_and_timeout(tmp_path):
     assert "tests/test_a.py::test_b" in suites.report([red])
 
 
+def test_leftover_container_is_removed_before_the_run(tmp_path, monkeypatch):
+    # A "Created" leftover with the same name made docker refuse (exit 125).
+    killed = []
+    monkeypatch.setattr(suites, "_kill", lambda name: killed.append(name))
+    res = suites.run(suite("r", "echo '1 passed in 0.1s'"), tmp_path, "task-9-suite-r")
+    assert res.ok and killed[0] == "task-9-suite-r"
+
+
 def test_memory_adapts_to_measured_peaks(tmp_path, monkeypatch):
     monkeypatch.setattr(suites, "MEMORY_FILE", tmp_path / "memory.json")
     assert suites.memory_plan() == ""                                   # nothing measured: configured limit
