@@ -48,7 +48,15 @@ def test_status_and_request(monkeypatch, tmp_path):
     assert r.status_code == 200
     req = json.loads((tmp_path / "request.json").read_text())
     assert req["commit"] == HEAD and req["by"] == "me@example.invalid"
+    assert req["wait"] is True  # default: let running stages finish
     assert c.get("/api/deploy").json()["queued"]["id"] == req["id"]
+
+
+def test_request_immediate(monkeypatch, tmp_path):
+    c = _client(monkeypatch, tmp_path, {"pending": {"head": HEAD, "deployed": "b" * 40, "commits": []}})
+    r = c.post("/api/deploy", json={"commit": HEAD, "wait": False}, headers={"x-user": "me@example.invalid"})
+    assert r.status_code == 200
+    assert json.loads((tmp_path / "request.json").read_text())["wait"] is False
 
 
 def test_request_needs_real_user_and_current_head(monkeypatch, tmp_path):

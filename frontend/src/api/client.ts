@@ -60,7 +60,7 @@ export const api = {
   me: () => get<{ user: string }>('/api/me'),
   deploy: {
     status: () => get<DeployStatus>('/api/deploy'),
-    start: (commit: string) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit }),
+    start: (commit: string, wait = true) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit, wait }),
   },
   projects: () => get<ProjectInfo[]>('/api/projects'),
   inboxChannels: () => get<InboxChannel[]>('/api/inbox/channels'),

@@ -90,10 +90,10 @@ function DeploySection() {
   const p = st.pending
   const upToDate = !!p && p.deployed === p.head
   const busy = st.busy ?? []
-  const start = async () => {
+  const start = async (wait: boolean) => {
     if (!p) return
     setErr(null)
-    try { await api.deploy.start(p.head); setConfirm(false); setShowLog(true); await load() } catch (e) { setErr(String(e)) }
+    try { await api.deploy.start(p.head, wait); setConfirm(false); setShowLog(true); await load() } catch (e) { setErr(String(e)) }
   }
   const job = st.job
   const when = (t?: number) => (t ? new Date(t * 1000).toLocaleString('de-DE') : '')
@@ -102,7 +102,8 @@ function DeploySection() {
       <h2 className="font-semibold text-slate-100">Agenten-Team deployen</h2>
       <p className="mt-1 text-sm text-slate-400">
         Baut den angezeigten Commit und startet {(st.services ?? []).join(', ') || 'die Dienste'} neu.
-        Laufende Chat-Antworten und Task-Stufen werden dabei abgebrochen.
+        Normal wartet der Deploy, bis laufende Task-Stufen fertig sind (es starten keine neuen, höchstens 90 min)
+        und gibt laufenden Chat-Antworten bis zu 10 min. „Sofort“ startet gleich neu und bricht alles Laufende ab.
       </p>
       {st.error && <div className="mt-2 text-xs text-rose-300">Deployer: {st.error}</div>}
       {!p ? <div className="mt-2 text-sm text-amber-300">Noch kein Status vom Deployer.</div> : (
@@ -125,7 +126,7 @@ function DeploySection() {
           )}
           {busy.length > 0 && (
             <div className="rounded border border-amber-700 bg-amber-900/30 p-2 text-xs text-amber-200">
-              Gerade aktiv: {busy.map((b) => `${b.label}${b.kind === 'task' ? ' (Task-Stufe)' : ''}`).join(', ')} — der Deploy lässt laufende Stufen erst fertig werden (keine neuen starten, höchstens 90 min), Chat-Antworten bis zu 10 min
+              Gerade aktiv: {busy.map((b) => `${b.label}${b.kind === 'task' ? ' (Task-Stufe)' : ''}`).join(', ')}
             </div>
           )}
           {!running && !confirm && (
@@ -135,8 +136,11 @@ function DeploySection() {
           )}
           {!running && confirm && (
             <div className="flex flex-wrap gap-2">
-              <button onClick={start} className="rounded-lg bg-rose-600 px-4 py-2 text-white hover:bg-rose-500">
-                Ja, {p.head.slice(0, 10)} jetzt deployen
+              <button onClick={() => start(true)} className="rounded-lg bg-sky-600 px-4 py-2 text-white hover:bg-sky-500">
+                {p.head.slice(0, 10)} deployen, wenn Laufendes fertig ist
+              </button>
+              <button onClick={() => start(false)} className="rounded-lg border border-rose-600 px-4 py-2 text-rose-200 hover:bg-rose-900/40">
+                Sofort (bricht ab)
               </button>
               <button onClick={() => setConfirm(false)} className="rounded-lg border border-slate-600 px-4 py-2 text-slate-200">Abbrechen</button>
             </div>

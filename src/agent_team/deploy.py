@@ -7,8 +7,9 @@ queue directory that only this web app mounts:
 
 * ``status.json`` (written by the deployer): deployed commit, the branch head,
   commits in between, the last job with its log.
-* ``request.json`` (written here on a click): ``{id, by, commit, ts}`` — the
-  deployer builds exactly that commit, the one the user saw.
+* ``request.json`` (written here on a click): ``{id, by, commit, ts, wait}`` —
+  the deployer builds exactly that commit, the one the user saw; ``wait``
+  (default) lets running stages finish first, ``false`` restarts at once.
 
 Env ``AT_DEPLOY_DIR`` enables it (unset = the settings page hides the section).
 Requests need a real user (Access login or local mode), never the internal or
@@ -95,7 +96,10 @@ async def deploy_request(request: Request) -> dict:
         raise HTTPException(409, "Stand hat sich geändert — Seite neu laden")
     if (st.get("job") or {}).get("state") == "running":
         raise HTTPException(409, "Ein Deploy läuft schon")
-    req = {"id": uuid.uuid4().hex, "by": user, "commit": commit, "ts": time.time()}
+    # wait (default): the deployer lets running stages finish first (drain);
+    # False = restart right away, cutting off running stages and chat answers.
+    req = {"id": uuid.uuid4().hex, "by": user, "commit": commit, "ts": time.time(),
+           "wait": body.get("wait", True) is not False}
     tmp = DEPLOY_DIR / "request.json.tmp"
     tmp.write_text(json.dumps(req), encoding="utf-8")
     os.replace(tmp, DEPLOY_DIR / "request.json")
