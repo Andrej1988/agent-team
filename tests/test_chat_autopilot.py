@@ -132,3 +132,39 @@ def test_not_in_lead_or_task_chats(tmp_path, monkeypatch):
         assert not r.autopilot_info()["allowed"]
         with pytest.raises(ValueError):
             r.set_autopilot(True)
+
+
+def test_holdout_can_be_chosen_beforehand(rt):
+    d = rt.autopilot_dir()
+    d.mkdir(parents=True)
+    (d / "HOLDOUT").write_text("Holdout ab 2026-10-11 (vorher alles benutzt)\n")
+    assert rt.set_autopilot(True)["holdout_from"] == "2026-10-11"
+    (d / "HOLDOUT").write_text("2020-01-01")
+    rt.set_autopilot(False)
+    assert rt.set_autopilot(True)["holdout_from"] == "2026-10-11"  # locked once set
+
+
+def test_brief_and_scouting_rounds(rt):
+    rt.set_autopilot(True)
+    assert "BRIEF.md" not in rt.autopilot_prompt(1)
+    (rt.autopilot_dir() / "BRIEF.md").write_text("Wenig handeln.")
+    p1 = rt.autopilot_prompt(1)
+    assert "BRIEF.md" in p1 and "scouting round" not in p1
+    p5 = rt.autopilot_prompt(runtime.AUTOPILOT_SCOUT_EVERY)
+    assert "scouting round" in p5 and "GitHub" in p5
+
+
+def test_sleep_marker_delays_next_round(rt):
+    rt.set_autopilot(True)
+    rt.answers = ["Lauf gestartet, braucht 2 h.\nAUTOPILOT_SLEEP: 90"]
+    import time as _t
+    before = _t.time()
+    run_round(rt)
+    until = rt.state.autopilot["sleep_until"]
+    assert before + 89 * 60 < until < _t.time() + 91 * 60
+    assert run_round(rt, now=until - 1) is None
+    assert run_round(rt, now=until + 1) == "round"
+    assert rt.state.autopilot["sleep_until"] is None
+    rt.answers = ["AUTOPILOT_SLEEP: 9999"]
+    run_round(rt)
+    assert rt.state.autopilot["sleep_until"] < _t.time() + runtime.AUTOPILOT_MAX_SLEEP_MIN * 60 + 5

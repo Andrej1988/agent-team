@@ -168,7 +168,11 @@ AUTOPILOT_HOLDOUT_DAYS = 365       # final test period, locked at the first swit
 AUTOPILOT_GAP_S = 20.0             # pause between two rounds
 AUTOPILOT_USER_QUIET_S = 180.0     # after a message the user typed, wait this long
 AUTOPILOT_MAX_ERRORS = 3           # consecutive failed rounds switch it off
+AUTOPILOT_SCOUT_EVERY = 5          # every n-th round looks for new ideas instead of testing one
+AUTOPILOT_MAX_SLEEP_MIN = 240      # longest pause a round may ask for (AUTOPILOT_SLEEP)
 _AP_MARK = re.compile(r"^\W*AUTOPILOT_(FOUND|STOP)\b\W*(.*)$", re.M)
+_AP_SLEEP = re.compile(r"^\W*AUTOPILOT_SLEEP\b\W*(\d+)", re.M)
+_ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 AUTOPILOT_PROMPT = """[Autopilot round {n} — automatic message; the user is not watching live.]
 
@@ -176,7 +180,7 @@ You are running an autonomous research loop: keep searching for a strategy or \
 test with a genuinely positive, robust result. One experiment per round, then \
 end your turn — the next round starts automatically while the usage budget \
 allows. The user stops the loop with a button.
-
+{brief_line}
 Fixed rules (set by the user; you cannot change or relax them):
 1. Holdout locked: data from {holdout} onward is the final test period. During \
 the search never load, plot, fit, tune, select or evaluate anything on data \
@@ -187,19 +191,26 @@ the pass criterion into the journal. The result is final: a failed candidate \
 is not tweaked and run on the holdout again.
 3. Count every trial: append each experiment (failed and aborted ones too) to \
 {trials} as one JSON line (ts, round, hypothesis, data window, variants tried, \
-key metrics, verdict). Judge significance against the total number of trials \
-so far (deflated Sharpe / multiple-testing correction), never the best single \
-run. Fees, funding and slippage always included; no survivorship-biased universes.
+key metrics, verdict). Report every result together with the number of trials \
+so far (e.g. deflated Sharpe), so luck stays visible. The pass criterion is the \
+one in the brief or the journal, not the best single run. Fees, funding and \
+slippage always included; no survivorship-biased universes.
 4. Pre-register: write hypothesis and pass/fail criterion into {journal} BEFORE \
 running the experiment.
 5. Research only: no orders, no changes to live or paper bots, no deploys, no \
 task starts. Heavy jobs one at a time, with --memory limits as always.
 6. No repeats: read {journal} and {trials} first. Don't redo an idea already \
 tested unless the journal names a concrete flaw in the earlier test.
+7. Explore broadly: keep an idea list in the journal, sorted by search \
+dimension. At most 2 rounds in a row on variations of the same idea, then \
+switch to a different dimension.
 
-Each round: read the journal → pick the most promising untested idea (or \
-continue the running one) → pre-register → run → record → reply to the user in \
-German with 3–5 short lines (what was tested, result, next idea).
+{round_kind}
+
+Long jobs: if your experiment is still running, check it briefly, use the time \
+for a cheap offline analysis if there is one, and end the turn with \
+AUTOPILOT_SLEEP: <minutes> (max {max_sleep}) on its own line — the next round \
+then starts after that pause instead of in a few seconds.
 
 To end the loop yourself, put one of these on its own line in your reply:
 - AUTOPILOT_FOUND: <one line> — a candidate passed its one-shot holdout test. \
@@ -207,6 +218,17 @@ Write it up in the journal and propose a task (do not start it).
 - AUTOPILOT_STOP: <reason> — you need the user (a decision, missing access, \
 or the idea space is exhausted).
 """
+
+AUTOPILOT_ROUND_TEST = """This round: read the journal → pick the most promising untested idea (or \
+continue the running one) → pre-register → run → record → reply to the user in \
+German with 3–5 short lines (what was tested, result, next idea)."""
+
+AUTOPILOT_ROUND_SCOUT = """This is a scouting round (every {every}th): run no experiment. Search papers \
+(arXiv, SSRN, Google Scholar) and code repositories (GitHub) with WebSearch / \
+WebFetch for approaches that fit the brief and are not in the journal yet. Add \
+the best 3–5 to the idea list, each with source link, the core idea in one line \
+and how to test it here cheaply. Record the round in {trials} as a scouting \
+entry (not counted as a trial). Reply in German with 3–5 short lines."""
 
 JOURNAL_HEAD = """# Autopilot-Journal
 
@@ -1200,6 +1222,7 @@ class ChannelRuntime:
         ap = self.state.autopilot
         return {"allowed": self.autopilot_allowed, "on": bool(ap.get("on")), "rounds": ap.get("rounds", 0),
                 "since": ap.get("since"), "holdout_from": ap.get("holdout_from"), "wait": ap.get("wait"),
+                "sleep_until": ap.get("sleep_until"),
                 "journal": str(self.autopilot_dir() / "JOURNAL.md")}
 
     def set_autopilot(self, on: bool, reason: str = "") -> dict:
@@ -1210,16 +1233,24 @@ class ChannelRuntime:
             return self.autopilot_info()
         if on:
             from datetime import date, timedelta
-            if not ap.get("holdout_from"):  # locked for good: never moves again
-                ap["holdout_from"] = (date.today() - timedelta(days=AUTOPILOT_HOLDOUT_DAYS)).isoformat()
             d = self.autopilot_dir()
             d.mkdir(parents=True, exist_ok=True)
+            if not ap.get("holdout_from"):  # locked for good: never moves again
+                # the user may choose it beforehand in autopilot/HOLDOUT (an ISO date)
+                seed = d / "HOLDOUT"
+                m = _ISO_DATE.search(seed.read_text()) if seed.exists() else None
+                try:
+                    chosen = date.fromisoformat(m.group(1)) if m else None
+                except ValueError:
+                    chosen = None
+                ap["holdout_from"] = (chosen or date.today() - timedelta(days=AUTOPILOT_HOLDOUT_DAYS)).isoformat()
             journal = d / "JOURNAL.md"
             if not journal.exists():
                 journal.write_text(JOURNAL_HEAD.format(holdout=ap["holdout_from"],
                                                        since=time.strftime("%Y-%m-%d")))
             (d / "trials.jsonl").touch()
-            ap.update(on=True, since=time.time(), rounds=0, wait=None, errors=0)
+            ap.update(on=True, since=time.time(), rounds=int(ap.get("rounds", 0)), wait=None, errors=0,
+                      sleep_until=None)
             self.log.append("system", text=(
                 f"🔁 Autopilot an — läuft Runde für Runde, bis du stoppst oder das Nutzungsbudget "
                 f"pausiert. Testzeitraum ab {ap['holdout_from']} gesperrt."))
@@ -1232,8 +1263,17 @@ class ChannelRuntime:
 
     def autopilot_prompt(self, n: int) -> str:
         d = self.autopilot_dir()
+        trials = d / "trials.jsonl"
+        brief = d / "BRIEF.md"
+        brief_line = (f"\nResearch brief from the user: read {brief} first, every round. Its search "
+                      f"space, priorities and pass criteria apply; where it conflicts with the fixed "
+                      f"rules below, the rules win.\n" if brief.exists() else "")
+        scout = AUTOPILOT_SCOUT_EVERY and n % AUTOPILOT_SCOUT_EVERY == 0
+        kind = (AUTOPILOT_ROUND_SCOUT.format(every=AUTOPILOT_SCOUT_EVERY, trials=trials) if scout
+                else AUTOPILOT_ROUND_TEST)
         return AUTOPILOT_PROMPT.format(n=n, holdout=self.state.autopilot.get("holdout_from"),
-                                       journal=d / "JOURNAL.md", trials=d / "trials.jsonl")
+                                       journal=d / "JOURNAL.md", trials=trials, brief_line=brief_line,
+                                       round_kind=kind, max_sleep=AUTOPILOT_MAX_SLEEP_MIN)
 
     async def autopilot_tick(self, decide=None, now: Optional[float] = None) -> Optional[str]:
         """Start the next round if it is due. Returns what happened (tests)."""
@@ -1242,6 +1282,8 @@ class ChannelRuntime:
             return None
         now = now or time.time()
         if now - self.last_turn_end < AUTOPILOT_GAP_S or now - self.last_user_msg < AUTOPILOT_USER_QUIET_S:
+            return None
+        if now < float(ap.get("sleep_until") or 0):
             return None
         d = (decide or (lambda: budget.decision(for_tasks=True)))()
         if not d.allowed:
@@ -1254,6 +1296,7 @@ class ChannelRuntime:
             ap["wait"] = None
             self.log.append("system", text="▶ Autopilot geht weiter")
         ap["rounds"] = n = int(ap.get("rounds", 0)) + 1
+        ap["sleep_until"] = None
         self._save()
         self._ap_start_seq = self.log.append("system", text=f"🔁 Autopilot · Runde {n}")["seq"]
         self.auth_retry = None
@@ -1276,6 +1319,14 @@ class ChannelRuntime:
                 return
         else:
             ap["errors"] = 0
+        for text in reversed(texts):
+            m = _AP_SLEEP.search(text)
+            if m:
+                mins = min(int(m.group(1)), AUTOPILOT_MAX_SLEEP_MIN)
+                if mins > 0:
+                    ap["sleep_until"] = time.time() + mins * 60
+                    self.log.append("system", text=f"💤 Autopilot pausiert {mins} min (Lauf läuft noch)")
+                break
         self._save()
         for text in reversed(texts):
             m = _AP_MARK.search(text)

@@ -15,6 +15,29 @@ der ein Agent Experiment für Experiment nach einem belastbaren Ergebnis sucht.
 - Automatische Runden erscheinen als Systemzeile, nicht als Nutzer-Nachricht,
   und landen deshalb nicht als „Neue Antwort“ in der Inbox.
 
+## Pro Chat einstellen
+
+Im Ordner `<data>/chat/<channel>/autopilot/` (vor dem ersten Einschalten anlegen):
+
+- `BRIEF.md`: Forschungsauftrag des Nutzers: Suchraum, Prioritäten,
+  Bewertungsmaßstab, Vorwissen. Der Agent liest ihn jede Runde. Bei
+  Widerspruch gelten die festen Regeln unten.
+- `HOLDOUT`: ein ISO-Datum, ab dem der Testzeitraum beginnt. Fehlt die Datei,
+  gilt heute − 365 Tage. Wird nur beim ersten Einschalten gelesen.
+
+## Runden
+
+- Normale Runde: ein Experiment, vorab eingetragen, danach festgehalten.
+- Jede 5. Runde ist eine Recherche-Runde: Paper (arXiv, SSRN) und Code-Repos
+  nach neuen Ansätzen durchsuchen und in die Ideenliste des Journals
+  schreiben, kein Experiment.
+- Höchstens 2 Runden hintereinander an Varianten derselben Idee, dann eine
+  andere Dimension des Suchraums.
+- Läuft ein langer Job noch, beendet der Agent die Runde mit
+  `AUTOPILOT_SLEEP: <Minuten>` (höchstens 240). Die nächste Runde startet erst
+  danach, statt alle 20 s nachzusehen.
+- Die Rundenzahl läuft über Aus- und Einschalten weiter.
+
 ## Ende
 
 - Klick auf den Button oder **Stopp**.
@@ -31,8 +54,10 @@ Fest im Runden-Prompt (`AUTOPILOT_PROMPT`), der Agent kann sie nicht ändern:
   (heute − 365 Tage) und nie mehr verschoben. Daten ab dann sind tabu, bis ein
   Kandidat alle Suchkriterien besteht; dann genau ein Lauf, unverändert,
   Ergebnis endgültig.
-- **Jeder Versuch zählt:** Eine JSON-Zeile pro Experiment in `trials.jsonl`;
-  Signifikanz gegen die Gesamtzahl der Versuche (Deflated Sharpe).
+- **Jeder Versuch zählt:** Eine JSON-Zeile pro Experiment in `trials.jsonl`.
+  Jedes Ergebnis wird mit der Zahl der bisherigen Versuche berichtet (z. B.
+  Deflated Sharpe), damit Glück sichtbar bleibt. Das Bestehen-Kriterium steht im
+  Brief bzw. im Journal.
 - **Vorab eintragen:** Hypothese und Kriterium vor dem Lauf ins `JOURNAL.md`.
 - **Nur Forschung:** keine Orders, Deploys, Bot-Änderungen oder Task-Starts.
 
