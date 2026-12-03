@@ -325,6 +325,10 @@ COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
 # Roles that only run when the task changed code (``code_only_roles: [test-engineer]``):
 # otherwise the worker passes the stage itself, no agent.
 CODE_ONLY_ROLES = {str(r) for r in TEAM.get("code_only_roles") or []}
+# The plan's closing role (team.yaml final, e.g. reviewer): before it runs the
+# task branch is brought up to date with the live branch (_sync_live), so the
+# review sees what the release would apply.
+FINAL_ROLE: str | None = ((TEAM.get("final") or {}).get("role") or None) if isinstance(TEAM.get("final"), dict) else None
 _REPO_LIST = ", ".join(f"`{r}`" for r in sorted(VALID_REPOS)) or "(none configured)"
 _REPO_EXAMPLE = ", ".join(sorted(VALID_REPOS)[:2]) or "repo-a, repo-b"
 
@@ -1249,11 +1253,21 @@ async def stage_one(task: dict, stage: dict) -> None:
     if _uses_workspace(task, stages):
         try:
             if role.id in CONFIRM_ROLES and workspace.APPLY_MODE != "pr":
+                if WS.ws(tid).exists():
+                    err = await _sync_live(task, stages, kind, identity,
+                                           "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.")
+                    if err:
+                        raise workspace.GitError(err)
                 applied = await asyncio.to_thread(_apply_branch, tid, identity)
             else:
                 await asyncio.to_thread(workspace.ensure, WS, tid, task.get("repos") or [], ISOLATE_REPOS)
                 cwd, env, isolated = str(WS.ws(tid)), workspace.stage_env(WS, tid, identity), True
                 workspace.share_memory(WS.ws(tid), Path(CWD))
+                if role.id == FINAL_ROLE and not answer:
+                    err = await _sync_live(task, stages, kind, identity,
+                                           "Vor der Endprüfung: der Live-Branch hat sich seit dem Task-Start geändert.")
+                    if err:  # the review still runs; the release tries again
+                        log.warning("[task %s] %s: %s", tid, kind, err)
         except (workspace.GitError, OSError) as e:
             msg = (f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if role.id in CONFIRM_ROLES
                    else f"Arbeitsordner für den Task nicht angelegt: {e}")
@@ -1353,6 +1367,99 @@ async def stage_one(task: dict, stage: dict) -> None:
                 log.info("[task %s] %s committed on %s: %s", tid, kind, workspace.branch(tid), ", ".join(repos))
         except Exception:  # noqa: BLE001 — never lose the stage result over this
             log.exception("[task %s] %s: commit on the task branch failed", tid, kind)
+
+
+CONFLICT_PROMPT = """Task #{tid}: merge conflict with the live branch — not a new stage, a repair step.
+
+While this task ran, the live branch moved on. In these repos the task branch no
+longer combines with it automatically:
+
+{listing}
+
+For each repo: change into its directory, run `git merge <its live branch>`
+(named above, e.g. `git merge main`), resolve every conflict so that BOTH sides survive — the
+live branch's changes are already live and must not be lost, the task's changes
+are reviewed and approved. Where both sides added something at the same place,
+keep both (e.g. both settings, both scheduler jobs, both doc paragraphs). Change
+nothing beyond what the conflicts require. Then `git add` the files and
+`git commit --no-edit`. Check syntax of what you touched (e.g. python -m
+py_compile, bash -n, YAML parse); the worker runs the full test suites
+afterwards.
+
+End with the line `{marker}` followed by one short line per file: how you
+combined the two sides."""
+
+
+def _resolver_role(stages: list[dict]):
+    """The task's last implementing role (e.g. implementation-engineer): it
+    knows the code and may write in the worktree."""
+    for st in reversed(stages):
+        try:
+            r = pipeline.load_role(st["role"])
+        except Exception:  # noqa: BLE001
+            continue
+        if r.kind == pipeline.KIND_IMPLEMENT and r.id not in CONFIRM_ROLES:
+            return r
+    return None
+
+
+async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, why: str) -> str | None:
+    """Bring the task branch up to date with the live branch (workspace.sync_live).
+    Conflicts are resolved by one agent session of the task's implementing role
+    in the worktree — no extra stage, so a reviewed task does not run into the
+    stage limit over a merge (#89). Returns an error text, or None when the
+    branch now contains the live branch everywhere."""
+    tid = task["id"]
+    env = workspace.stage_env(WS, tid, identity)
+    try:
+        conflicts = await asyncio.to_thread(workspace.sync_live, WS, tid, env)
+    except (workspace.GitError, OSError) as e:
+        return f"Abgleich mit dem Live-Branch fehlgeschlagen: {e}"
+    if not conflicts:
+        return None
+    listing = "\n".join(f"- {c['repo']} ({c['path']}), live branch `{c['base']}`: "
+                        f"{', '.join(c['files']) or 'files unknown'}" for c in conflicts)
+    short = "\n".join(f"· {c['repo']}: {', '.join(c['files'][:6]) or '?'}" for c in conflicts)
+    role = _resolver_role(stages)
+    if role is None:
+        return f"Konflikt mit dem Live-Branch, keine Umsetzungs-Rolle zum Auflösen:\n{short}"
+    await asyncio.to_thread(_notify_task, tid, "⚠️ Konflikt mit dem Live-Branch",
+                            f"{why}\n{short}\n\n{role.label} führt die Stände zusammen (beide Seiten bleiben "
+                            f"erhalten); danach laufen die Test-Suiten auf dem zusammengeführten Stand.")
+    result: dict = {}
+    disallowed = pipeline.stage_disallowed_tools(pipeline.KIND_IMPLEMENT, task, role.id, CONFIRM_ROLES)
+    opts = ClaudeAgentOptions(
+        permission_mode="bypassPermissions", hooks=headless_hooks(), max_buffer_size=SDK_MAX_BUFFER_BYTES,
+        cwd=str(WS.ws(tid)), model=EXECUTE_MODEL, env=env,
+        system_prompt={"type": "preset", "preset": "claude_code",
+                       "append": pipeline.role_system_prompt(role, pipeline.load_common_prompt()) + QUIET_NOTE},
+        disallowed_tools=[*disallowed, *pipeline.HEADLESS_DISALLOWED_TOOLS],
+    )
+    log.info("[task %s] %s: resolving merge conflicts with the live branch (%s)", tid, kind,
+             ", ".join(c["repo"] for c in conflicts))
+    await _run_agent_session(
+        task, kind=kind,
+        prompt=CONFLICT_PROMPT.format(tid=tid, listing=listing, marker=pipeline.STAGE_RESULT_MARKER),
+        options=opts,
+        extract=lambda full: pipeline.extract_last_section(full, pipeline.STAGE_RESULT_MARKER),
+        require_marker=pipeline.STAGE_RESULT_MARKER,
+        complete_fn=lambda _t, section: result.update(ok=section),
+        fail_fn=lambda _t, err: result.update(err=err),
+        no_output_msg="Konflikt-Agent ohne Ergebnis.",
+        complete_label="conflict", complete_field="result_chars",
+        backend=_backend_for(EXECUTE_MODEL),
+    )
+    try:
+        left = await asyncio.to_thread(workspace.sync_live, WS, tid, env)
+    except (workspace.GitError, OSError) as e:
+        return f"Abgleich mit dem Live-Branch fehlgeschlagen: {e}"
+    if left:
+        why_not = f" ({str(result['err'])[:300]})" if result.get("err") else ""
+        return ("Konflikt mit dem Live-Branch nicht aufgelöst" + why_not + ":\n"
+                + "\n".join(f"· {c['repo']}: {', '.join(c['files'][:6]) or '?'}" for c in left))
+    await asyncio.to_thread(_notify_task, tid, "✓ Konflikt mit dem Live-Branch aufgelöst",
+                            (str(result.get("ok") or "").strip() or short)[:2500])
+    return None
 
 
 def _uses_workspace(task: dict, stages: list[dict]) -> bool:

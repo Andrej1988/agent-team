@@ -179,6 +179,19 @@ Titel mit `[INFO]` geht nur in den Kanal.
     Live-Ordner deployt.
   - `pr`: Branch pushen und einen Draft-PR pro Repo anlegen bzw.
     aktualisieren.
+- **Abgleich mit dem Live-Branch** (`workspace.sync_live`): vor der
+  Schluss-Stufe (`final`, z. B. reviewer) und vor einer Freigabe-Stufe holt
+  der Worker den Live-Branch in den Task-Branch (Rebase, sonst Merge). So
+  prüft der Reviewer, was übernommen würde. Bei echten Konflikten löst sie
+  die zuletzt umsetzende Rolle in einer Sitzung im Arbeitsordner, beide
+  Seiten bleiben erhalten. Das ist keine neue Stufe und zählt nicht gegen
+  `max_stages`. Der Task-Chat bekommt Konflikt und Lösung als Meldung; die
+  Test-Suiten laufen danach auf dem zusammengeführten Stand. Klappt es
+  nicht, scheitert die Freigabe-Stufe wie bisher mit der Dateiliste.
+- **Stufen-Limit:** Stoppt ein Task, weil der neue Plan `max_stages`
+  überschreiten würde, gibt es den Knopf „5 Stufen mehr erlauben & neu
+  planen“ (`POST /plan` mit `more_stages`). Die Erhöhung gilt auch für den
+  nächsten Plan.
 - **Aufräumen** alle 10 Minuten:
   - erledigt und übernommen (bzw. alle PRs gemergt oder geschlossen):
     Worktree weg, Branch gelöscht

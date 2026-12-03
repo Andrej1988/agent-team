@@ -398,6 +398,32 @@ def test_complete_plan_over_max_stages_blocks(db):
     assert db.list_stages(t["id"]) == []
 
 
+def test_more_stages_button_raises_the_limit_and_replans(db):
+    """#89: blocked at one stage over the limit — "+5 Stufen" instead of a dead end."""
+    from agent_team.tasks import mirror
+    t = db.create_task("t", "d", 2, [])
+    db.request_plan(t["id"])
+    b = db.complete_plan(t["id"], plan_text([{"role": "implementation-engineer"}] * 5, max_stages=3))
+    assert db.stage_limit_hit(b)
+    acts = mirror.available_actions(b, db.list_stages(t["id"]))
+    assert acts[0]["data"] == f"morestages:{t['id']}" and acts[0]["kind"] == "primary"
+    assert db.raise_stage_limit(t["id"]) == 3 + db.STAGE_LIMIT_STEP
+    assert db.get_task(t["id"])["plan"]["max_stages"] == 8
+    assert db.request_plan(t["id"])["status"] == "planning"
+    ok = db.complete_plan(t["id"], plan_text([{"role": "implementation-engineer"}] * 5, max_stages=3))
+    assert ok["status"] == "plan_ready"   # the re-gate keeps the raised limit
+    assert ok["plan"]["max_stages"] == 8
+
+
+def test_more_stages_refused_when_not_at_the_limit(db):
+    t, _ = make_pipeline(db, ["implementation-engineer"])
+    with pytest.raises(db.TransitionError):
+        db.raise_stage_limit(t["id"])
+    assert all(a["data"].split(":")[0] != "morestages"
+               for a in __import__("agent_team.tasks.mirror", fromlist=["x"]).available_actions(
+                   db.get_task(t["id"]), db.list_stages(t["id"])))
+
+
 def test_update_plan_replaces_pending_tail_only(db):
     t, stages = make_pipeline(db, ["implementation-engineer", "test-engineer"])
     run_and_complete(db, t["id"], "pass")  # stage 1 done

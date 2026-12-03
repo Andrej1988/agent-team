@@ -373,6 +373,37 @@ def _onto(p: Path, base: str, env: Optional[dict] = None) -> None:
         raise err from None
 
 
+def conflicted_files(p: Path, base: str) -> list[str]:
+    """Files that conflict between ``base`` and the branch checked out in
+    ``p`` (``git merge-tree``, nothing is written to the worktree)."""
+    r = subprocess.run(["git", "-C", str(p), "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                        base, "HEAD"], capture_output=True, text=True, timeout=120)
+    if r.returncode == 0:
+        return []
+    return [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
+
+
+def sync_live(lay: Layout, task_id: int, env: Optional[dict] = None) -> list[dict]:
+    """Bring the task's branch up to date with each repo's live branch (rebase,
+    else merge — ``_onto``) so later stages and the release see the state that
+    would be applied. Returns the repos where neither works, for an agent to
+    resolve: ``[{repo, path, base, files}]``. Done before the final review and
+    before the release: a conflict found only at the release used to stop a
+    reviewed task (#89 2026-12-03)."""
+    commit(lay, task_id, f"Task #{task_id}: Zwischenstand vor dem Abgleich mit dem Live-Branch", env)
+    out = []
+    for name, p in worktrees(lay, task_id):
+        main = _main_repo(lay, name)
+        base = live_branch(main)
+        if _ok(p, "merge-base", "--is-ancestor", base, "HEAD"):
+            continue
+        try:
+            _onto(p, base, env)
+        except GitError:
+            out.append({"repo": name or ".", "path": str(p), "base": base, "files": conflicted_files(p, base)})
+    return out
+
+
 def apply(lay: Layout, task_id: int, env: Optional[dict] = None,
           check: Optional[Callable[[list[tuple[str, Path]]], None]] = None) -> list[str]:
     """Bring the task's branch into the live checkout: rebase onto the live

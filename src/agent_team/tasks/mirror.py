@@ -362,6 +362,10 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
         return out + replan + ending
     # blocked / failed / limit_reached
     out = []
+    if tasks_db.stage_limit_hit(task):
+        # A nearly finished task must not end at one stage too many (#89).
+        out.append(_action(f"{tasks_db.STAGE_LIMIT_STEP} Stufen mehr erlauben & neu planen",
+                           f"morestages:{tid}", "primary"))
     last = next((s for s in reversed(stages) if s["status"] not in ("pending", "skipped")), None)
     if last is not None and tasks_db.stage_retryable(status, last, stages):
         out.append(_action(f"Stufe {last['seq']} erneut versuchen", f"retry:{tid}:{last['seq']}", "primary"))

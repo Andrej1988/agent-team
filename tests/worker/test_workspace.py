@@ -279,3 +279,34 @@ def test_task_workspace_shares_the_project_memory(tmp_path, monkeypatch):
     (own / "x.md").write_text("own notes\n")
     assert workspace.share_memory(other, main) is False          # never overwrites notes
     assert (own / "x.md").exists()
+
+
+def test_sync_live_rebases_a_clean_branch_and_reports_conflicts(system):
+    """Before the final review and the release the branch is brought up to
+    date with the live branch; only real conflicts come back (#89)."""
+    ws = workspace.ensure(system, 11, ["swing", "base"])
+    (ws / "swing" / "a.py").write_text("x = 'task'\n")
+    (ws / "base" / "new.py").write_text("n = 1\n")
+    workspace.commit(system, 11, "task", ENV)
+    # live moves on: conflicting in swing, unrelated in base
+    (system.main_root / "swing" / "a.py").write_text("x = 'live'\n")
+    git(system.main_root / "swing", "commit", "-qam", "live")
+    (system.main_root / "base" / "other.py").write_text("o = 1\n")
+    git(system.main_root / "base", "add", "other.py")
+    git(system.main_root / "base", "commit", "-qm", "live base")
+
+    out = workspace.sync_live(system, 11, ENV)
+    assert [(c["repo"], c["base"], c["files"]) for c in out] == [("swing", "main", ["a.py"])]
+    # base was rebased: contains the live commit, task commit on top
+    assert (ws / "base" / "other.py").exists() and (ws / "base" / "new.py").exists()
+    assert git(ws / "swing", "status", "--porcelain").strip() == ""   # no half-done rebase left
+
+    # an agent merges and resolves → nothing left, apply just fast-forwards
+    w = ws / "swing"
+    subprocess.run(["git", "merge", "-q", "main"], cwd=w, capture_output=True,
+                   env={**ENV, "PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(w)})
+    (w / "a.py").write_text("x = 'both'\n")
+    git(w, "commit", "-qam", "resolve")
+    assert workspace.sync_live(system, 11, ENV) == []
+    workspace.apply(system, 11, ENV)
+    assert (system.main_root / "swing" / "a.py").read_text() == "x = 'both'\n"

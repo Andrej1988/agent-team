@@ -36,6 +36,7 @@ const MENTIONS: [RegExp, RegExp][] = [
   [/^done:/, /erledigt abhaken|auf (done|erledigt) setzen/i],
   [/^close:/, /schließen – wird nicht|(task|#\d+)[^.\n]{0,40}schlie(ß|ss)en/i],
   [/^retry:/, /erneut versuchen|nochmal versuchen/i],
+  [/^morestages:/, /stufen mehr|mehr stufen|stufen-limit/i],
   [/^replan:/, /neu planen/i],
   [/^apply:/, /ergebnis übernehmen|in \S+ übernehmen|„übernehmen“|auf übernehmen/i],
   [/^next:/, /freigeben|nächste stufe/i],

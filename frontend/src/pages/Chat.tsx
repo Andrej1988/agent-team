@@ -846,6 +846,12 @@ export default function Chat() {
         await api.lead[st[1] as 'stop' | 'resume' | 'restore'](info.project, Number(st[2]))
         done = st[1] === 'stop' ? 'gestoppt' : st[1] === 'resume' ? 'wartet auf die nächste Stufe' : 'wieder offen'
       }
+      const ms = /^morestages:(\d+)$/.exec(b.data)
+      if (!service && ms && info?.project) {
+        // Task stopped at the stage limit: allow 5 more, then re-plan.
+        await api.lead.start(info.project, Number(ms[1]), undefined, 5)
+        done = 'Limit +5 Stufen, Planer läuft'
+      }
       const rp = /^replan:(\d+)$/.exec(b.data)
       if (!service && rp && info?.project) {
         // POST /plan re-plans a blocked task; a hint from the lead goes into the task first.

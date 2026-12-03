@@ -914,6 +914,38 @@ def add_plan_note(task_id: int, note: str) -> None:
         _set_task(cx, task_id, now, details=(task.get("details") or "").rstrip() + block)
 
 
+STAGE_LIMIT_STEP = 5
+
+
+def stage_limit_hit(task: dict) -> bool:
+    """Blocked only because the re-plan would exceed max_stages."""
+    return task.get("status") == "blocked" and str(task.get("stop_reason") or "").startswith("max_stages exceeded")
+
+
+def raise_stage_limit(task_id: int, by: int = STAGE_LIMIT_STEP) -> int:
+    """The user's "+N Stufen" on a task blocked at the stage limit: raise
+    max_stages (limits are user territory) and return the new limit. The
+    caller re-plans."""
+    now = _now()
+    with _tx() as cx:
+        task = _task_row(cx, task_id)
+        if not task:
+            raise TransitionError("task not found")
+        if not stage_limit_hit(task):
+            raise TransitionError("Der Task ist nicht am Stufen-Limit gestoppt.")
+        try:
+            plan = json.loads(task.get("plan_json") or "{}")
+        except ValueError:
+            plan = {}
+        if not isinstance(plan, dict):
+            plan = {}
+        limit = int(plan.get("max_stages") or DEFAULT_MAX_STAGES) + max(1, min(int(by), 20))
+        plan["max_stages"] = limit
+        plan["max_stages_by_user"] = True   # the next plan must not lower it again
+        _set_task(cx, task_id, now, plan_json=json.dumps(plan))
+        return limit
+
+
 def _set_task(cx: sqlite3.Connection, task_id: int, now: str, **fields: Any) -> None:
     sets = ", ".join(f"{k}=?" for k in fields) + ", updated_at=?"
     cx.execute(f"UPDATE tasks SET {sets} WHERE id=?", (*fields.values(), now, task_id))
@@ -1523,12 +1555,17 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
         history = [s for s in stages_all if s["status"] != "pending"]
         gate = bool(history)
         plan = task["plan"]
+        try:
+            by_user = bool(json.loads(task.get("plan_json") or "{}").get("max_stages_by_user"))
+        except (ValueError, AttributeError):
+            by_user = False
         plan_json = json.dumps({
             "exit_criteria": parsed["exit_criteria"] or plan["exit_criteria"],
             # Limits are user territory once the plan exists: a re-gate must
             # not quietly raise them.
             "max_rounds": plan["max_rounds"] if gate else int(parsed["max_rounds"] or plan["max_rounds"]),
-            "max_stages": plan["max_stages"] if gate else int(parsed["max_stages"] or plan["max_stages"]),
+            "max_stages": plan["max_stages"] if gate or by_user else int(parsed["max_stages"] or plan["max_stages"]),
+            **({"max_stages_by_user": True} if by_user else {}),
             "rationale": parsed["rationale"] or plan["rationale"],
             "new_repo": parsed.get("new_repo") or plan.get("new_repo"),
         })

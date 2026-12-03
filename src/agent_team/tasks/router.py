@@ -1139,6 +1139,8 @@ class StageSpec(BaseModel):
 
 class PlanNoteBody(BaseModel):
     note: str = Field("", max_length=4000)
+    # "+5 Stufen": raise max_stages before re-planning a task blocked at the limit.
+    more_stages: int = Field(0, ge=0, le=20)
 
 
 class PlanUpdateBody(BaseModel):
@@ -1228,6 +1230,11 @@ def request_plan(task_id: int, request: Request, body: Optional[PlanNoteBody] = 
     if cur.get("status") in ("planning", "running", "awaiting_input", "refining"):
         raise HTTPException(409, f"Task #{task_id} läuft bereits (Status {cur['status']}).")
     first_start = cur.get("mode") != "pipeline"
+    if body is not None and body.more_stages:
+        try:
+            tasks_db.raise_stage_limit(task_id, body.more_stages)
+        except tasks_db.TransitionError as e:
+            raise HTTPException(409, str(e))
     if body is not None and body.note.strip() and cur.get("status") in tasks_db.PLAN_ELIGIBLE_STATUS:
         # "Neu planen mit diesem Hinweis": the planner reads the task, not the chat.
         tasks_db.add_plan_note(task_id, body.note)
