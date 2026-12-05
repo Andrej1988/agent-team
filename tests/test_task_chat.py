@@ -136,6 +136,19 @@ def test_done_card_is_readable_and_asks_to_commit(lead_project):
     assert [r[0]["data"] for r in mirror.done_card(task, stages)["buttons"]] == ["archive:113"]
 
 
+def test_done_card_without_finished_work_offers_no_commit(lead_project):
+    """Stopped in stage 1 and ticked off: no commit/deploy buttons (#288)."""
+    task = {"id": 114, "status": "done", "repos": ["demo-lstm"]}
+    stages = [{"seq": 1, "role": "architect", "status": "failed", "error": "abgebrochen"},
+              {"seq": 2, "role": "implementation-engineer", "status": "pending"}]
+    card = mirror.done_card(task, stages)
+    assert [r[0]["data"] for r in card["buttons"]] == ["archive:114"]
+    assert "nichts zu committen" in card["text"]
+    # a passed review alone is no work either
+    stages[0] = {"seq": 1, "role": "reviewer", "status": "done", "verdict": "pass", "summary": "ok"}
+    assert [r[0]["data"] for r in mirror.done_card(task, stages)["buttons"]] == ["archive:114"]
+
+
 def test_start_of_finished_task_says_so(lead_project, monkeypatch):
     monkeypatch.setenv("AT_ACCESS_TEAM", "example.cloudflareaccess.com")
     monkeypatch.setenv("AT_ACCESS_AUD", "aud")

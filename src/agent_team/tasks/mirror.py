@@ -463,6 +463,11 @@ def done_card(task: dict, stages: list[dict]) -> dict:
             parts.append("Übernommen: " + ", ".join(st["applied"]))
             if not released:
                 buttons = [deploy, *buttons]
+    elif not released and task.get("repos") and not any(
+            s["status"] == "done" and s["role"] not in agent_roles.GATE_ROLES for s in stages):
+        # No stage finished work (e.g. stopped in the first stage and ticked
+        # off): nothing to commit or deploy (#288 2026-12-05).
+        parts.append("Keine Änderungen: keine Stufe hat Arbeit abgeschlossen, es gibt nichts zu committen.")
     elif not released and task.get("repos"):
         parts.append("Die Änderungen sind noch nicht committet (Repos mit Live-Bots: die Stufen committen nicht selbst). "
                      "Nächster Schritt: committen (nur die Dateien dieses Tasks, kein Push), danach bei Bedarf deployen.")
