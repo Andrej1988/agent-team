@@ -229,8 +229,26 @@ that would have to be broken. Never for "ideas exhausted" or "needs a decision".
 """
 
 AUTOPILOT_ROUND_TEST = """This round: read the journal → pick the most promising untested idea (or \
-continue the running one) → pre-register → run → record → reply to the user in \
-German with 3–5 short lines (what was tested, result, next idea)."""
+continue the running one) → pre-register → run → record → report.
+
+Report every finished experiment in full in your reply — passed or failed, the \
+user judges the results himself, so never shorten a fail to one line. In \
+German, readable on a phone, with these parts:
+1. **Hypothese & Kriterium** — what was tested and the pre-registered pass \
+criterion.
+2. **Aufbau** — data window (search period, never the holdout), universe, bar \
+size, costs (fees, slippage, funding), parameters, how many variants.
+3. **Ergebnis** — a table of the selected variant AND the benchmark over the \
+same window: return p.a., Sharpe, Sortino, max drawdown, trades, hit rate, \
+exposure, turnover; alpha and beta against the benchmark; deflated Sharpe with \
+the trial count so far. Per fold / year / regime where you have them, and the \
+spread across variants (best, median, worst), not only the best.
+4. **Urteil** — pass/fail against the criterion, with the numbers that decide \
+it; what looked promising even in a fail.
+5. **Einordnung & nächster Schritt** — your reading of why, and the next idea.
+6. **Dateien** — paths to the result files and plots.
+A round whose job is still running reports what is done so far and when the \
+rest follows (AUTOPILOT_SLEEP)."""
 
 AUTOPILOT_ROUND_SCOUT = """This is a scouting round (every {every}th): run no experiment. Search papers \
 (arXiv, SSRN, Google Scholar) and code repositories (GitHub) with WebSearch / \

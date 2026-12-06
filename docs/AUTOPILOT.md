@@ -37,6 +37,11 @@ Im Ordner `<data>/chat/<channel>/autopilot/` (vor dem ersten Einschalten anlegen
   `AUTOPILOT_SLEEP: <Minuten>` (höchstens 240). Die nächste Runde startet erst
   danach, statt alle 20 s nachzusehen.
 - Die Rundenzahl läuft über Aus- und Einschalten weiter.
+- Jedes fertige Experiment wird im Chat vollständig berichtet, auch ein Fail:
+  Hypothese und Kriterium, Aufbau (Zeitraum, Universum, Kosten, Parameter,
+  Varianten), Kennzahlen-Tabelle gegen den Benchmark (inkl. Alpha/Beta,
+  Deflated Sharpe mit Versuchszahl), Streuung über Varianten/Folds, Urteil,
+  Einordnung, Dateipfade.
 
 ## Ende
 
