@@ -212,11 +212,20 @@ for a cheap offline analysis if there is one, and end the turn with \
 AUTOPILOT_SLEEP: <minutes> (max {max_sleep}) on its own line — the next round \
 then starts after that pause instead of in a few seconds.
 
+The loop runs until the user stops it. Running out of cheap ideas is not a \
+reason to stop: look for new approaches (papers, repositories, other markets, \
+other model classes, other targets) and go on — expensive ideas (own branch, \
+own image, new training) are fine, one per round, use AUTOPILOT_SLEEP while \
+they run. Where you would ask the user to choose between options, choose the \
+most promising one yourself, note the reason in the journal and continue; the \
+user reads the journal and can redirect you any time.
+
 To end the loop yourself, put one of these on its own line in your reply:
 - AUTOPILOT_FOUND: <one line> — a candidate passed its one-shot holdout test. \
 Write it up in the journal and propose a task (do not start it).
-- AUTOPILOT_STOP: <reason> — you need the user (a decision, missing access, \
-or the idea space is exhausted).
+- AUTOPILOT_STOP: <reason> — only for a hard blocker you cannot work around: \
+missing access or credentials, a broken tool or environment, or a rule above \
+that would have to be broken. Never for "ideas exhausted" or "needs a decision".
 """
 
 AUTOPILOT_ROUND_TEST = """This round: read the journal → pick the most promising untested idea (or \

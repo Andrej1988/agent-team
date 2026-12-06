@@ -42,8 +42,12 @@ Im Ordner `<data>/chat/<channel>/autopilot/` (vor dem ersten Einschalten anlegen
 
 - Klick auf den Button oder **Stopp**.
 - Der Agent schreibt `AUTOPILOT_FOUND: …` (Kandidat hat den einmaligen
-  Holdout-Test bestanden) oder `AUTOPILOT_STOP: …` (braucht den Nutzer) auf eine
-  eigene Zeile → Autopilot aus, wichtige Meldung (Push).
+  Holdout-Test bestanden) oder `AUTOPILOT_STOP: …` auf eine eigene Zeile →
+  Autopilot aus, wichtige Meldung (Push). `STOP` nur bei einem harten Hindernis
+  (fehlender Zugang, kaputtes Werkzeug, Regel müsste gebrochen werden). Gehen
+  die billigen Ideen aus, sucht er neue (Scouting) und nimmt auch teure; statt
+  dich zwischen Optionen wählen zu lassen, wählt er selbst und begründet es im
+  Journal.
 - 3 Runden hintereinander mit Fehler und ohne Antwort → aus, Meldung.
 
 ## Regeln gegen Data-Mining
