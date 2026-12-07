@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -168,3 +169,57 @@ def test_sleep_marker_delays_next_round(rt):
     rt.answers = ["AUTOPILOT_SLEEP: 9999"]
     run_round(rt)
     assert rt.state.autopilot["sleep_until"] < _t.time() + runtime.AUTOPILOT_MAX_SLEEP_MIN * 60 + 5
+
+
+NOTICE = ("You've hit your monthly spend limit · raise it at https://example.invalid/usage"
+          "?from=cc_cli_limit_message · your 5-hour limit resets 11:30pm (Europe/Berlin)")
+
+
+def test_limit_notice_sleeps_until_reset_and_does_not_count(rt):
+    rt.set_autopilot(True)
+    rt.answers = [NOTICE]
+    now = time.time()
+    run_round(rt, now=now)
+    ap = rt.state.autopilot
+    assert ap["on"] and ap["rounds"] == 0 and ap["limit_hits"] == 1
+    assert ap["sleep_until"] > now + 60 and "Nutzungslimit" in ap["wait"]
+    # no new round before the reset
+    rt.last_turn_end = 0
+    assert run_round(rt, now=now + 60) is None
+
+
+def test_repeated_limit_rounds_are_hidden(rt):
+    rt.set_autopilot(True)
+    rt.answers = [NOTICE, NOTICE, NOTICE]
+    for _ in range(3):
+        rt.state.autopilot["sleep_until"] = None
+        rt.last_turn_end = 0
+        run_round(rt)
+    visible = [e for e in chatlog.read_events(rt.ch.id) if e["type"] in ("assistant", "system")]
+    assert sum(1 for e in visible if e["type"] == "assistant") == 1
+    assert sum(1 for e in visible if "Autopilot · Runde" in str(e.get("text"))) == 1
+    assert sum(1 for e in visible if "wartet" in str(e.get("text"))) == 1
+    assert rt.state.autopilot["rounds"] == 0
+
+
+def test_limit_hits_reset_after_a_real_round_and_cap_switches_off(rt):
+    rt.set_autopilot(True)
+    rt.answers = [NOTICE, "Runde erledigt."]
+    for _ in range(2):
+        rt.state.autopilot["sleep_until"] = None
+        rt.last_turn_end = 0
+        run_round(rt)
+    assert rt.state.autopilot["limit_hits"] == 0 and rt.state.autopilot["rounds"] == 1
+    rt.answers = [NOTICE] * runtime.AUTOPILOT_MAX_LIMIT_HITS
+    for _ in range(runtime.AUTOPILOT_MAX_LIMIT_HITS):
+        rt.state.autopilot["sleep_until"] = None
+        rt.last_turn_end = 0
+        run_round(rt)
+    assert not rt.state.autopilot["on"]
+
+
+def test_model_blocked_switches_off(rt):
+    rt.set_autopilot(True)
+    rt.answers = ["Opus needs extra usage credits · switch to another model or manage usage credits"]
+    run_round(rt)
+    assert not rt.state.autopilot["on"]

@@ -53,12 +53,13 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from .. import budget, git_identity, guard, memory_share, projects
+from .. import budget, git_identity, guard, limit_notice, memory_share, projects
 from ..agent_notes import QUIET_NOTE
 from .. import browser_guard
 from ..log_redaction import redact
 from . import claude_login, scope
 from .log import ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
+from . import log as chatlog
 
 log = logging.getLogger("agent_team.chat")
 
@@ -170,6 +171,9 @@ AUTOPILOT_USER_QUIET_S = 180.0     # after a message the user typed, wait this l
 AUTOPILOT_MAX_ERRORS = 3           # consecutive failed rounds switch it off
 AUTOPILOT_SCOUT_EVERY = 5          # every n-th round looks for new ideas instead of testing one
 AUTOPILOT_MAX_SLEEP_MIN = 240      # longest pause a round may ask for (AUTOPILOT_SLEEP)
+AUTOPILOT_LIMIT_WAIT_S = 30 * 60   # usage-limit notice without a reset time: retry after this
+AUTOPILOT_LIMIT_SLACK_S = 120      # start this long after the reset the notice names
+AUTOPILOT_MAX_LIMIT_HITS = 8       # consecutive limit notices switch it off
 _AP_MARK = re.compile(r"^\W*AUTOPILOT_(FOUND|STOP)\b\W*(.*)$", re.M)
 _AP_SLEEP = re.compile(r"^\W*AUTOPILOT_SLEEP\b\W*(\d+)", re.M)
 _ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
@@ -574,6 +578,7 @@ class ChannelRuntime:
         self.last_turn_end = 0.0      # wall time
         self.last_user_msg = 0.0      # wall time of the last message the user typed
         self._ap_start_seq: Optional[int] = None  # set while an autopilot round runs
+        self._ap_resume_seq: Optional[int] = None  # "geht weiter" note of the running round
 
     # ---- settings ------------------------------------------------------------
 
@@ -1319,9 +1324,10 @@ class ChannelRuntime:
                 self._save()
                 self.log.append("system", text=f"⏸ Autopilot wartet: {d.reason}")
             return "wait"
+        self._ap_resume_seq = None
         if ap.get("wait"):
             ap["wait"] = None
-            self.log.append("system", text="▶ Autopilot geht weiter")
+            self._ap_resume_seq = self.log.append("system", text="▶ Autopilot geht weiter")["seq"]
         ap["rounds"] = n = int(ap.get("rounds", 0)) + 1
         ap["sleep_until"] = None
         self._save()
@@ -1337,6 +1343,11 @@ class ChannelRuntime:
             return
         evs = [e for e in chatlog_tail(self.ch.id) if e.get("seq", 0) > start_seq]
         texts = [str(e.get("text") or "") for e in evs if e.get("type") == "assistant"]
+        last = ([str(e.get("text") or "") for e in evs if e.get("type") in ("assistant", "error")] or [""])[-1]
+        if limit_notice.is_limit_notice(last):
+            self._autopilot_limit(last, start_seq, evs, worked=len(texts) > 1)
+            return
+        ap["limit_hits"] = 0
         if any(e.get("type") == "error" for e in evs) and not texts:
             ap["errors"] = int(ap.get("errors", 0)) + 1
             if ap["errors"] >= AUTOPILOT_MAX_ERRORS:
@@ -1363,6 +1374,44 @@ class ChannelRuntime:
                 self.alert(why, title="Autopilot: Kandidat gefunden" if kind == "FOUND"
                            else "Autopilot wartet auf dich")
                 return
+
+    def _autopilot_limit(self, notice: str, start_seq: int, evs: list[dict], worked: bool) -> None:
+        """The round ran into the account's usage limit. Without this the next
+        round starts 20 s later and hits it again — one notice per round until
+        the reset. Instead: sleep until the reset the notice names, do not
+        count an empty round, and keep the chat to one note per limit spell."""
+        ap = self.state.autopilot
+        now = time.time()
+        if limit_notice.model_blocked(notice):
+            self.set_autopilot(False, "Modell durch Ausgabenlimit gesperrt")
+            self.alert("Das gewählte Modell ist durch das Ausgabenlimit gesperrt — warten hilft nicht. "
+                       "Anderes Modell wählen oder Limit erhöhen, dann den Autopilot wieder einschalten.",
+                       title="Autopilot gestoppt")
+            return
+        hits = ap["limit_hits"] = int(ap.get("limit_hits", 0)) + 1
+        if not worked:
+            ap["rounds"] = max(0, int(ap.get("rounds", 0)) - 1)  # nothing happened in it
+        if hits >= AUTOPILOT_MAX_LIMIT_HITS:
+            self.set_autopilot(False, "Nutzungslimit hält an")
+            self.alert(f"Der Autopilot ist {hits}× hintereinander ins Nutzungslimit gelaufen und hat "
+                       "sich abgeschaltet.", title="Autopilot gestoppt")
+            return
+        reset = limit_notice.reset_at(notice, now)
+        resume = reset + AUTOPILOT_LIMIT_SLACK_S if reset else now + AUTOPILOT_LIMIT_WAIT_S
+        ap["sleep_until"] = resume
+        ap["wait"] = "Nutzungslimit erreicht — weiter ab " + time.strftime("%H:%M", time.localtime(resume))
+        self._save()
+        if hits > 1 and not worked:
+            # a repeat: hide this round's marker, notice and resume note
+            seqs = [start_seq] + [e["seq"] for e in evs if e.get("type") in chatlog.DELETABLE]
+            if self._ap_resume_seq:
+                seqs.append(self._ap_resume_seq)
+            try:
+                chatlog.delete(self.ch.id, seqs)
+            except Exception:  # noqa: BLE001
+                log.exception("[%s] hiding repeated limit round failed", self.ch.id)
+            return
+        self.log.append("system", text=f"⏸ Autopilot wartet: {ap['wait']}")
 
     def alert(self, text: str, title: Optional[str] = None, source: Optional[str] = None,
               level: Optional[str] = None) -> dict:
