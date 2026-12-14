@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { Bell, Lightbulb, Settings as SettingsIcon } from 'lucide-react'
-import { api, setProject, type ProjectInfo } from './api/client'
+import { api, setProject, type ProjectInfo, CHANGED_EVENT } from './api/client'
 import { Pill, PillRow } from './components/nav/Pills'
 import { HeaderBudget } from './components/Budget'
 import Chat from './pages/Chat'
@@ -72,7 +72,11 @@ export default function App() {
     }
     load()
     const id = window.setInterval(load, 30_000)
-    return () => window.clearInterval(id)
+    // Also right after any change (task done, chat archived or read).
+    let soon = 0
+    const changed = () => { window.clearTimeout(soon); soon = window.setTimeout(load, 400) }
+    window.addEventListener(CHANGED_EVENT, changed)
+    return () => { window.clearInterval(id); window.clearTimeout(soon); window.removeEventListener(CHANGED_EVENT, changed) }
   }, [])
 
   // The nav wraps to several rows on phones; full-height pages (chat) size

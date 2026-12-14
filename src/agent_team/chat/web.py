@@ -66,30 +66,57 @@ def _task_state(ch: projects.Channel) -> Optional[dict]:
     return {"status": t["status"], "working": t["status"] in TASK_WORKING}
 
 
-def channel_summary(ch: projects.Channel) -> dict:
-    read = chatlog.read_seq(ch.id)
+# What a summary reads from the transcript, per channel. Reading and parsing
+# hundreds of logs on every list request took seconds, so it is redone only when
+# the transcript, the deleted set or the read marker changed.
+_log_cache: dict[str, tuple[tuple, dict]] = {}
+
+
+def _stamp(path) -> Optional[tuple[int, int]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _log_state(channel: str) -> dict:
+    d = chatlog.channel_dir(channel)
+    read = chatlog.read_seq(channel)
+    # Stamped before reading: an event appended meanwhile only causes a re-read.
+    key = (str(d), _stamp(d / "log.jsonl"), _stamp(d / "deleted.json"), read)
+    hit = _log_cache.get(channel)
+    if hit and hit[0] == key:
+        return hit[1]
     last_seq, unread, last_ts, preview = 0, 0, None, None
-    for ev in chatlog.iter_tail(ch.id, max_bytes=300_000):
+    for ev in chatlog.iter_tail(channel, max_bytes=300_000):
         last_seq = ev["seq"]
         last_ts = ev.get("ts")
         if ev["type"] in ("assistant", "alert", "user", "error"):
             preview = (ev.get("title") or ev.get("text") or "")[:140]
         if ev["seq"] > read and ev["type"] in ("assistant", "alert", "permission", "question", "error"):
             unread += 1
+    state = {"last_seq": last_seq, "read_seq": read, "unread": unread, "last_ts": last_ts,
+             "preview": preview, "open_requests": len(chatlog.open_requests(channel))}
+    _log_cache[channel] = (key, state)
+    return state
+
+
+def channel_summary(ch: projects.Channel) -> dict:
     return {
         "id": ch.id, "project": ch.project, "label": ch.label, "cwd": ch.cwd, "lead": ch.lead, "task_id": ch.task_id,
         "check_of": ch.check_of, "custom": ch.custom,
         "browser": browser_view.view_url(ch.project) if ch.browser_mcp and ch.project in browser_view.views() else None,
         "archived": chatlog.archived(ch.id),
-        "last_seq": last_seq, "read_seq": read, "unread": unread, "last_ts": last_ts,
-        "preview": preview, "open_requests": len(chatlog.open_requests(ch.id)),
+        **_log_state(ch.id),
         "task": _task_state(ch),
     }
 
 
 @router.get("/api/chat/channels")
 async def channels() -> list[dict]:
-    out = [channel_summary(ch) for ch in projects.all_channels()]
+    # In a thread: on the event loop it would stall every other request.
+    out = await asyncio.to_thread(lambda: [channel_summary(ch) for ch in projects.all_channels()])
     try:
         live = {i["id"]: i for i in await _forward("GET", "/channels")}
     except HTTPException:

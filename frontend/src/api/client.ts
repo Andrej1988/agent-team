@@ -31,6 +31,10 @@ async function get<T>(path: string): Promise<T> {
   return res.json()
 }
 
+/** Fired after every change sent to the server, so the header counters reload
+ *  at once instead of at their next poll. */
+export const CHANGED_EVENT = 'at:changed'
+
 async function send<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -48,6 +52,7 @@ async function send<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
     }
     throw new Error(detail)
   }
+  window.dispatchEvent(new Event(CHANGED_EVENT))
   if (res.status === 204) return undefined as T
   return res.json()
 }

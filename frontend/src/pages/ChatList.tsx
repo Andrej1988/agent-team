@@ -16,8 +16,11 @@ function when(ts: string | null): string {
 const SCROLL_KEY = 'at.chatlist.scroll'
 const PROJECT_KEY = 'at.chatlist.project'
 
+// Last loaded list: shown at once on return, refreshed in the background.
+let cached: ChatChannel[] | null = null
+
 export default function ChatList({ onUnread }: { onUnread?: (n: number) => void }) {
-  const [channels, setChannels] = useState<ChatChannel[] | null>(null)
+  const [channels, setChannels] = useState<ChatChannel[] | null>(cached)
   const [error, setError] = useState<string | null>(null)
   const [showArchived, setShowArchived] = useState(false)
   const [showNew, setShowNew] = useState(false)
@@ -37,6 +40,7 @@ export default function ChatList({ onUnread }: { onUnread?: (n: number) => void 
 
   useEffect(() => {
     const load = () => api.chat.channels().then((c) => {
+      cached = c
       setChannels(c)
       onUnread?.(c.filter((x) => !x.archived).reduce((n, x) => n + x.unread, 0))
     }, (e) => setError(String(e)))
@@ -65,7 +69,7 @@ export default function ChatList({ onUnread }: { onUnread?: (n: number) => void 
   }, [channels])
 
   if (error) return <div className="text-sm text-rose-300">{error}</div>
-  if (!channels) return <div className="text-sm text-slate-400">Lade …</div>
+  if (!channels) return <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 size={16} className="animate-spin" /> Lade Chats …</div>
   if (channels.length === 0) return <div className="text-sm text-slate-400">Keine Kanäle konfiguriert.</div>
 
   // Per project: the lead channel first, then the other channels, then the

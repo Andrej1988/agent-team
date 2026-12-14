@@ -497,6 +497,7 @@ export default function Chat() {
   const { channel = '' } = useParams()
   const [info, setInfo] = useState<ChatChannel | null>(null)
   const [events, setEvents] = useState<ChatEvent[]>([])
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   // „Eigene Antwort schreiben“ on a stage question: the stage the next message answers.
   const [own, setOwn] = useState<{ id: number; seq: number; card?: number } | null>(null)
@@ -529,11 +530,13 @@ export default function Chat() {
     let es: EventSource | null = null
     let cancelled = false
     setEvents([])
+    setLoading(true)
     setError(null)
     loadInfo()
     api.chat.events(channel, 0, 600).then((evs) => {
       if (cancelled) return
       setEvents(evs)
+      setLoading(false)
       const last = evs.length ? evs[evs.length - 1].seq : 0
       es = new EventSource(api.chat.streamUrl(channel, last))
       es.onmessage = (m) => {
@@ -543,7 +546,7 @@ export default function Chat() {
         // Pipeline alerts (stage started/finished) change the task's status.
         if (ev.type === 'busy' || ev.type === 'system' || (ev.type === 'alert' && ev.source === 'pipeline')) loadInfo()
       }
-    }, (e) => setError(String(e)))
+    }, (e) => { setLoading(false); setError(String(e)) })
     return () => { cancelled = true; es?.close() }
   }, [channel, loadInfo])
 
@@ -1078,7 +1081,12 @@ export default function Chat() {
       )}
       <div ref={scrollerRef} className="flex-1 overflow-y-auto overflow-x-hidden px-3 py-2"
         onScroll={(e) => { const el = e.currentTarget; followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }}>
-        {blocks.length === 0 && !error && <div className="mt-8 text-center text-sm text-slate-500">Noch keine Nachrichten in diesem Kanal.</div>}
+        {loading && (
+          <div role="status" className="mt-8 flex items-center justify-center gap-2 text-sm text-slate-400">
+            <Loader2 size={16} className="animate-spin" /> Verlauf wird geladen …
+          </div>
+        )}
+        {!loading && blocks.length === 0 && !error && <div className="mt-8 text-center text-sm text-slate-500">Noch keine Nachrichten in diesem Kanal.</div>}
         {blocks.map((b, i) => {
           const day = dayKey(blockTs(b))
           const sep = day && day !== (i > 0 ? dayKey(blockTs(blocks[i - 1])) : '') ? <DaySeparator ts={blockTs(b)} /> : null
