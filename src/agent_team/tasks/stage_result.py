@@ -92,12 +92,51 @@ def _loads(s: str) -> Any:
     except Exception:
         pass
     repaired = _BAD_APOS_ESCAPE_RE.sub(r"\1'", _SHELL_QUOTE_RE.sub("'", s))
-    if repaired == s:
-        return None
-    try:
-        return json.loads(repaired)
-    except Exception:
-        return None
+    if repaired != s:
+        try:
+            return json.loads(repaired)
+        except Exception:
+            pass
+    fixed = _escape_inner_quotes(repaired)
+    if fixed != repaired:
+        try:
+            return json.loads(fixed)
+        except Exception:
+            return None
+    return None
+
+
+def _escape_inner_quotes(s: str) -> str:
+    """Escape a bare ``"`` inside a JSON string (German quotes written as
+    ``„word"`` once parked task #400 stage 1). A quote closes a string only
+    when the next non-space character is structural (``, } ] :``) or the text
+    ends; otherwise it is part of the text."""
+    out: list[str] = []
+    in_str = False
+    i, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if not in_str:
+            if c == '"':
+                in_str = True
+            out.append(c)
+        elif c == "\\" and i + 1 < n:
+            out.append(c)
+            out.append(s[i + 1])
+            i += 1
+        elif c == '"':
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            if j >= n or s[j] in ",}]:":
+                in_str = False
+                out.append(c)
+            else:
+                out.append('\\"')
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _str_list(v: Any) -> list[str]:

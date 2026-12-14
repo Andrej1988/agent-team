@@ -963,3 +963,15 @@ def test_changed_lines_not_executed_are_a_finding_not_a_fail(db):
     assert st["verdict"] == "pass"
     f = [f for f in st["findings"] if f["id"] == "TESTS-ABDECKUNG-demo-app"]
     assert f and f[0]["severity"] == "medium" and "a.py: 7-8" in f[0]["text"] and "2 von 4" in f[0]["text"]
+
+
+def test_stage_result_unescaped_inner_quote_is_repaired():
+    from agent_team.tasks import stage_result
+    text = (
+        "# Stage result\n```json\n"
+        '{"verdict": "pass", "summary": "Die „veralteten" Bars sind ok, '
+        'Feld: x", "findings": []}\n```'
+    )
+    res = stage_result.parse_stage_result(text)
+    assert res.parsed and res.verdict == "pass"
+    assert "„veralteten\"" in res.summary
