@@ -223,12 +223,29 @@ id: author
 label: Autorin
 kind: implement            # implement = darf Dateien ändern, advise = nur lesen
 default_model:             # leer = Standard; sonst opus / sonnet / haiku
+tier: normal               # Gewichtsklasse für die Task-Komplexität: heavy / normal / light
 ---
 ## Role — Author (implement)
 
 Was die Rolle tut, in wenigen Punkten. Finding-id prefix: `AUT`.
 Was in die Zusammenfassung gehört.
 ```
+
+**Komplexität und Modell:** Hat ein Task eine Komplexität (niedrig / mittel /
+hoch), bestimmt sie zusammen mit `tier` das Modell der Stufe statt
+`default_model`:
+
+| Komplexität | heavy (schwer) | normal | light (leicht) |
+|---|---|---|---|
+| hoch    | Opus   | Opus   | Sonnet |
+| mittel  | Opus   | Sonnet | Sonnet |
+| niedrig | Sonnet | Sonnet | Haiku  |
+
+`heavy` für Rollen, deren Fehler teuer oder schwer zu sehen sind (Architektur,
+Daten, Modelle, Audits, Sicherheit), `light` für Routine (Tests ausführen,
+Release, Betrieb). Fehlt `tier`, folgt es aus `default_model` (opus → heavy,
+haiku → light, sonst normal). Ein Modell, das der Orchestrator für eine Stufe
+festlegt, geht vor. Ohne Komplexität gilt weiter `default_model`.
 
 `roles/common-prompt.md` wird jeder Stufe vorangestellt. Es enthält die
 harten Regeln und das Ausgabeformat `# Stage result`. Den JSON-Block nicht

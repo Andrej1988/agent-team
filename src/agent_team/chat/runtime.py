@@ -293,8 +293,14 @@ Tasks API (internal, no auth): {api}
                      else, send again with "allow_similar": true
   ausarbeiten     POST {api}/<id>/refine          (read-only agent writes a spec)
   edit            PATCH {api}/<id>       {{"title"?,"details"?,"prio"?,"repos"?}}
-  propose         POST {api}/<id>/propose {{"note": "why now, rough plan, risk, effort"}}
+  propose         POST {api}/<id>/propose {{"note": "why now, rough plan, risk, effort",
+                                            "complexity": "low|medium|high", "complexity_reason": "..."}}
                   -> card with "Freigeben & starten" in this channel
+  complexity      POST {api}/<id>/complexity {{"complexity": "low|medium|high", "reason": "..."}}
+                  The level picks the models per role (low: Sonnet/Haiku, medium:
+                  Opus only for heavy roles, high: Opus almost everywhere) to save
+                  usage. Always estimate it when proposing; when unsure, higher.
+                  The user's own choice sticks (409) — then do not change it.
   park            POST {api}/<id>/park    {{"reason": "..."}}   (backlog: worth doing LATER)
   close           POST {api}/<id>/close   {{"reason": "..."}}   (will not be done: duplicate,
                   obsolete, solved elsewhere — only agent-made ideas; for the

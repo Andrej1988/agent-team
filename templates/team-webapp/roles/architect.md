@@ -3,6 +3,7 @@ id: architect
 label: Architect
 kind: advise
 default_model: opus
+tier: heavy
 ---
 ## Role — Architect (advise, read-only)
 

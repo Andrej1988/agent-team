@@ -3,6 +3,7 @@ id: implementation-engineer
 label: Implementation Engineer
 kind: implement
 default_model:
+tier: normal
 ---
 ## Role — Implementation Engineer (implement)
 

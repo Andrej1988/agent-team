@@ -163,6 +163,8 @@ class Role:
     kind: str
     default_model: Optional[str]
     body: str
+    # Weight class for the task complexity (complexity.py): heavy/normal/light.
+    tier: Optional[str] = None
 
     @property
     def is_stage(self) -> bool:
@@ -209,6 +211,7 @@ def load_role(role_id: str) -> Role:
         kind=kind,
         default_model=(meta.get("default_model") or None),
         body=body.strip(),
+        tier=(meta.get("tier") or None),
     )
 
 
@@ -249,9 +252,11 @@ def stage_disallowed_tools(kind: str, task: Optional[dict] = None, role_id: Opti
 def stage_model(
     stage: dict, role: Role, refine_default: Optional[str], execute_default: Optional[str],
     plan_model: Optional[str] = None, backend_of: Optional[Callable[[str], str]] = None,
+    complexity_model: Optional[str] = None,
 ) -> Optional[str]:
-    """Per-stage override -> role default -> worker env default for the kind
-    (advise = WORKER_REFINE_MODEL, implement = WORKER_EXECUTE_MODEL).
+    """Per-stage override -> task complexity x role tier (complexity.py) ->
+    role default -> worker env default for the kind (advise =
+    WORKER_REFINE_MODEL, implement = WORKER_EXECUTE_MODEL).
 
     With ``plan_model`` + ``backend_of`` the pipeline is pinned to the plan
     model's backend: the first candidate on that backend wins, and when none
@@ -260,7 +265,7 @@ def stage_model(
     bill a stage to Codex, or vice versa."""
     override = (stage.get("model") or "").strip()
     kind_default = refine_default if role.kind == KIND_ADVISE else execute_default
-    candidates = [c for c in (override, role.default_model, kind_default) if c]
+    candidates = [c for c in (override, complexity_model, role.default_model, kind_default) if c]
     if not (plan_model and backend_of):
         return candidates[0] if candidates else None
     want = backend_of(plan_model)
@@ -406,6 +411,11 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> st
     for r in catalog:
         if r.is_stage:
             lines.append(f"- `{r.id}` ({r.kind}) — {r.label}")
+    if mode == "PLAN" and not (task.get("complexity") or "").strip():
+        lines += ["", "The task has no complexity yet: add `\"complexity\": \"low\"|\"medium\"|\"high\"` "
+                  "and `\"complexity_reason\"` (one German sentence) to the JSON. It picks the models "
+                  "per role (low: Sonnet/Haiku, medium: Opus only for heavy roles, high: Opus almost "
+                  "everywhere) — estimate from the work; when unsure, the higher one."]
     lines += ["", f"End your turn with `{PLAN_MARKER}` followed by the JSON block."]
     return "\n".join(lines)
 

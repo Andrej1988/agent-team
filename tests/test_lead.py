@@ -48,7 +48,9 @@ def test_propose_posts_card_and_shows_zur_freigabe(app_client, monkeypatch):
     assert r.json()["proposed_at"] and r.json()["lead_note"] == "lohnt sich, weil …"
     method, path, body = calls[-1]
     assert path == "/channels/demo-lead/alert"
-    assert [b["data"] for row in body["buttons"] for b in row] == [f"start:{tid}", f"discuss:{tid}", f"park:{tid}", f"close:{tid}"]
+    assert [b["data"] for row in body["buttons"] for b in row] == [
+        f"start:{tid}", f"start:{tid}:low", f"start:{tid}:medium", f"start:{tid}:high",
+        f"discuss:{tid}", f"park:{tid}", f"close:{tid}"]
 
 
 def test_agents_cannot_start_a_task(app_client, monkeypatch):

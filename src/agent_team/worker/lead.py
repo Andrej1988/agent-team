@@ -67,6 +67,13 @@ def from_scout(task: dict) -> bool:
     return SCOUT_MARK in d or FOLLOW_MARK in d
 
 
+def _complexity_fields(r: dict) -> dict:
+    """The lead's complexity estimate for POST /propose, only when given."""
+    if not r.get("complexity"):
+        return {}
+    return {"complexity": r["complexity"], "complexity_reason": r.get("complexity_reason") or ""}
+
+
 def parse_lead(text: str) -> Optional[dict]:
     """The last ``# Lead`` block -> {recommend: [{id, note}], park: [{id, reason}],
     summary}, or None when there is none (the run is then not counted)."""
@@ -115,8 +122,15 @@ def parse_lead(text: str) -> Optional[dict]:
                          "task": {"title": str(task.get("title") or "").strip()[:200],
                                   "details": str(task.get("details") or "").strip(),
                                   "prio": task.get("prio") if task.get("prio") in (1, 2, 3) else 2,
-                                  "repos": [str(x) for x in (task.get("repos") or []) if isinstance(x, str)]}})
-    return {"recommend": rows("recommend", "note"), "park": park, "create": create, "watchdog": watchdog,
+                                  "repos": [str(x) for x in (task.get("repos") or []) if isinstance(x, str)],
+                                  "complexity": str(task.get("complexity") or "").strip()}})
+    recommend = rows("recommend", "note")
+    for r, src in zip(recommend, [r_ for r_ in raw.get("recommend") or []
+                                  if isinstance(r_, dict) and isinstance(r_.get("id"), int)
+                                  and str(r_.get("note") or "").strip()]):
+        r["complexity"] = str(src.get("complexity") or "").strip()
+        r["complexity_reason"] = str(src.get("complexity_reason") or "").strip()
+    return {"recommend": recommend, "park": park, "create": create, "watchdog": watchdog,
             "summary": str(raw.get("summary") or "").strip()}
 
 
@@ -189,7 +203,15 @@ slots with worthwhile work, take the next best tasks from the Backlog
 backlog is "later", and later has come once the ideas are used up. Backlog
 entries that are obsolete or already done may go into "park" with
 "close": true or "done": true (other park outcomes do not apply to them). For each, a German note for the phone: why now, rough plan,
-risk, effort. For the just-finished tasks: create an idea for each follow-up
+risk, effort — and a complexity estimate ("complexity": "low" | "medium" |
+"high", "complexity_reason": one short German sentence). It picks the
+models: low = Sonnet for heavy roles, Haiku for light ones; medium = Opus
+only for heavy roles (e.g. architect, data, audit); high = Opus almost
+everywhere. Estimate honestly from the work, not the topic: a config
+change, small fix or clearly scoped feature is low; new logic across a few
+files, or a backtest with known tooling, is medium; new models/strategies,
+data pipelines with subtle correctness risk, architecture or anything
+touching production, live systems or money is high. When unsure, take the higher level. For the just-finished tasks: create an idea for each follow-up
 they explicitly name (a "Folgetask", an open point the review left, an
 inventory of remaining work) unless it already exists as an idea — check
 the repo for the details (e.g. an inventory file the task wrote). Tidy the ideas: every entry in "park" needs a
@@ -223,7 +245,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."]}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."]}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -308,7 +330,8 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             if t["id"] in parked_ids:
                 # Back from "later": an idea again, then proposed as usual.
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/restore", {})
-            await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose", {"note": r["note"]})
+            await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
+                                    {"note": r["note"], **_complexity_fields(r)})
             proposed.append(t)
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] propose #%s failed: %s", sid, t["id"], e)
@@ -363,7 +386,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
                                             f"{w['task']['details']}\n\n{SCOUT_MARK} lead · Watchdog {src})",
                                             w["task"]["prio"], w["task"]["repos"])
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
-                                        {"note": f"Watchdog: {w['reason']}"})
+                                        {"note": f"Watchdog: {w['reason']}", **_complexity_fields(w["task"])})
                 fixes.append((t, w, items))
             except Exception as e:  # noqa: BLE001
                 log.warning("[lead %s] watchdog fix task failed: %s", sid, e)

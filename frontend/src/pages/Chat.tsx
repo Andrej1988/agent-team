@@ -7,7 +7,8 @@ import {
 } from 'lucide-react'
 import TaskStatusBar from '../components/tasks/TaskStatusBar'
 import { CARD_TASK, cardOutdated, mentionedActions, replanHint, taskMovedOn } from '../components/tasks/cards'
-import { api, type CatalogModel, type ChatChannel, type ChatEvent, type ChatQuestion, type ServiceButton, type ServiceChannel, type Task, type TaskActions } from '../api/client'
+import { COMPLEXITY_LABEL } from '../components/tasks/Complexity'
+import { api, type CatalogModel, type Complexity, type ChatChannel, type ChatEvent, type ChatQuestion, type ServiceButton, type ServiceChannel, type Task, type TaskActions } from '../api/client'
 
 // ---- helpers -----------------------------------------------------------------
 
@@ -861,6 +862,16 @@ export default function Chat() {
         const note = (b as ServiceButton & { note?: string }).note
         await api.lead.start(info.project, Number(rp[1]), note)
         done = note ? 'Planer läuft (mit Hinweis)' : 'Planer läuft'
+      }
+      const sc = /^start:(\d+):(low|medium|high)$/.exec(b.data)
+      if (!service && sc && info?.project) {
+        // Proposal card "als niedrig/hoch": set the complexity and start in one tap.
+        const moved = taskMovedOn(await api.lead.get(info.project, Number(sc[1])))
+        if (moved) done = moved
+        else {
+          await api.lead.start(info.project, Number(sc[1]), undefined, undefined, sc[2] as Complexity)
+          done = `gestartet (${COMPLEXITY_LABEL[sc[2] as Complexity]}), siehe Chat #${sc[1]}`
+        }
       }
       const m = /^(start|park|close|discuss|next|done):(\d+)$/.exec(b.data)
       if (!service && m?.[1] === 'discuss') {

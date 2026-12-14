@@ -319,4 +319,7 @@ def parse_plan(text: str) -> Optional[dict]:
         "budget_usd": _float_or_none(obj.get("budget_usd")),
         "rationale": str(obj.get("rationale") or obj.get("reason") or "").strip(),
         "conclusion": conclusion,
+        # Optional estimate (low/medium/high + reason) -> task complexity.
+        "complexity": str(obj.get("complexity") or "").strip(),
+        "complexity_reason": str(obj.get("complexity_reason") or "").strip(),
     }

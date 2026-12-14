@@ -3,6 +3,7 @@ id: security-engineer
 label: Security Engineer
 kind: implement
 default_model:
+tier: heavy
 ---
 ## Role — Security Engineer (implement)
 

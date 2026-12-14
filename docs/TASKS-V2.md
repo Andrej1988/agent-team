@@ -134,6 +134,34 @@ bearbeiten, Stufe wiederholen oder überspringen.
   Jede Meldung wird dem Lead nur einmal gezeigt.
 - **Folge-Tasks:** Aus erledigten Tasks legt der Lead Folge-Ideen an.
 
+## Komplexität: Modelle pro Task
+
+Jeder Task kann eine Komplexität haben: **niedrig, mittel oder hoch**. Sie
+wählt die Modelle der Stufen, um Nutzung zu sparen. Jede Rolle hat dafür eine
+Gewichtsklasse (`tier:` in der Rollen-Datei, siehe `docs/TEAMS.md`):
+
+| Komplexität | schwer | normal | leicht |
+|---|---|---|---|
+| hoch    | Opus   | Opus   | Sonnet |
+| mittel  | Opus   | Sonnet | Sonnet |
+| niedrig | Sonnet | Sonnet | Haiku  |
+
+- **Einschätzung:** Der Lead gibt sie mit jedem Vorschlag an
+  (`POST /propose` mit `complexity` und `complexity_reason`), die
+  Ausarbeitung schreibt eine Zeile `Komplexität: … — Grund`, und fehlt sie
+  noch, ergänzt der Planer sie im Plan. Im Zweifel die höhere Stufe.
+- **Wahl des Users:** Die Vorschlagskarte zeigt die Stufe und die Modelle und
+  bietet „Freigeben & starten (mittel)“ und „als niedrig / als hoch“: ein Tipp
+  setzt die Stufe und startet. In den Task-Details lässt sie sich jederzeit bis
+  zum Abschluss ändern (`POST /complexity`), sie gilt ab der nächsten Stufe.
+  Die Wahl des Users überschreibt kein Agent mehr.
+- **Hochstufen:** Eine Stufe läuft eine Komplexität höher, wenn sie nach
+  einem `fail` wiederholt wird, eine frühere Stufe derselben Rolle `fail`
+  meldete oder der Task schon zwei `fail` hat (z. B. Review zweimal
+  abgelehnt). Abstürze und Nutzungslimits zählen nicht.
+- Ohne Komplexität gelten wie bisher die festen Modelle der Rollen. Lead und
+  Planer laufen immer auf ihrem eigenen Modell.
+
 ## Autopilot
 
 Pro Task gibt es zwei Stufen:

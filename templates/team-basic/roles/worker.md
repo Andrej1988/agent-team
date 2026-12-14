@@ -3,6 +3,7 @@ id: worker
 label: Worker
 kind: implement
 default_model:
+tier: normal
 ---
 ## Role — Worker (implement)
 

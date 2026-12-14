@@ -27,6 +27,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Request, Re
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from .. import complexity as cx_mod
 from .. import decisions, projects
 from ..log_redaction import redact
 from . import agent_roles
@@ -68,6 +69,9 @@ class TaskCreate(BaseModel):
     execute_model: Optional[str] = None
     # Pipeline mode: model for the orchestrator's plan / re-plan runs.
     plan_model: Optional[str] = None
+    # low/medium/high (or niedrig/mittel/hoch): model per role tier.
+    complexity: Optional[str] = None
+    complexity_reason: str = Field("", max_length=500)
     # Agents (internal callers) get a 409 when the title restates a task of
     # the last SIMILAR_DAYS days; true = "I checked, it is different".
     allow_similar: bool = False
@@ -456,6 +460,7 @@ SIMILAR_DAYS = 90
 
 @router.post("", status_code=201)
 def create_task(body: TaskCreate, request: Request):
+    user = getattr(request.state, "user", None) not in ("internal", "notify")
     if getattr(request.state, "user", None) == "internal" and not body.allow_similar:
         hits = similar.find(body.title, tasks_db.recent_tasks(SIMILAR_DAYS))
         if hits:
@@ -474,7 +479,33 @@ def create_task(body: TaskCreate, request: Request):
         refine_model=body.refine_model,
         execute_model=body.execute_model,
         plan_model=body.plan_model,
+        complexity=body.complexity,
+        complexity_note=(f"{'Du' if user else 'Agent'}: {body.complexity_reason}".rstrip(": ")
+                         if body.complexity else None),
+        complexity_by="user" if user else "agent",
     )
+
+
+class ComplexityBody(BaseModel):
+    complexity: str = Field(..., min_length=1, max_length=20)
+    reason: str = Field("", max_length=500)
+
+
+@router.post("/{task_id}/complexity")
+def set_complexity(task_id: int, body: ComplexityBody, request: Request):
+    """Task complexity -> models per role (complexity.py). The user's choice
+    sticks; agents (lead, task chat) only estimate and never override it."""
+    if not tasks_db.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    by = "agent" if getattr(request.state, "user", None) in ("internal", "notify") else "user"
+    note = body.reason.strip() if by == "agent" else ("Du" + (f": {body.reason.strip()}" if body.reason.strip() else ""))
+    try:
+        t = tasks_db.set_complexity(task_id, body.complexity, note, by=by)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not t:
+        raise HTTPException(409, "Komplexität nicht geändert (Task fertig, oder vom Nutzer festgelegt)")
+    return t
 
 
 @router.get("/{task_id}")
@@ -567,10 +598,32 @@ def move_to_backlog(task_id: int):
 
 class ProposeBody(BaseModel):
     note: str = Field(..., min_length=1, max_length=4000)
+    complexity: Optional[str] = None
+    complexity_reason: str = Field("", max_length=500)
 
 
 class ParkBody(BaseModel):
     reason: str = Field(..., min_length=1, max_length=2000)
+
+
+def _complexity_text(t: dict) -> str:
+    lv = cx_mod.normalize(t.get("complexity"))
+    if lv is None:
+        return ""
+    why = (t.get("complexity_note") or "").strip()
+    return (f"\n\nKomplexität: **{cx_mod.LABEL[lv]}** ({cx_mod.models_line(lv)})"
+            + (f" — {why}" if why else ""))
+
+
+def _start_rows(t: dict) -> list[list[dict]]:
+    """Start button with the estimated complexity, plus the other levels:
+    one tap sets the level and starts."""
+    tid, lv = t["id"], cx_mod.normalize(t.get("complexity"))
+    if lv is None:
+        return [[{"label": "Freigeben & starten", "data": f"start:{tid}"}],
+                [{"label": f"Starten als {cx_mod.LABEL[o]}", "data": f"start:{tid}:{o}"} for o in cx_mod.LEVELS]]
+    return [[{"label": f"Freigeben & starten ({cx_mod.LABEL[lv]})", "data": f"start:{tid}"}],
+            [{"label": f"als {cx_mod.LABEL[o]}", "data": f"start:{tid}:{o}"} for o in cx_mod.LEVELS if o != lv]]
 
 
 @router.post("/{task_id}/propose")
@@ -580,7 +633,7 @@ async def propose_task(task_id: int, body: ProposeBody):
     existing = tasks_db.get_task(task_id)
     if not existing:
         raise HTTPException(404, "task not found")
-    t = tasks_db.propose_task(task_id, redact(body.note))
+    t = tasks_db.propose_task(task_id, redact(body.note), body.complexity, redact(body.complexity_reason))
     if not t:
         raise HTTPException(409, f"cannot propose in status '{existing['status']}' (only new/refined)")
     lead = projects.lead_channel(projects.current().id)
@@ -589,9 +642,9 @@ async def propose_task(task_id: int, body: ProposeBody):
         try:
             await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
                 "title": f"Vorschlag #{task_id}: {t['title']}"[:200],
-                "text": t["lead_note"],
+                "text": t["lead_note"] + _complexity_text(t),
                 "source": "lead",
-                "buttons": [[{"label": "Freigeben & starten", "data": f"start:{task_id}"}],
+                "buttons": [*_start_rows(t),
                             [{"label": "Besprechen", "data": f"discuss:{task_id}"},
                              {"label": "Ins Backlog", "data": f"park:{task_id}"},
                              {"label": "Schließen", "data": f"close:{task_id}"}]],
@@ -1141,6 +1194,8 @@ class PlanNoteBody(BaseModel):
     note: str = Field("", max_length=4000)
     # "+5 Stufen": raise max_stages before re-planning a task blocked at the limit.
     more_stages: int = Field(0, ge=0, le=20)
+    # Start with this complexity (proposal card "als niedrig/hoch").
+    complexity: Optional[str] = None
 
 
 class PlanUpdateBody(BaseModel):
@@ -1230,6 +1285,11 @@ def request_plan(task_id: int, request: Request, body: Optional[PlanNoteBody] = 
     if cur.get("status") in ("planning", "running", "awaiting_input", "refining"):
         raise HTTPException(409, f"Task #{task_id} läuft bereits (Status {cur['status']}).")
     first_start = cur.get("mode") != "pipeline"
+    if body is not None and body.complexity:
+        try:
+            tasks_db.set_complexity(task_id, body.complexity, "Du", by="user")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if body is not None and body.more_stages:
         try:
             tasks_db.raise_stage_limit(task_id, body.more_stages)

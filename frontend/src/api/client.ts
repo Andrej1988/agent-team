@@ -130,9 +130,10 @@ export const api = {
     stop: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/stop`, 'POST'),
     resume: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/resume`, 'POST'),
     restore: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/restore`, 'POST'),
-    start: (project: string, id: number, note?: string, moreStages?: number) =>
+    start: (project: string, id: number, note?: string, moreStages?: number, complexity?: Complexity) =>
       send<Task>(`/p/${project}/api/tasks/${id}/plan`, 'POST',
-        note || moreStages ? { note: note ?? '', more_stages: moreStages ?? 0 } : undefined),
+        note || moreStages || complexity
+          ? { note: note ?? '', more_stages: moreStages ?? 0, ...(complexity ? { complexity } : {}) } : undefined),
     park: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/backlog`, 'POST'),
     close: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/close`, 'POST'),
     create: (project: string, body: TaskCreateBody) => send<Task>(`/p/${project}/api/tasks`, 'POST', body),
@@ -172,6 +173,8 @@ export const api = {
       get<Task[]>(status ? `${P()}/api/tasks?status=${status}` : `${P()}/api/tasks`),
     board: (doneDays = 7) => get<TaskBoard>(`${P()}/api/tasks/board?done_days=${doneDays}`),
     get: (id: number) => get<Task>(`${P()}/api/tasks/${id}`),
+    setComplexity: (id: number, complexity: Complexity) =>
+      send<Task>(`${P()}/api/tasks/${id}/complexity`, 'POST', { complexity }),
     create: (body: TaskCreateBody) => send<Task>(`${P()}/api/tasks`, 'POST', body),
     update: (id: number, body: TaskUpdateBody) =>
       send<Task>(`${P()}/api/tasks/${id}`, 'PATCH', body),
@@ -456,7 +459,14 @@ export interface Task {
   proposed_at?: string | null
   lead_note?: string | null
   user_summary?: string | null
+  // low/medium/high -> model per role tier (src/agent_team/complexity.py);
+  // note = who estimated it and why; by = 'user' once the user chose.
+  complexity?: Complexity | null
+  complexity_note?: string | null
+  complexity_by?: string | null
 }
+
+export type Complexity = 'low' | 'medium' | 'high'
 
 // GET /api/tasks/board: open tasks + recently done, with stage progress.
 export interface BoardStage { seq: number; index: number; role: string; label: string; status: StageStatus; confirm: boolean }

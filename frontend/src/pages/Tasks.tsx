@@ -4,6 +4,7 @@ import { Archive, ArchiveRestore, ArrowLeft, Ban, Check, Columns3, GitBranch, Me
 import { api, currentProject, type BoardTask, type ModelCatalog, type TaskChanges, type RolesResponse, type Task, type TaskCost, type TaskPrio, type TaskStage, type WorkerDefaults } from '../api/client'
 import { CatalogHint, ModelCatalogProvider, ModelPicker, StatusBadge, setRepoPrefix, shortRepo, type StreamEvent } from '../components/tasks/shared'
 import PipelinePanel from '../components/tasks/PipelinePanel'
+import { ComplexityPicker } from '../components/tasks/Complexity'
 import Board from '../components/tasks/Board'
 import ClaudeLoginNotice from '../components/tasks/ClaudeLoginNotice'
 import TaskAttentionNotice, { AttentionCard } from '../components/tasks/TaskAttentionNotice'
@@ -1187,6 +1188,11 @@ export default function Tasks({ initialTaskId }: { initialTaskId?: number } = {}
                   </div>
                   <p className="whitespace-pre-wrap break-words text-[12px] text-slate-300">{selected.lead_note}</p>
                 </div>
+              )}
+
+              {selected && !streamOpen && (
+                <ComplexityPicker task={selected}
+                  onSaved={(t) => setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...t, board: x.board } : x)))} />
               )}
 
               {selected && !streamOpen && <BranchPanel taskId={selected.id} status={selected.status} />}

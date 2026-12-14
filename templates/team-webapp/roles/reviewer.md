@@ -3,6 +3,7 @@ id: reviewer
 label: Reviewer
 kind: advise
 default_model: opus
+tier: normal
 ---
 ## Role — Reviewer (advise, read-only, final gate)
 

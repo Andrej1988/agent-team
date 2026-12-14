@@ -35,7 +35,7 @@ import tasks_api  # base/tasks_api.py, on PYTHONPATH
 import yaml
 
 from .. import log_redaction
-from .. import budget, git_identity, guard
+from .. import budget, complexity, git_identity, guard
 from ..agent_notes import QUIET_NOTE
 from ..chat import claude_login
 from . import evidence, monitor_control, pipeline, scouts, suites, task_containers, test_gate, workspace
@@ -357,6 +357,12 @@ REFINE_SYSTEM = (
     "already have a subset of repos selected — re-list the actual "
     "ones you need; the bridge will reconcile if they differ.\n"
     "  Use `# Repos: -` if no specific sub-repo applies (rare).\n"
+    "- Then one line `Komplexität: niedrig|mittel|hoch — <kurzer Grund>`. "
+    "It picks the models per role to save usage (niedrig: Sonnet/Haiku, "
+    "mittel: Opus only for heavy roles, hoch: Opus almost everywhere). "
+    "Small fix / config / clearly scoped = niedrig; new logic across "
+    "files = mittel; new models, data correctness risk, architecture, "
+    "production or money = hoch. When unsure, the higher one.\n"
     "- Then a short bullet list: files to touch (with paths), the "
     "concrete change in each, and any non-obvious constraint.\n"
     "- No background, no rationale, no walking through the codebase, "
@@ -1222,9 +1228,14 @@ async def stage_one(task: dict, stage: dict) -> None:
     plan_model = pipeline.orchestrator_model(
         pipeline.load_role("orchestrator"), REFINE_MODEL, task.get("plan_model"),
     )
+    cx_model = complexity.stage_model(task, stage, stages, role.tier, role.default_model)
     model = pipeline.stage_model(
         stage, role, REFINE_MODEL, EXECUTE_MODEL, plan_model=plan_model, backend_of=_backend_for,
+        complexity_model=cx_model,
     )
+    if cx_model:
+        log.info("[task %s] stage %s (%s): complexity %s, tier %s -> %s", tid, seq, role.id,
+                 task.get("complexity"), complexity.tier_of(role.tier, role.default_model), model)
     if (stage.get("model") or "").strip() and model != stage["model"].strip():
         log.warning(
             "[task %s] stage %s: model %r is not on the plan's backend (%s) — using %r",

@@ -3,6 +3,7 @@ id: test-engineer
 label: Test Engineer
 kind: implement
 default_model:
+tier: light
 ---
 ## Role — Test Engineer (implement)
 

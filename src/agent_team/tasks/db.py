@@ -22,6 +22,7 @@ from typing import Any, Iterator, Optional
 from zoneinfo import ZoneInfo
 
 from .. import projects
+from .. import complexity as cx_mod
 from . import agent_roles, stage_result
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -244,6 +245,12 @@ def _ensure_db() -> Path:
             cx.execute("ALTER TABLE tasks ADD COLUMN lead_note TEXT")
         if "user_summary" not in cols:
             cx.execute("ALTER TABLE tasks ADD COLUMN user_summary TEXT")
+        if "complexity" not in cols:
+            # low/medium/high -> model per role tier (complexity.py); note =
+            # who estimated it and why; by = 'user' once the user chose.
+            cx.execute("ALTER TABLE tasks ADD COLUMN complexity TEXT")
+            cx.execute("ALTER TABLE tasks ADD COLUMN complexity_note TEXT")
+            cx.execute("ALTER TABLE tasks ADD COLUMN complexity_by TEXT")
         # Tasks v2: no simple-mode execute any more; two autopilot levels.
         cx.execute("UPDATE tasks SET status='failed', error='Execute entfällt (Tasks v2) — "
                    "bitte als Pipeline starten' WHERE status='executing'")
@@ -394,18 +401,23 @@ def create_task(
     refine_model: Optional[str] = None,
     execute_model: Optional[str] = None,
     plan_model: Optional[str] = None,
+    complexity: Optional[str] = None,
+    complexity_note: Optional[str] = None,
+    complexity_by: Optional[str] = None,
 ) -> dict:
     if prio not in VALID_PRIO:
         raise ValueError(f"invalid prio: {prio}")
+    level = cx_mod.normalize(complexity)
     now = _now()
     with _connect() as cx:
         cur = cx.execute(
             "INSERT INTO tasks "
             "(title, details, prio, repos_json, status, created_at, updated_at, "
-            " refine_model, execute_model, plan_model) "
-            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)",
+            " refine_model, execute_model, plan_model, complexity, complexity_note, complexity_by) "
+            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?)",
             (title, details, prio, json.dumps(repos), now, now,
-             refine_model or None, execute_model or None, plan_model or None),
+             refine_model or None, execute_model or None, plan_model or None,
+             level, (complexity_note or None) if level else None, (complexity_by or None) if level else None),
         )
         task_id = cur.lastrowid
     result = get_task(task_id)
@@ -522,6 +534,56 @@ def claim_pending(kind: str) -> Optional[dict]:
         return _row_to_dict(row) if row else None
 
 
+COMPLEXITY_FINAL = ("done", "closed")
+
+
+def set_complexity(task_id: int, level: Optional[str], note: str = "", by: str = "agent") -> Optional[dict]:
+    """Set the task's complexity. ``by='user'`` always wins and sticks; an
+    agent estimate (lead, refine, planner) never overrides the user's choice.
+    Allowed until the task is done/closed — a change applies from the next
+    stage. Returns the task, or None when missing/finished/kept."""
+    lv = cx_mod.normalize(level)
+    if lv is None:
+        raise ValueError(f"invalid complexity {level!r} (low/medium/high)")
+    now = _now()
+    final = ",".join(f"'{s}'" for s in COMPLEXITY_FINAL)
+    guard = "" if by == "user" else " AND COALESCE(complexity_by,'') <> 'user'"
+    with _connect() as cx:
+        cur = cx.execute(
+            f"UPDATE tasks SET complexity=?, complexity_note=?, complexity_by=?, updated_at=? "
+            f"WHERE id=? AND status NOT IN ({final}){guard}",
+            (lv, (note or "").strip()[:500] or None, by, now, task_id),
+        )
+        if cur.rowcount == 0:
+            return None
+    return get_task(task_id)
+
+
+def _apply_estimate(task_id: int, text: str, source: str) -> None:
+    """A 'Komplexität: mittel — Grund' line in an agent's output sets the
+    task's complexity (never over the user's choice)."""
+    est = parse_complexity(text)
+    if est:
+        try:
+            set_complexity(task_id, est[0], f"{source}: {est[1]}".rstrip(": "), by="agent")
+        except ValueError:
+            pass
+
+
+_CX_LINE = re.compile(r"^[\s>*_#-]*(?:komplexit(?:ä|ae)t|complexity)\**\s*[:=]\s*\**\s*([A-Za-zäöüÄÖÜ]+)\**\s*(?:[-–—:(]\s*(.*))?$",
+                      re.I | re.M)
+
+
+def parse_complexity(text: str) -> Optional[tuple[str, str]]:
+    """Last 'Komplexität: <niedrig|mittel|hoch> — <Grund>' line -> (level, reason)."""
+    found = None
+    for m in _CX_LINE.finditer(text or ""):
+        lv = cx_mod.normalize(m.group(1))
+        if lv:
+            found = (lv, (m.group(2) or "").strip().rstrip(")").strip())
+    return found
+
+
 def complete_refine(task_id: int, refined_spec: str) -> Optional[dict]:
     """Worker writes the refined spec and flips to 'refined'. Also clears
     pending_reply (so a reply turn that just landed doesn't get re-picked
@@ -537,6 +599,7 @@ def complete_refine(task_id: int, refined_spec: str) -> Optional[dict]:
         )
         if cur.rowcount == 0:
             return None
+    _apply_estimate(task_id, refined_spec, "Ausarbeitung")
     return get_task(task_id)
 
 
@@ -661,9 +724,16 @@ def set_user_summary(task_id: int, text: str) -> Optional[dict]:
     return get_task(task_id)
 
 
-def propose_task(task_id: int, note: str) -> Optional[dict]:
+def propose_task(task_id: int, note: str, complexity: Optional[str] = None,
+                 complexity_reason: str = "") -> Optional[dict]:
     """The lead recommends starting this task ("Zur Freigabe"). Only ideas
-    (new / refined); the start itself stays the user's click."""
+    (new / refined); the start itself stays the user's click. The lead's
+    complexity estimate (or a 'Komplexität: …' line in the note) is the
+    default the user sees on the card."""
+    if cx_mod.normalize(complexity):
+        set_complexity(task_id, complexity, f"Lead: {complexity_reason}".rstrip(": "), by="agent")
+    else:
+        _apply_estimate(task_id, note, "Lead")
     now = _now()
     with _connect() as cx:
         cur = cx.execute(
@@ -1541,6 +1611,12 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
     otherwise the task blocks (no planning loop)."""
     now = _now()
     parsed = stage_result.parse_plan(plan_text)
+    if parsed and cx_mod.normalize(parsed.get("complexity")):
+        cur = get_task(task_id) or {}
+        if cur.get("status") == "planning" and not cur.get("complexity"):
+            # The planner only fills a gap; the lead's / user's level stays.
+            set_complexity(task_id, parsed["complexity"],
+                           f"Planer: {parsed.get('complexity_reason') or ''}".rstrip(": "), by="agent")
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] != "planning":

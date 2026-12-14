@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 import httpx
 
+from .. import complexity as cx_mod
 from .. import projects
 from . import agent_roles
 from . import db as tasks_db
@@ -503,6 +504,10 @@ def intro(task: dict) -> dict:
     """First message of a task chat: what was agreed."""
     parts = [_short(task.get("lead_note"), 1500)] if task.get("lead_note") else []
     parts.append(_short(task.get("refined_spec") or task.get("details"), 2500))
+    lv = cx_mod.normalize(task.get("complexity"))
+    if lv:
+        parts.append(f"Komplexität: {cx_mod.LABEL[lv]} ({cx_mod.models_line(lv)}). Ändern geht in den Task-Details; "
+                     "es gilt ab der nächsten Stufe.")
     parts.append("Freigegeben. Hier siehst du ab jetzt jede Stufe; frag mich jederzeit, was gerade passiert.")
     return {"title": f"#{task['id']} {task['title']}"[:200], "text": "\n\n".join(p for p in parts if p),
             "source": "lead"}

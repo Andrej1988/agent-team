@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom'
 import { AlertTriangle, Check, CircleHelp, Loader2, MessageSquare, Pause, Rocket, XCircle } from 'lucide-react'
 import type { BoardTask, TaskPrio } from '../../api/client'
 import { shortRepo, taskPhase } from './shared'
+import { ComplexityChip } from './Complexity'
 
 export type Lane = 'idee' | 'freigabe' | 'arbeit' | 'wartet' | 'erledigt'
 
@@ -107,6 +108,7 @@ function Card({ t, selected, onSelect, action }: {
         </div>
       )}
       <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500">
+        <ComplexityChip task={t} />
         {t.repos.length > 0 && <span className="min-w-0 truncate">{t.repos.map(shortRepo).join(' · ')}</span>}
         <span className="ml-auto shrink-0" title={`zuletzt geändert ${t.updated_at}`}>{ago(t.updated_at)}</span>
       </div>
