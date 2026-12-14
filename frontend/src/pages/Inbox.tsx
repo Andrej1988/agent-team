@@ -54,7 +54,7 @@ export default function Inbox({ onCount }: { onCount?: (n: number) => void }) {
     } catch (err) { setError(String(err)) }
   }
 
-  if (error) return <div className="text-sm text-rose-300">Inbox nicht ladbar: {error}</div>
+  if (error && !items) return <div className="text-sm text-rose-300">Inbox nicht ladbar: {error}</div>
   if (items === null) return <div className="text-sm text-slate-400">Lade …</div>
   if (items.length === 0) {
     return (

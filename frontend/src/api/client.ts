@@ -25,8 +25,36 @@ const P = () => {
 const seen = (): Record<string, string> =>
   typeof document !== 'undefined' && document.visibilityState === 'visible' ? { 'X-AT-Visible': '1' } : {}
 
+/** An expired login answers with a redirect to another origin, which fetch
+ *  only reports as a network error. Reload so the login page can show (at most
+ *  once a minute, never over a half-typed text). */
+async function reloadIfLoggedOut(): Promise<void> {
+  const r = await fetch('/api/version', { redirect: 'manual', cache: 'no-store' }).catch(() => null)
+  if (r?.type !== 'opaqueredirect') return
+  const el = document.activeElement as HTMLInputElement | null
+  if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && el.value) return
+  const last = Number(sessionStorage.getItem('at.login.reload') || 0)
+  if (Date.now() - last < 60_000) return
+  sessionStorage.setItem('at.login.reload', String(Date.now()))
+  location.reload()
+}
+
+/** Reads are retried: when the app wakes up, the network often is not there
+ *  yet and the first requests fail. */
+async function fetchRead(path: string): Promise<Response> {
+  for (const wait of [700, 2000, 4000, 0]) {
+    try {
+      return await fetch(path, { credentials: 'same-origin', headers: seen() })
+    } catch {
+      if (wait) await new Promise((done) => setTimeout(done, wait))
+    }
+  }
+  await reloadIfLoggedOut()
+  throw new Error('Keine Verbindung zum Server')
+}
+
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(path, { credentials: 'same-origin', headers: seen() })
+  const res = await fetchRead(path)
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
   return res.json()
 }

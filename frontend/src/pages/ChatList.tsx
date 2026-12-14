@@ -41,6 +41,7 @@ export default function ChatList({ onUnread }: { onUnread?: (n: number) => void 
   useEffect(() => {
     const load = () => api.chat.channels().then((c) => {
       cached = c
+      setError(null)
       setChannels(c)
       onUnread?.(c.filter((x) => !x.archived).reduce((n, x) => n + x.unread, 0))
     }, (e) => setError(String(e)))
@@ -68,7 +69,8 @@ export default function ChatList({ onUnread }: { onUnread?: (n: number) => void 
     if (y > 0) window.scrollTo(0, y)
   }, [channels])
 
-  if (error) return <div className="text-sm text-rose-300">{error}</div>
+  // A failed refresh keeps the list; the next poll tries again.
+  if (error && !channels) return <div className="text-sm text-rose-300">{error}</div>
   if (!channels) return <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 size={16} className="animate-spin" /> Lade Chats …</div>
   if (channels.length === 0) return <div className="text-sm text-slate-400">Keine Kanäle konfiguriert.</div>
 
