@@ -986,8 +986,9 @@ export default function Chat() {
   const [dragging, setDragging] = useState(false)
 
   return (
-    // Fills the viewport below the header; main's bottom safe-area padding stays below the input bar.
-    <div className={`-mx-4 -my-4 flex h-[calc(100dvh-var(--header-h,49px)-env(safe-area-inset-bottom))] flex-col ${dragging ? 'ring-2 ring-inset ring-sky-500' : ''}`}
+    // Pinned between header and screen bottom: in the page flow, Android left the
+    // window scrolled after the keyboard closed (chat header hidden, gap below the input).
+    <div className={`fixed inset-x-0 top-[var(--header-h,49px)] bottom-[env(safe-area-inset-bottom)] mx-auto flex max-w-7xl flex-col ${dragging ? 'ring-2 ring-inset ring-sky-500' : ''}`}
       onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setDragging(true) } }}
       onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false) }}
       onDrop={(e) => { e.preventDefault(); setDragging(false); addImages(e.dataTransfer.files) }}>
