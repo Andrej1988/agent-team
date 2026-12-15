@@ -91,6 +91,10 @@ export function taskHelp(task: Task, stages: TaskStage[]): TaskHelp | null {
   }
   if (waiting && (task.status === 'awaiting_input' || task.status === 'plan_ready')) {
     const questions = waiting.questions ?? []
+    if (waiting.verdict === 'wait' && task.paused_reason) return { ...base, title: `Stufe ${waiting.seq} wartet auf eine Uhrzeit`,
+      problem: task.paused_reason, input: 'Keine Antwort nötig.',
+      next: 'Die Stufe macht von selbst weiter. Soll es anders laufen, im Antwortfeld schreiben oder die Stufe überspringen.',
+      target: 'answer', stageSeq: waiting.seq, context: undefined, details: waiting.summary || undefined }
     return { ...base, title: `Antwort für Stufe ${waiting.seq} benötigt`,
       problem: questions.length ? short(waiting.summary) || 'Der Agent kann ohne deine Antwort nicht weiterarbeiten.' : 'Der Agent verlangt eine Antwort, hat aber keine konkrete Frage angegeben.',
       input: questions.length ? 'Die Fragen im Antwortfeld unten beantworten.' : 'Den Agenten bitten, die fehlende Information konkret zu benennen.',

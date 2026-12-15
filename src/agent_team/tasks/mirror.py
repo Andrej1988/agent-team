@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from typing import Any, Optional
 
 import httpx
@@ -169,6 +170,11 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         "text": _short(s.get("summary")) or "fertig"})
         elif st == "failed":
             out.append({"title": f"✗ {label} fehlgeschlagen", "text": _short(s.get("error")) or "Fehler"})
+        elif st == "awaiting_input" and s.get("wait_until"):
+            when = datetime.fromisoformat(s["wait_until"]).strftime("%d.%m. um %H:%M")
+            out.append({"title": f"⏰ {label} wartet bis {when}",
+                        "text": (_short(s.get("summary")) + "\n\nMacht dann von selbst weiter.").strip(),
+                        "buttons": button_rows(available_actions(task, stages))})
         elif st == "awaiting_input":
             qs = s.get("questions") or []
             q = "\n".join(f"• {x.get('question') if isinstance(x, dict) else x}" for x in qs) or _short(s.get("summary"))
@@ -201,6 +207,8 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
             out.append({"title": f"⏸ Wartet auf dich: Stufe {nxt['seq']} · {_role_label(nxt['role'])}",
                         "text": _short(nxt.get("goal"), 400) or "nächste Stufe",
                         "buttons": button_rows(available_actions(task, stages))})
+    elif paused and any(s.get("wait_until") for s in stages):
+        pass  # the stage's own ⏰ card says it
     elif paused and paused != (old or {}).get("paused"):
         out.append({"title": "⏸ Pausiert", "text": paused})
     elif status == "blocked":

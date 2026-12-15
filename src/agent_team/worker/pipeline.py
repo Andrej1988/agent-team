@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from ..tasks.stage_result import WAIT_OVER_MARK
+
 CWD = os.environ.get("WORKER_CWD", "/workspace")
 # The project's role prompts (its team definition, mounted read-only); there
 # is no image copy any more — the team dir is the single source.
@@ -112,6 +114,16 @@ real bots. Edit files in the working tree only:
   end: changed code without a changed test fails the stage, and new tests that
   are green on the code before the task are flagged. Docs/config-only changes
   need no test."""
+
+
+WAIT_RULES = """### Waiting for a time window
+If the only thing in the way is the clock (a rule allows the rest only later,
+e.g. a restart after closing time), do not ask the user. Finish what can be
+done now, then end with `"verdict": "wait"` and one extra key
+`"wait_until": "YYYY-MM-DDTHH:MM"` (Europe/Berlin, at most 7 days ahead, the
+start of the next allowed window); say in `summary` what is done and what
+follows. This stage then resumes by itself at that time. Use `needs_input`
+only for a real decision."""
 
 
 _RELEASE_COMMIT_RULES = """### You are the release stage — commit the task's work
@@ -441,6 +453,7 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [""]
     if role.id in confirm_roles:
         lines += [_RELEASE_COMMIT_RULES.format(id=task["id"], title=task.get("title") or ""), ""]
+    lines += [WAIT_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "
         f"`{STAGE_RESULT_MARKER}` followed by the JSON block from the output contract.",
@@ -454,6 +467,9 @@ def build_resume_prompt(stage: dict, answer: str, *, fresh: bool) -> str:
     `fresh=True` starts a new session (Codex, or the session was minted by
     the other backend): repeat what the previous run produced and asked."""
     answer = (answer or "").strip()
+    waited = answer.startswith(WAIT_OVER_MARK)
+    if waited and not fresh:
+        return f"{answer}\n\nEnd your turn with a complete, updated `{STAGE_RESULT_MARKER}` block."
     if not fresh:
         return (
             "[User answer to your questions]\n\n"
@@ -465,6 +481,12 @@ def build_resume_prompt(stage: dict, answer: str, *, fresh: bool) -> str:
     prev = (stage.get("output") or "").strip()
     if len(prev) > MAX_FULL_OUTPUT_CHARS:
         prev = "…(truncated)…\n" + prev[-MAX_FULL_OUTPUT_CHARS:]
+    if waited:
+        return (
+            "\n\n### Your previous run of this stage ended with a wait\n"
+            f"{prev or '(no output recorded)'}\n\n{answer}\n\n"
+            f"End your turn with a complete `{STAGE_RESULT_MARKER}` block."
+        )
     return (
         "\n\n### Your previous run of this stage ended with questions\n"
         f"{prev or '(no output recorded)'}\n\n"

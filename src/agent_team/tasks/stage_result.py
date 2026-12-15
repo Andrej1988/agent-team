@@ -21,12 +21,17 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Optional
 
 STAGE_RESULT_MARKER = "# Stage result"
 PLAN_MARKER = "# Plan"
 
-VERDICTS = ("pass", "fail", "needs_input", "blocked")
+VERDICTS = ("pass", "fail", "needs_input", "blocked", "wait")
+
+# First words of the message a parked stage resumes with (verdict ``wait``):
+# the worker must not present it as an answer of the user.
+WAIT_OVER_MARK = "[Automatic: the wait time you asked for is over]"
 
 UNPARSEABLE_QUESTION = (
     "The stage did not end with a parseable `# Stage result` JSON block. "
@@ -50,6 +55,8 @@ class StageResult:
     # {"oos_sharpe": 1.3, "max_drawdown_pct": 18.0}. Non-numeric values dropped.
     metrics: dict = field(default_factory=dict)
     next_hint: str = ""
+    # wait: when the stage wants to go on (no offset = Europe/Berlin, see db).
+    wait_until: Optional[datetime] = None
     # False when the fallback fired (no marker / no JSON / bad verdict).
     parsed: bool = True
 
@@ -210,6 +217,11 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
             parsed=False,
         )
     questions = _str_list(obj.get("questions"))
+    wait_until = _datetime(obj.get("wait_until")) if verdict == "wait" else None
+    if verdict == "wait" and wait_until is None:
+        verdict = "needs_input"
+        questions = [f"Die Stufe will warten, nennt aber keine gültige Uhrzeit "
+                     f"(wait_until={obj.get('wait_until')!r}). Wie soll es weitergehen?"]
     if verdict == "needs_input" and not questions:
         questions = ["The stage asked for input but listed no questions — review its log and answer."]
     return StageResult(
@@ -222,7 +234,18 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         next_hint=str(obj.get("next_hint") or "").strip(),
         parsed=True,
         metrics=_metrics(obj.get("metrics")),
+        wait_until=wait_until,
     )
+
+
+def _datetime(raw: Any) -> Optional[datetime]:
+    """Date AND time; a bare date or clock time is ambiguous -> None."""
+    if not isinstance(raw, str) or not re.match(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw.strip()):
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
 
 
 def _metrics(raw: Any) -> dict:

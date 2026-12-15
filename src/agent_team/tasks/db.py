@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS task_stages (
     duration_ms INTEGER,
     num_turns INTEGER,
     tokens INTEGER,
+    wait_until TEXT,
+    wait_count INTEGER NOT NULL DEFAULT 0,
     error TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
@@ -238,6 +240,11 @@ def _ensure_db() -> Path:
         if scols and "options_json" not in scols:
             # needs_input: tap-able answers the stage offered (Tasks v2 chat).
             cx.execute("ALTER TABLE task_stages ADD COLUMN options_json TEXT")
+        if scols and "wait_until" not in scols:
+            # Verdict `wait`: the stage parked itself until this time (status
+            # awaiting_input); wait_count = waits in a row without the user.
+            cx.execute("ALTER TABLE task_stages ADD COLUMN wait_until TEXT")
+            cx.execute("ALTER TABLE task_stages ADD COLUMN wait_count INTEGER NOT NULL DEFAULT 0")
         if "proposed_at" not in cols:
             # Tasks v2 lead: when the lead recommended the task for start
             # ("Zur Freigabe") and why (lead_note; also the park reason).
@@ -1281,15 +1288,17 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
 
 def _start_stage(
     cx: sqlite3.Connection, task_id: int, stage: dict, now: str,
-    pending_answer: Optional[str] = None,
+    pending_answer: Optional[str] = None, after_wait: bool = False,
 ) -> None:
     cx.execute(
         "UPDATE task_stages SET status='running', attempt=attempt+1, started_at=?, "
-        "finished_at=NULL, error=NULL, pending_answer=?, updated_at=? WHERE id=?",
-        (now, pending_answer, now, stage["id"]),
+        "finished_at=NULL, error=NULL, pending_answer=?, updated_at=?, wait_until=NULL, "
+        "wait_count=CASE WHEN ? THEN wait_count ELSE 0 END WHERE id=?",
+        (now, pending_answer, now, int(after_wait), stage["id"]),
     )
     _set_task(
-        cx, task_id, now, status="running", error=None, stop_reason=None,
+        # paused_reason too: a stale one would hide the next approval.
+        cx, task_id, now, status="running", error=None, stop_reason=None, paused_reason=None,
         last_busy_kind=f"stage_{stage['seq']}",
     )
 
@@ -1322,9 +1331,11 @@ def request_plan(task_id: int) -> Optional[dict]:
         extra = {}
         if task["mode"] != "pipeline" and DEFAULT_AUTOPILOT in AUTOPILOT_LEVELS:
             extra["autopilot"] = DEFAULT_AUTOPILOT
+        # A new plan replaces a wait: the parked stage must not wake up later.
+        cx.execute("UPDATE task_stages SET wait_until=NULL WHERE task_id=?", (task_id,))
         _set_task(
             cx, task_id, now, mode="pipeline", status="planning", stop_reason=None,
-            error=None, last_busy_kind="plan", **extra,
+            error=None, last_busy_kind="plan", paused_reason=None, **extra,
         )
     return get_task(task_id)
 
@@ -1464,10 +1475,12 @@ def skip_stage(task_id: int, seq: int) -> Optional[dict]:
         if stage["role"] in agent_roles.GATE_ROLES:
             raise TransitionError(f"{stage['role']} is a gate stage and cannot be skipped")
         cx.execute(
-            "UPDATE task_stages SET status='skipped', pending_answer=NULL, finished_at=?, "
+            "UPDATE task_stages SET status='skipped', pending_answer=NULL, wait_until=NULL, finished_at=?, "
             "updated_at=? WHERE id=?",
             (now, now, stage["id"]),
         )
+        if stage.get("wait_until"):
+            _set_task(cx, task_id, now, paused_reason=None)
         if task["status"] in ("awaiting_input", "failed"):
             remaining = [
                 s for s in _stage_rows(cx, task_id)
@@ -1548,7 +1561,10 @@ def stop_pipeline(task_id: int) -> Optional[dict]:
             "pending_answer=NULL, updated_at=? WHERE task_id=? AND status='running'",
             (now, now, task_id),
         )
-        _set_task(cx, task_id, now, status="blocked", stop_reason="stopped by user")
+        # A stopped task must not wake up by itself: a waiting stage keeps
+        # its place, but from now on it waits for the user.
+        cx.execute("UPDATE task_stages SET wait_until=NULL WHERE task_id=?", (task_id,))
+        _set_task(cx, task_id, now, status="blocked", stop_reason="stopped by user", paused_reason=None)
     return get_task(task_id)
 
 
@@ -1803,6 +1819,79 @@ def _tests_gate(res, cov: Optional[dict]) -> None:
         }]
 
 
+# Verdict `wait`: a stage may park itself this far ahead / this often in a row
+# before the user is asked instead; a wait found this late (app was down, task
+# sat in the backlog) asks too: the reason for the window may be long gone.
+WAIT_MAX_DAYS = 7
+WAIT_MAX_IN_A_ROW = 5
+WAIT_OVERDUE_HOURS = 12
+WAIT_OPTION_NOW = "Nicht länger warten, jetzt weitermachen"
+
+
+def _check_wait(stage: dict, res) -> None:
+    """Too far ahead or too often: turn the wait into a question."""
+    if res.wait_until.tzinfo is None:
+        res.wait_until = res.wait_until.replace(tzinfo=BERLIN)
+    res.wait_until = res.wait_until.astimezone(BERLIN)
+    when = res.wait_until.strftime("%d.%m.%Y %H:%M")
+    if res.wait_until > datetime.now(BERLIN) + timedelta(days=WAIT_MAX_DAYS):
+        why = f"länger als {WAIT_MAX_DAYS} Tage voraus"
+    elif int(stage.get("wait_count") or 0) >= WAIT_MAX_IN_A_ROW:
+        why = f"schon {WAIT_MAX_IN_A_ROW}-mal hintereinander gewartet"
+    else:
+        return
+    res.verdict = "needs_input"
+    res.questions = [f"Die Stufe will bis {when} warten ({why}). Wie soll es weitergehen?"]
+    res.options = [WAIT_OPTION_NOW]
+
+
+def _park_stage(cx: sqlite3.Connection, task_id: int, stage: dict, res, now: str) -> None:
+    """The stage waits for a time, not for the user: the task sits at
+    plan_ready with a paused_reason (no inbox item) and ``wake_waiting``
+    resumes exactly this stage. The user can answer, skip or stop meanwhile."""
+    when = res.wait_until.strftime("%d.%m. %H:%M")
+    cx.execute(
+        "UPDATE task_stages SET status='awaiting_input', wait_until=?, wait_count=wait_count+1, "
+        "questions_json=?, options_json=? WHERE id=?",
+        (res.wait_until.isoformat(timespec="seconds"),
+         json.dumps([f"Macht am {when} von selbst weiter. Antworten musst du nur, wenn es anders laufen soll."]),
+         json.dumps([WAIT_OPTION_NOW]), stage["id"]),
+    )
+    _set_task(cx, task_id, now, status="plan_ready", last_busy_kind=None,
+              paused_reason=f"Wartet bis {when}: {stage['role']}")
+
+
+def wake_waiting() -> list[int]:
+    """Resume every parked stage whose time has come; returns the task ids.
+    No new approval and no budget gate: it continues a run that was already
+    started (like an answer does), and the window it waited for may be short."""
+    woken: list[int] = []
+    current, now = datetime.now(BERLIN), _now()
+    with _tx() as cx:
+        rows = cx.execute(
+            "SELECT s.id, s.task_id, s.seq, s.wait_until FROM task_stages s JOIN tasks t ON t.id=s.task_id "
+            "WHERE s.status='awaiting_input' AND s.wait_until IS NOT NULL AND t.status='plan_ready' "
+            "ORDER BY t.prio ASC, s.wait_until ASC").fetchall()
+        for r in rows:
+            due = datetime.fromisoformat(r["wait_until"])
+            if current < due or any(s["status"] == "running" for s in _stage_rows(cx, r["task_id"])):
+                continue
+            if current - due > timedelta(hours=WAIT_OVERDUE_HOURS):
+                cx.execute(
+                    "UPDATE task_stages SET wait_until=NULL, questions_json=?, updated_at=? WHERE id=?",
+                    (json.dumps([f"Die Stufe wollte am {due.strftime('%d.%m. %H:%M')} weitermachen, das wurde "
+                                 "verpasst. Soll sie jetzt weitermachen?"]), now, r["id"]))
+                _set_task(cx, r["task_id"], now, status="awaiting_input", paused_reason=None)
+                continue
+            _start_stage(
+                cx, r["task_id"], dict(r), now, after_wait=True,
+                pending_answer=f"{stage_result.WAIT_OVER_MARK} It is now {current.isoformat(timespec='minutes')} "
+                "(Europe/Berlin). Check the time and the current state again (the window may have moved, other "
+                "tasks may have changed the checkout or the containers), then finish the rest of this stage.")
+            woken.append(r["task_id"])
+    return woken
+
+
 def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                    evidence: Optional[dict] = None) -> Optional[dict]:
     """Worker finished a stage. Parses the result and applies the gates.
@@ -1862,6 +1951,8 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                 ]
                 res.summary = (res.summary + " — Kennzahl-Prüfung: " + "; ".join(failed)).strip(" —")
         _suite_gate(res, evidence)
+        if res.verdict == "wait":
+            _check_wait(stage, res)
         if res.metrics:
             src = (f" (aus {evidence['file']} gerechnet; Auditor: "
                    + ", ".join(f"{k}={v:g}" for k, v in agent_metrics.items()) + ")"
@@ -1879,6 +1970,9 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                 now, stage["id"],
             ),
         )
+        if res.verdict == "wait":
+            _park_stage(cx, task_id, stage, res, now)
+            return _task_row(cx, task_id)
         if res.verdict == "needs_input":
             cx.execute(
                 "UPDATE task_stages SET status='awaiting_input' WHERE id=?", (stage["id"],)
@@ -1991,6 +2085,8 @@ def resume_budget_paused(task_id: int) -> Optional[dict]:
         if not task or task["status"] != "plan_ready" or not (task.get("paused_reason") or ""):
             return None
         stages = _stage_rows(cx, task_id)
+        if any(s["status"] == "awaiting_input" and s.get("wait_until") for s in stages):
+            return None  # a stage waits for a time: wake_waiting() resumes it
         if blocking_stage(stages) is not None or any(s["status"] == "running" for s in stages):
             _set_task(cx, task_id, now, paused_reason=None)
             return _task_row(cx, task_id)

@@ -254,3 +254,11 @@ def test_hands_off_allow_is_listed():
     stage = {"seq": 1, "goal": "g", "attempt": 1, "role": role.id, "kind": "implement", "status": "running"}
     p = pipeline.build_stage_prompt(task, stage, [stage], role, frozenset(), ("demo-test-db: ok",))
     assert "hands-off rules" in p and "- demo-test-db: ok" in p
+
+
+def test_resume_after_a_wait_is_not_a_user_answer():
+    from agent_team.tasks import stage_result
+    note = stage_result.WAIT_OVER_MARK + " It is now 22:10."
+    for fresh in (False, True):
+        text = pipeline.build_resume_prompt({"output": "halb fertig", "questions": []}, note, fresh=fresh)
+        assert note in text and "User answer" not in text and "# Stage result" in text

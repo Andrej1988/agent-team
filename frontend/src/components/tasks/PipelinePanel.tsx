@@ -56,6 +56,7 @@ const VERDICT_STYLE: Record<string, string> = {
   pass: 'text-green-400',
   fail: 'text-red-300',
   needs_input: 'text-violet-300',
+  wait: 'text-slate-300',
   blocked: 'text-orange-300',
 }
 const KIND_STYLE: Record<string, string> = {
@@ -568,7 +569,7 @@ export default function PipelinePanel({
       {awaiting && (status === 'awaiting_input' || status === 'plan_ready') && (
         <div id={`task-answer-${task.id}`} className="rounded border border-violet-900/60 bg-slate-950 p-2">
           <div className="mb-1 text-[10px] uppercase tracking-wider text-violet-300">
-            Stage {awaiting.seq} ({roleById.get(awaiting.role)?.label ?? awaiting.role}) needs your input
+            Stage {awaiting.seq} ({roleById.get(awaiting.role)?.label ?? awaiting.role}) {task.paused_reason ? 'is waiting for a time' : 'needs your input'}
           </div>
           <ul className="mb-1 flex flex-col gap-0.5 text-[12px] text-slate-200">
             {awaiting.questions.map((q, i) => <li key={i}>• {q}</li>)}

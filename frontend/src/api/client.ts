@@ -618,7 +618,7 @@ export type TaskMode = 'simple' | 'pipeline'
 export type AutopilotLevel = 'off' | 'full-bots'
 export type StageKind = 'advise' | 'implement'
 export type StageStatus = 'pending' | 'running' | 'awaiting_input' | 'done' | 'failed' | 'skipped'
-export type StageVerdict = 'pass' | 'fail' | 'needs_input' | 'blocked'
+export type StageVerdict = 'pass' | 'fail' | 'needs_input' | 'blocked' | 'wait'
 
 export interface StageFinding {
   id: string

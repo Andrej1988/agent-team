@@ -975,3 +975,105 @@ def test_stage_result_unescaped_inner_quote_is_repaired():
     res = stage_result.parse_stage_result(text)
     assert res.parsed and res.verdict == "pass"
     assert "„veralteten\"" in res.summary
+
+
+# ---------------------------------------------------------------------------
+# Verdict `wait`: a stage parks itself until a time
+# ---------------------------------------------------------------------------
+
+def wait_text(when, summary="Teil 1 fertig"):
+    body = {"verdict": "wait", "summary": summary, "wait_until": when}
+    return f"# Stage result\n```json\n{json.dumps(body)}\n```\n"
+
+
+def _at(db, monkeypatch, when):
+    """Freeze the module's clock."""
+    from datetime import datetime as real
+
+    class Frozen(real):
+        @classmethod
+        def now(cls, tz=None):
+            return when.astimezone(tz) if tz else when
+    monkeypatch.setattr(db, "datetime", Frozen)
+
+
+def _waiting(db, monkeypatch, when="2026-12-15T22:10"):
+    from datetime import datetime
+    _at(db, monkeypatch, datetime(2026, 12, 15, 16, 19, tzinfo=db.BERLIN))
+    task, _ = make_pipeline(db, ["implementation-engineer", "reviewer"])
+    tid = task["id"]
+    db.request_next_stage(tid)
+    s = _running(db, tid)[0]
+    db.complete_stage(tid, s["seq"], s["attempt"], wait_text(when))
+    return tid, s["seq"]
+
+
+def test_wait_parks_and_wakes_the_same_stage(db, monkeypatch):
+    from datetime import datetime
+    tid, seq = _waiting(db, monkeypatch)
+    task = db.get_task(tid)
+    assert task["status"] == "plan_ready" and task["paused_reason"].startswith("Wartet bis 15.12. 22:10")
+    assert db.resume_budget_paused(tid) is None  # the budget loop leaves it alone
+    assert db.get_task(tid)["paused_reason"]
+    assert db.wake_waiting() == []  # too early
+    _at(db, monkeypatch, datetime(2026, 12, 15, 22, 10, 5, tzinfo=db.BERLIN))
+    assert db.wake_waiting() == [tid]
+    s = _stages(db, tid)[seq]
+    assert s["status"] == "running" and s["attempt"] == 2 and s["wait_until"] is None
+    assert s["pending_answer"].startswith(stage_result.WAIT_OVER_MARK)
+    assert not db.get_task(tid)["paused_reason"]
+    assert db.wake_waiting() == []
+    # Next approval is visible again (no stale pause hides it).
+    db.complete_stage(tid, seq, 2, stage_text("pass"))
+    assert db.get_task(tid)["status"] == "plan_ready" and not db.get_task(tid)["paused_reason"]
+
+
+def test_wait_can_be_answered_skipped_or_stopped(db, monkeypatch):
+    from datetime import datetime
+    late = datetime(2026, 12, 15, 22, 11, tzinfo=db.BERLIN)
+    tid, seq = _waiting(db, monkeypatch)
+    assert db.answer_stage(tid, seq, "jetzt")["status"] == "running"
+    tid2, seq2 = _waiting(db, monkeypatch)
+    db.skip_stage(tid2, seq2)
+    assert not db.get_task(tid2)["paused_reason"]
+    tid3, _ = _waiting(db, monkeypatch)
+    db.stop_pipeline(tid3)
+    db.resume_pipeline(tid3)
+    tid4, _ = _waiting(db, monkeypatch)
+    db.request_plan(tid4)
+    _at(db, monkeypatch, late)
+    assert db.wake_waiting() == []  # a stop / new plan cancels the wait for good
+    assert all(s["wait_until"] is None for t in (tid, tid2, tid3, tid4) for s in db.list_stages(t))
+
+
+def test_wait_bounds_turn_into_questions(db, monkeypatch):
+    from datetime import datetime, timedelta
+    for bad in ("2026-12-24T10:00", "22:10", "2026-12-16", None, "morgen"):
+        tid, seq = _waiting(db, monkeypatch, bad)
+        assert db.get_task(tid)["status"] == "awaiting_input", bad
+        assert _stages(db, tid)[seq]["questions"], bad
+    # Too many in a row
+    tid, seq = _waiting(db, monkeypatch)
+    now = datetime(2026, 12, 15, 22, 10, tzinfo=db.BERLIN)
+    for _ in range(db.WAIT_MAX_IN_A_ROW):
+        _at(db, monkeypatch, now)
+        assert db.wake_waiting() == [tid]
+        now += timedelta(hours=1)
+        s = _stages(db, tid)[seq]
+        db.complete_stage(tid, seq, s["attempt"], wait_text(now.isoformat()))
+    assert db.get_task(tid)["status"] == "awaiting_input"
+    # Missed by far (app was down): ask, do not deploy a day late
+    tid, seq = _waiting(db, monkeypatch)
+    _at(db, monkeypatch, datetime(2026, 12, 16, 15, 0, tzinfo=db.BERLIN))
+    assert db.wake_waiting() == []
+    assert db.get_task(tid)["status"] == "awaiting_input"
+
+
+def test_wait_card_says_when_and_offers_to_go_on(db, monkeypatch):
+    from agent_team.tasks import mirror
+    tid, seq = _waiting(db, monkeypatch)
+    task, stages = db.get_task(tid), db.list_stages(tid)
+    cards = mirror.changes(task, stages, {"status": "running", "paused": "", "stages": {
+        str(seq): ["running", ""], **{str(s["seq"]): ["pending", ""] for s in stages if s["seq"] != seq}}})
+    assert len(cards) == 1 and "wartet bis 15.12. um 22:10" in cards[0]["title"]
+    assert any(a["data"] == f"opt:{tid}:{seq}:0" for a in mirror.available_actions(task, stages))

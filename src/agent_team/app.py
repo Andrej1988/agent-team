@@ -135,6 +135,22 @@ async def resume_loop() -> None:
         await asyncio.sleep(300)
 
 
+async def wake_loop() -> None:
+    """Resume stages that asked to wait for a time (verdict ``wait``). Own
+    loop, every 30 s: the window they wait for can be short."""
+    while True:
+        for p in projects.all_projects():
+            if not p.tasks:
+                continue
+            try:
+                with projects.use(p):
+                    for tid in await asyncio.to_thread(tasks_db.wake_waiting):
+                        log.info("wait over: resumed %s#%s", p.id, tid)
+            except Exception as e:
+                log.warning("wake loop %s: %s", p.id, e)
+        await asyncio.sleep(30)
+
+
 async def mirror_loop() -> None:
     """Task chats: post pipeline state changes (tasks/mirror.py)."""
     while True:
@@ -148,7 +164,7 @@ async def mirror_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     tasks_db.budget_gate = _budget_gate
-    loops = [asyncio.create_task(resume_loop()), asyncio.create_task(mirror_loop())]
+    loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop())]
     if os.environ.get("AT_INBOX_PUSH", "1") == "1":
         loops.append(asyncio.create_task(inbox.notify_loop()))
     yield

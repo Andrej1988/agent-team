@@ -171,6 +171,14 @@ Pro Task gibt es zwei Stufen:
   Freigabe-Rolle.
 - **Jede Stufe bestätigen.**
 
+**Warten auf ein Zeitfenster:** Darf eine Stufe den Rest erst später machen
+(z. B. Neustart erst nach Geschäftsschluss), endet sie mit dem Verdikt `wait`
+und `wait_until` (Europe/Berlin, höchstens 7 Tage voraus). Der Task steht dann
+auf „Pausiert: Wartet bis …“, und genau diese Stufe macht zur Uhrzeit von
+selbst weiter, auch eine schon freigegebene Deploy-Stufe. Früher weitermachen,
+überspringen oder stoppen geht jederzeit. Nach 5 Wartezeiten in Folge oder wenn
+die Uhrzeit um mehr als 12 Stunden verpasst wurde, fragt die Stufe den User.
+
 Fest eingebaut und nicht einstellbar:
 - Freigabe-Rollen (`confirm_roles`, z. B. Deploy) starten nur per Klick.
 - Stufen auf Live-Repos (`live_repos`) laufen „hands-off“ bis zur
