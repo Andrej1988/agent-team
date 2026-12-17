@@ -37,8 +37,8 @@ export function until(ts: number | null, now = Date.now() / 1000): string {
   return `${Math.floor(h / 24)} T ${h % 24} h`
 }
 
-// Claude can report the week only (seen 2026-12-17 after a limit reset).
-const NO_FIVE = 'kein 5-h-Limit gemeldet'
+// Plans without a 5-h limit (Claude Ultra, verified) report the week only.
+const NO_FIVE = 'kein 5-h-Limit'
 
 // Always-visible usage in the header: week %, 5-h %, time to the 5-h reset.
 export function HeaderBudget() {
