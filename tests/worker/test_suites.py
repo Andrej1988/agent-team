@@ -511,3 +511,22 @@ def test_baseline_never_shares_a_red_result_or_one_with_own_work(system):
     ws = workspace.ensure(system, 45, ["app"])
     (ws / "app" / "a.py").write_text("x = 2\n")
     assert test_gate.baseline(system, 45, task, CFG, "")[0] == "ask"
+
+
+def test_deploy_repos_ignores_docs_tests_and_agent_notes(system):
+    ws = workspace.ensure(system, 50, ["app", "lib"])
+    (ws / "app" / "README.md").write_text("doc\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_a.py").write_text("def test_a(): pass\n")
+    (ws / "app" / "tests" / "fixture.pdf").write_bytes(b"%PDF \x89")
+    (ws / "app" / ".claude").mkdir()
+    (ws / "app" / ".claude" / "notes.json").write_text("{}\n")
+    workspace.commit(system, 50, "docs and tests", ENV)
+    assert test_gate.deploy_repos(system, 50) == []
+    (ws / "lib" / "b.py").unlink()                   # a deleted code file counts
+    (ws / "app" / "settings.yaml").write_text("a: 1\n")
+    workspace.commit(system, 50, "code", ENV)
+    assert test_gate.deploy_repos(system, 50) == ["app", "lib"]
+    # kept in the state file across later writes
+    workspace.write_state(system, 50, {"applied": ["x"], "deploy_repos": ["app", "lib"]})
+    assert workspace.write_state(system, 50)["deploy_repos"] == ["app", "lib"]

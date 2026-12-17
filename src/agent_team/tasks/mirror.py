@@ -470,7 +470,15 @@ def done_card(task: dict, stages: list[dict]) -> dict:
             buttons = [[{"label": f"In {target} übernehmen (mergen, ohne Deploy)", "data": f"apply:{tid}"}], *buttons]
         elif st.get("applied"):
             parts.append("Übernommen: " + ", ".join(st["applied"]))
-            if not released:
+            changed = st.get("deploy_repos")   # None: applied before the worker recorded it
+            if released:
+                pass
+            elif changed == []:
+                parts.append("Nichts zu deployen: nur Doku, Tests oder Notizen geändert.")
+            elif changed:
+                parts.append("Noch nicht deployt. Code oder Konfiguration geändert in: " + ", ".join(changed))
+                buttons = [[{"label": "Deployen lassen", "data": f"deploy:{tid}"}], *buttons]
+            else:
                 buttons = [deploy, *buttons]
     elif not released and task.get("repos") and not any(
             s["status"] == "done" and s["role"] not in agent_roles.GATE_ROLES for s in stages):

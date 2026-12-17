@@ -347,3 +347,20 @@ def test_replan_with_note_puts_the_hint_into_the_task(lead_project, monkeypatch)
     details = db.get_task(t["id"])["details"]
     assert details.startswith("Ausgangslage.") and "Hinweis zum Neu-Planen" in details and "IMP-5 herausnehmen" in details
     assert c.post(f"/p/demo/api/tasks/{db.create_task('y', 'd', 2, [])['id']}/plan").status_code == 200  # no body
+
+
+def test_done_card_offers_a_deploy_only_when_something_deployable_changed(lead_project, monkeypatch):
+    task = {"id": 115, "status": "done", "repos": ["demo-swing"]}
+    stages = [{"seq": 1, "role": "implementation-engineer", "status": "done", "verdict": "pass", "summary": "ok"}]
+    state = {"applied": ["demo-swing → main abc1234"], "repos": {}}
+    monkeypatch.setattr(mirror, "worktree_state", lambda tid: state)
+    # applied before the worker recorded what changed: as before
+    card = mirror.done_card(task, stages)
+    assert [r[0]["data"] for r in card["buttons"]] == ["deploy:115", "archive:115"]
+    state["deploy_repos"] = []                       # only docs, tests, notes
+    card = mirror.done_card(task, stages)
+    assert [r[0]["data"] for r in card["buttons"]] == ["archive:115"] and "Nichts zu deployen" in card["text"]
+    state["deploy_repos"] = ["demo-swing"]
+    card = mirror.done_card(task, stages)
+    assert card["buttons"][0][0] == {"label": "Deployen lassen", "data": "deploy:115"}
+    assert "geändert in: demo-swing" in card["text"]

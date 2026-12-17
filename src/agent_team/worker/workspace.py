@@ -323,7 +323,7 @@ def write_state(lay: Layout, task_id: int, extra: Optional[dict] = None) -> dict
             old = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
-        for k in ("applied", "applied_at", "suites", "suites_baseline"):  # survive later writes
+        for k in ("applied", "applied_at", "deploy_repos", "suites", "suites_baseline"):  # survive later writes
             if k in old and k not in st:
                 st[k] = old[k]
         path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")

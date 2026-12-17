@@ -1529,6 +1529,14 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
             WS, tid, SUITES, identity,
             on_run=lambda repos: _notify_task(tid, "🧪 Tests vor dem Übernehmen",
                                               f"Ganze Suiten nach dem Rebase: {repos} …"))
+    # What the branch changes, read before the live branch moves: the ✅ card
+    # offers a deploy only when there is something a service could use.
+    deploy: list[str] | None = None
+    try:
+        workspace.commit(WS, tid, f"Task #{tid}: letzte Änderungen vor dem Übernehmen", identity)
+        deploy = test_gate.deploy_repos(WS, tid)
+    except Exception:  # noqa: BLE001 — unknown: the card keeps offering the deploy
+        log.exception("[task %s] changed files not readable", tid)
     if workspace.APPLY_MODE == "pr":
         task = tasks_api.get_task(tid) or {}
         title = f"{task.get('title') or f'Task #{tid}'}"
@@ -1537,7 +1545,10 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         out = workspace.publish_pr(WS, tid, title, body, identity, check=check)
     else:
         out = workspace.apply(WS, tid, identity, check=check)
-    workspace.write_state(WS, tid, {"applied": out, "applied_at": _now_iso()} if out else None)
+    extra = {"applied": out, "applied_at": _now_iso()} if out else None
+    if extra and deploy is not None:
+        extra["deploy_repos"] = deploy
+    workspace.write_state(WS, tid, extra)
     return out
 
 
@@ -1565,9 +1576,17 @@ def _handle_apply(tid: int) -> None:
                          "Review und Merge machst du auf GitHub; danach räumt der Worker den Arbeitsordner auf.",
                          [[{"label": "Abschließen – Chat archivieren", "data": f"archive:{tid}"}]])
         elif out:
-            _notify_task(tid, "⇢ Übernommen", "\n".join(out) + "\n\nLokal gemergt — noch nicht deployt, kein Push.",
-                         [[{"label": "Deployen lassen (falls nötig)", "data": f"deploy:{tid}"}],
-                          [{"label": "Abschließen – Chat archivieren", "data": f"archive:{tid}"}]])
+            deploy = test_gate.read_state(WS, tid).get("deploy_repos")
+            finish = [{"label": "Abschließen – Chat archivieren", "data": f"archive:{tid}"}]
+            if deploy == []:
+                _notify_task(tid, "⇢ Übernommen", "\n".join(out) + "\n\nLokal gemergt, kein Push. Nichts zu "
+                             "deployen: nur Doku, Tests oder Notizen geändert.", [finish])
+            else:
+                where = f" Geändert: {', '.join(deploy)}." if deploy else ""
+                label = "Deployen lassen" if deploy else "Deployen lassen (falls nötig)"
+                _notify_task(tid, "⇢ Übernommen",
+                             "\n".join(out) + f"\n\nLokal gemergt — noch nicht deployt, kein Push.{where}",
+                             [[{"label": label, "data": f"deploy:{tid}"}], finish])
         else:
             _notify_task(tid, "Nichts zu übernehmen",
                          f"Branch {workspace.branch(tid)} hat nichts, was nicht schon im Live-Ordner ist.",

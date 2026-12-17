@@ -294,6 +294,23 @@ def docs_only(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
     return True
 
 
+NOTES_RE = re.compile(r"(^|/)\.claude/")
+
+
+def deploy_repos(lay: workspace.Layout, tid: int) -> list[str]:
+    """Repos where the task's branch changes something a running service
+    could use: any file that is not documentation, a test (fixtures included)
+    or an agent note under ``.claude/``. Committed changes vs the live branch,
+    deletions included — call it before "Übernehmen" moves the live branch."""
+    out = []
+    for name, p in workspace.worktrees(lay, tid):
+        base = workspace.live_branch(workspace._main_repo(lay, name))
+        files = [f for f in workspace._git(p, "diff", "--name-only", f"{base}...HEAD").splitlines() if f.strip()]
+        if any(not (is_doc(f) or is_test(f) or NOTES_RE.search(f)) for f in files):
+            out.append(name or ".")
+    return out
+
+
 def task_changes(lay: workspace.Layout, tid: int) -> dict[str, list[str]]:
     """Every repo of the task -> files changed vs the live branch, committed
     or still in the working tree (untracked included)."""
