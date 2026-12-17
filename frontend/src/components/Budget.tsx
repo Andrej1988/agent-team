@@ -37,6 +37,9 @@ export function until(ts: number | null, now = Date.now() / 1000): string {
   return `${Math.floor(h / 24)} T ${h % 24} h`
 }
 
+// Claude can report the week only (seen 2026-12-17 after a limit reset).
+const NO_FIVE = 'kein 5-h-Limit gemeldet'
+
 // Always-visible usage in the header: week %, 5-h %, time to the 5-h reset.
 export function HeaderBudget() {
   const [b, setB] = useState<BudgetInfo | null>(null)
@@ -50,14 +53,15 @@ export function HeaderBudget() {
   }, [])
   if (!b) return null
   const d = b.decision
+  const noFive = d.five_hour_used == null             // then the countdown is the week's
   const hot = (v: number | null, at: number) => (v != null && v >= at ? 'text-amber-300' : 'text-slate-200')
   return (
-    <Link to="/settings" title={`Woche ${d.week_used ?? '—'} % (Soll ${d.week_target ?? '—'} %), Reset ${when(d.week_resets_at)} · 5 h ${d.five_hour_used ?? '—'} %, Reset in ${until(d.five_hour_resets_at)}`}
+    <Link to="/settings" title={`Woche ${d.week_used ?? '—'} % (Soll ${d.week_target ?? '—'} %), Reset ${when(d.week_resets_at)} · ${noFive ? NO_FIVE : `5 h ${d.five_hour_used} %, Reset in ${until(d.five_hour_resets_at)}`}`}
       className="flex items-center gap-1.5 whitespace-nowrap rounded px-2 py-1 text-[11px] leading-tight text-slate-400 hover:bg-slate-800">
       <Gauge size={13} className={d.allowed ? 'text-emerald-400' : 'text-amber-400'} />
       <span>W <b className={`font-semibold ${hot(d.week_used, 90)}`}>{d.week_used ?? '—'}%</b></span>
-      <span>5h <b className={`font-semibold ${hot(d.five_hour_used, 80)}`}>{d.five_hour_used ?? '—'}%</b></span>
-      <span>↻ {until(d.five_hour_resets_at)}</span>
+      {!noFive && <span>5h <b className={`font-semibold ${hot(d.five_hour_used, 80)}`}>{d.five_hour_used}%</b></span>}
+      <span>↻ {until(noFive ? d.week_resets_at : d.five_hour_resets_at)}</span>
     </Link>
   )
 }
@@ -77,7 +81,7 @@ export function BudgetStrip() {
       <div className="mb-1 flex items-center gap-2">
         <Gauge size={13} />
         <span>Woche {d.week_used ?? '—'} % <span className="text-slate-500">/ Soll {d.week_target ?? '—'} %</span></span>
-        <span className="text-slate-500">· 5 h {d.five_hour_used ?? '—'} %</span>
+        <span className="text-slate-500">· {d.five_hour_used == null ? NO_FIVE : `5 h ${d.five_hour_used} %`}</span>
         <span className={`ml-auto rounded px-1.5 ${d.allowed ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'}`}>
           {d.allowed ? 'Teams frei' : 'Teams gebremst'}
         </span>
@@ -123,7 +127,7 @@ export function BudgetSettings() {
       <div className="mt-3 space-y-1 text-sm">
         <div className="flex justify-between"><span>Woche</span><span>{d.week_used ?? '—'} % · Soll {d.week_target ?? '—'} % · Reset {when(d.week_resets_at)}</span></div>
         <WeekBar used={d.week_used} target={d.week_target} />
-        <div className="flex justify-between pt-1"><span>5-h-Fenster</span><span>{d.five_hour_used ?? '—'} % · Reset {when(d.five_hour_resets_at)}</span></div>
+        <div className="flex justify-between pt-1"><span>5-h-Fenster</span><span>{d.five_hour_used == null ? NO_FIVE : `${d.five_hour_used} % · Reset ${when(d.five_hour_resets_at)}`}</span></div>
         <div className="flex justify-between text-slate-400"><span>Messung</span><span>{ago(d.sample_age_s)} ({b.latest?.source ?? '—'})</span></div>
         <div className={`mt-1 rounded px-2 py-1 ${d.allowed ? 'bg-emerald-500/10 text-emerald-200' : 'bg-amber-500/10 text-amber-200'}`}>
           {d.allowed ? 'Teams dürfen arbeiten' : 'Teams gebremst'} — {d.reason}{d.reserve_released ? ' (Reserve freigegeben)' : ''}
