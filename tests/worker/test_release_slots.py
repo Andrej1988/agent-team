@@ -66,3 +66,13 @@ def test_waiting_release_is_noted_once(monkeypatch):
 
     asyncio.run(go())
     assert len(posted) == 1 and posted[0][:2] == (2, "stage_4") and "#1" in posted[0][2]
+
+
+def test_waiting_releases_come_before_fresh_stages():
+    def cand(tid, prio, at, role):
+        return ({"id": tid, "prio": prio, "updated_at": at}, [], _stage(1, role))
+
+    order = sorted([cand(1, 1, "2026-01-01T10:00", "developer"), cand(2, 2, "2026-01-01T11:00", "integration-ops"),
+                    cand(3, 1, "2026-01-01T09:00", "developer"), cand(4, 3, "2026-01-01T08:00", "integration-ops")],
+                   key=worker._stage_order)
+    assert [c[0]["id"] for c in order] == [2, 4, 3, 1]

@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -94,26 +95,76 @@ def _live_reusable(live: Optional[dict], now: Optional[float] = None) -> dict:
     return {k: v for k, v in (live.get("repos") or {}).items() if isinstance(v, dict)}
 
 
+# Starting points measured for other tasks: repo -> {head, ok, summary, at}.
+# Several tasks started together stand on the same live commit; each used to
+# run the same suite again, one after the other (suites never run side by
+# side), so the last one waited for all the others before its agent started.
+SHARED_REUSE_S = 24 * 3600
+_BASELINE_LOCK = threading.Lock()
+
+
+def _shared_path(lay: workspace.Layout) -> Optional[Path]:
+    return lay.control / "suites" / "baseline-heads.json" if lay.control else None
+
+
+def _shared_load(lay: workspace.Layout, now: Optional[float] = None) -> dict:
+    p = _shared_path(lay)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8")) if p else {}
+    except (OSError, ValueError):
+        return {}
+    now = now or time.time()
+    return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("ok") and v.get("head")
+            and now - float(v.get("at") or 0) <= SHARED_REUSE_S}
+
+
+def _shared_save(lay: workspace.Layout, results: list[suites.Result]) -> None:
+    p = _shared_path(lay)
+    green = {r.repo: {"head": r.head, "ok": True, "summary": r.summary, "at": time.time()}
+             for r in results if r.ok and r.head}
+    if p is None or not green:
+        return
+    try:
+        data = _shared_load(lay)
+        data.update(green)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except OSError as e:
+        log.warning("shared baseline results not saved: %s", e)
+
+
 def _baseline_run(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite], paths: dict[str, Path],
                   env: Optional[dict], live: Optional[dict]) -> list[suites.Result]:
-    """Suites of the starting point; a repo still on the commit the daily
-    live run found green (and without own work) takes that result."""
-    known = _live_reusable(live)
-    repos = workspace.state(lay, tid)["repos"] if known else {}
-    reused, todo = [], {}
-    for key, p in paths.items():
-        rec, st = known.get(key) or {}, repos.get(key) or {}
-        head = suites.git_head(p) if rec.get("ok") and rec.get("head") else ""
-        if head and head == rec["head"] and not st.get("ahead") and not st.get("dirty"):
-            reused.append(suites.Result(key, True, 0, 0.0,
-                                        f"{rec.get('summary') or 'grün'} (Nachtlauf, gleicher Commit)",
-                                        head=head))
-        else:
-            todo[key] = p
-    if reused:
-        log.info("[task %s] baseline: live run reused for %s", tid, ", ".join(sorted(r.repo for r in reused)))
-    results = reused + (suites.run_many(cfg, todo, str(tid), env) if todo else [])
-    return sorted(results, key=lambda r: r.repo)
+    """Suites of the starting point; a repo still on a commit found green
+    before (the daily live run, or another task's starting point) and
+    without own work takes that result. One task at a time: the next one
+    waiting sees what this one measured."""
+    with _BASELINE_LOCK:
+        nightly, shared = _live_reusable(live), _shared_load(lay)
+        repos = workspace.state(lay, tid)["repos"]
+        reused, todo, clean = [], {}, set()
+        for key, p in paths.items():
+            st = repos.get(key) or {}
+            if st.get("ahead") or st.get("dirty") or "error" in st:
+                todo[key] = p
+                continue
+            clean.add(key)
+            head = suites.git_head(p)
+            for rec, src in ((nightly.get(key) or {}, "Nachtlauf"), (shared.get(key) or {}, "anderer Task")):
+                if head and rec.get("ok") and rec.get("head") == head:
+                    reused.append(suites.Result(key, True, 0, 0.0,
+                                                f"{rec.get('summary') or 'grün'} ({src}, gleicher Commit)",
+                                                head=head))
+                    break
+            else:
+                todo[key] = p
+        if reused:
+            log.info("[task %s] baseline: result reused for %s", tid, ", ".join(sorted(r.repo for r in reused)))
+        ran = suites.run_many(cfg, todo, str(tid), env) if todo else []
+        _shared_save(lay, [r for r in ran if r.repo in clean])
+        return sorted(reused + ran, key=lambda r: r.repo)
 
 
 def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.Suite],

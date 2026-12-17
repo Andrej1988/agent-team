@@ -1861,6 +1861,14 @@ def _release_stage_slot(task: dict, stage: dict, slot, implement: bool) -> None:
     _release_wait_noted.discard((tid, seq))
 
 
+def _stage_order(cand: tuple) -> tuple:
+    """Order of the stages waiting for a slot: releases first (the user
+    approved them, and every hour they wait the live branch moves further
+    away from the reviewed state), then by priority and age."""
+    task, _stages, stage = cand
+    return (0 if stage.get("role") in CONFIRM_ROLES else 1, task["prio"], task["updated_at"])
+
+
 async def _run_stage_slot(task: dict, stage: dict, isolated: bool = False, claimed=None) -> None:
     slot, implement = claimed or _claim_stage_slot(task, stage, isolated)
     try:
@@ -2143,9 +2151,8 @@ async def poll_loop() -> None:
             bg.add(asyncio.create_task(_run_plan_slot(task)))
 
         # --- Pipeline: the one running stage per task
-        stage_cands = [t for t in running if t["id"] not in _in_flight_stage_tasks]
-        stage_cands.sort(key=lambda t: (t["prio"], t["updated_at"]))
-        for task in stage_cands:
+        stage_cands = []
+        for task in [t for t in running if t["id"] not in _in_flight_stage_tasks]:
             try:
                 stages = await asyncio.to_thread(tasks_api.list_stages, task["id"])
             except _API_ERRORS as e:
@@ -2154,6 +2161,9 @@ async def poll_loop() -> None:
             stage = next((s for s in stages if s.get("status") == "running"), None)
             if stage is None:
                 continue  # backend flipped it meanwhile; next poll re-checks
+            stage_cands.append((task, stages, stage))
+        stage_cands.sort(key=_stage_order)
+        for task, stages, stage in stage_cands:
             isolated = stage.get("role") not in CONFIRM_ROLES and _uses_workspace(task, stages)
             if stage.get("role") in CONFIRM_ROLES and \
                     (other := _release_blocker(task["id"], _release_repos(task))) is not None:

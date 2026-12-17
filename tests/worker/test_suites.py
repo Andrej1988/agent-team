@@ -483,3 +483,31 @@ def test_code_changed_sees_uncommitted_code_but_not_docs(system):
     assert test_gate.code_changed(system, 34) is False
     (ws / "app" / "new.py").write_text("y = 1\n")
     assert test_gate.code_changed(system, 34) is True
+
+
+def test_baseline_takes_another_tasks_result_on_the_same_commit(system):
+    # Tasks started together stand on the same live commit: one run serves all.
+    task = {"repos": ["app"]}
+    workspace.ensure(system, 40, ["app"])
+    workspace.ensure(system, 41, ["app"])
+    assert test_gate.baseline(system, 40, task, CFG, "")[0] == "go"          # really ran, green
+    assert test_gate.baseline(system, 41, task, NORUN, "")[0] == "go"        # NORUN would be red
+    assert "anderer Task" in test_gate.read_state(system, 41)["suites_baseline"]["repos"]["app"]["summary"]
+    # the live branch moved on: measured again
+    (system.main_root / "app" / "c.py").write_text("z = 1\n")
+    git(system.main_root / "app", "add", "c.py")
+    git(system.main_root / "app", "commit", "-q", "-m", "other")
+    workspace.ensure(system, 42, ["app"])
+    assert test_gate.baseline(system, 42, task, NORUN, "")[0] == "ask"
+
+
+def test_baseline_never_shares_a_red_result_or_one_with_own_work(system):
+    task = {"repos": ["app"]}
+    workspace.ensure(system, 43, ["app"])
+    assert test_gate.baseline(system, 43, task, NORUN, "")[0] == "ask"       # red: not stored
+    workspace.ensure(system, 44, ["app"])
+    assert test_gate.baseline(system, 44, task, CFG, "")[0] == "go"          # ran itself
+    # a worktree with own work is measured itself, whatever is stored
+    ws = workspace.ensure(system, 45, ["app"])
+    (ws / "app" / "a.py").write_text("x = 2\n")
+    assert test_gate.baseline(system, 45, task, CFG, "")[0] == "ask"

@@ -79,6 +79,7 @@ def layout(control: Optional[Path] = None) -> Optional[Layout]:
     return Layout(Path(main), Path(wt), control)
 
 
+APPLY_ROUNDS = 3   # "Übernehmen": checks repeated at most this often when the live branch moves meanwhile
 APPLY_MODE = (os.environ.get("WORKER_APPLY_MODE") or "merge").strip().lower()
 BRANCH_PREFIX = os.environ.get("AT_TASK_BRANCH_PREFIX") or "task/"
 
@@ -88,7 +89,10 @@ def branch(task_id: int) -> str:
 
 
 def _git(cwd: Path, *args: str, env: Optional[dict] = None, check: bool = True) -> str:
+    # errors="replace": a patch may carry bytes that are not UTF-8 (a PDF git
+    # takes for text) — that must not fail the call.
     r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
                        env={**os.environ, "GIT_EDITOR": "true", **(env or {})}, timeout=300)
     if check and r.returncode != 0:
         raise GitError(f"git {' '.join(args)} ({cwd}): {(r.stderr or r.stdout).strip()[:1500]}")
@@ -427,7 +431,24 @@ def apply(lay: Layout, task_id: int, env: Optional[dict] = None,
             raise GitError(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
         todo.append((name, main, base, p))
     if check and todo:
-        check([(name or ".", p) for name, _, _, p in todo])
+        # The check can take minutes (test suites). If a live branch moved
+        # meanwhile (another task's release, a commit in the live checkout),
+        # the fast-forward below would be refused: bring the branch onto it
+        # again and repeat the check (it skips commits it found green).
+        for _ in range(APPLY_ROUNDS):
+            check([(name or ".", p) for name, _, _, p in todo])
+            moved = [(name, base, p) for name, _, base, p in todo
+                     if not _ok(p, "merge-base", "--is-ancestor", base, "HEAD")]
+            if not moved:
+                break
+            for name, base, p in moved:
+                try:
+                    _onto(p, base, env)
+                except GitError as e:
+                    raise GitError(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
+        else:
+            raise GitError("Der Live-Branch hat sich während der Prüfung mehrfach geändert — nichts übernommen, "
+                           "bitte noch einmal versuchen.")
     out = []
     for name, main, base, _ in todo:
         notes = _set_notes_aside(main)

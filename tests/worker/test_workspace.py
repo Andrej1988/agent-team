@@ -310,3 +310,50 @@ def test_sync_live_rebases_a_clean_branch_and_reports_conflicts(system):
     assert workspace.sync_live(system, 11, ENV) == []
     workspace.apply(system, 11, ENV)
     assert (system.main_root / "swing" / "a.py").read_text() == "x = 'both'\n"
+
+
+def test_apply_survives_a_live_branch_that_moves_during_the_check(system):
+    # Two releases at once: the other one lands while this one's suites run.
+    ws = workspace.ensure(system, 20, ["swing"])
+    (ws / "swing" / "a.py").write_text("x = 2\n")
+    workspace.commit(system, 20, "Task #20", ENV)
+    calls = []
+
+    def check(todo):
+        calls.append([k for k, _ in todo])
+        if len(calls) == 1:
+            (system.main_root / "swing" / "c.py").write_text("z = 1\n")
+            git(system.main_root / "swing", "add", "c.py")
+            git(system.main_root / "swing", "commit", "-q", "-m", "other release")
+
+    out = workspace.apply(system, 20, ENV, check=check)
+    assert out and out[0].startswith("swing → main") and len(calls) == 2
+    assert (system.main_root / "swing" / "a.py").read_text() == "x = 2\n"
+    assert (system.main_root / "swing" / "c.py").exists()
+
+
+def test_apply_gives_up_when_the_live_branch_never_stands_still(system):
+    ws = workspace.ensure(system, 21, ["swing"])
+    (ws / "swing" / "a.py").write_text("x = 2\n")
+    workspace.commit(system, 21, "Task #21", ENV)
+    n = []
+
+    def check(todo):
+        n.append(1)
+        (system.main_root / "swing" / f"c{len(n)}.py").write_text("z = 1\n")
+        git(system.main_root / "swing", "add", "-A")
+        git(system.main_root / "swing", "commit", "-q", "-m", "other")
+
+    with pytest.raises(workspace.GitError, match="mehrfach geändert"):
+        workspace.apply(system, 21, ENV, check=check)
+    assert (system.main_root / "swing" / "a.py").read_text() == "x = 1\n"
+
+
+def test_state_and_diff_survive_bytes_that_are_not_utf8(system):
+    # A PDF git takes for text put raw bytes into the patch: the stage's
+    # commit was reported as failed and the diff in the app went stale.
+    ws = workspace.ensure(system, 22, ["swing"])
+    (ws / "swing" / "scan.pdf").write_bytes(b"%PDF-1.4\nstream \x89\xfe\xff end\n")
+    assert workspace.commit(system, 22, "Task #22", ENV) == ["swing"]
+    assert workspace.write_state(system, 22)["pending"]
+    assert "scan.pdf" in system.state_path(22).with_suffix(".diff").read_text()
