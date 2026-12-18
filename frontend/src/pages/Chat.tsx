@@ -163,7 +163,13 @@ function PermissionCard({ ev, open, channel, onDelete }: { ev: ChatEvent; open: 
   )
 }
 
-function QuestionCard({ ev, open, channel, onDelete }: { ev: ChatEvent; open: boolean; channel: string; onDelete: () => void }) {
+// Closed without an answer (chat/runtime.py EXPIRED_OUTCOMES): still answerable,
+// the answer then reaches the agent as a normal message.
+const EXPIRED_OUTCOMES = ['keine Antwort', 'abgelaufen (Dienst neu gestartet)']
+
+function QuestionCard({ ev, open: pending, channel, onDelete }: { ev: ChatEvent; open: boolean; channel: string; onDelete: () => void }) {
+  const expired = !pending && EXPIRED_OUTCOMES.includes(ev.outcome ?? '')
+  const open = pending || expired
   const qs: ChatQuestion[] = ev.questions ?? []
   const [sel, setSel] = useState<number[][]>(() => qs.map(() => []))
   const [texts, setTexts] = useState<string[]>(() => qs.map(() => ''))
@@ -204,7 +210,15 @@ function QuestionCard({ ev, open, channel, onDelete }: { ev: ChatEvent; open: bo
         </div>
       ))}
       {open ? (
-        <button disabled={!ready || busy} onClick={submit} className="mt-2 rounded bg-amber-600 px-3 py-1.5 text-sm text-white disabled:opacity-50">Antworten</button>
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <button disabled={!ready || busy} onClick={submit} className="rounded bg-amber-600 px-3 py-1.5 text-sm text-white disabled:opacity-50">Antworten</button>
+          {expired && (
+            <span className="flex items-center gap-2 text-xs text-slate-400">
+              <span>Wartezeit abgelaufen – Antwort geht als Nachricht raus</span>
+              <DeleteButton onClick={onDelete} />
+            </span>
+          )}
+        </div>
       ) : (
         // Only resolved requests can be deleted (the server refuses open ones).
         <div className="mt-1 flex items-center justify-between text-xs text-slate-400">

@@ -200,9 +200,10 @@ def permission(channel: str, req_id: str, body: PermissionAnswer) -> dict:
 
 
 @app.post("/channels/{channel}/question/{req_id}")
-def question(channel: str, req_id: str, body: QuestionAnswer) -> dict:
-    if not _rt(channel).answer_question(req_id, body.answers):
-        raise HTTPException(409, "question expired or already answered")
+async def question(channel: str, req_id: str, body: QuestionAnswer) -> dict:
+    rt = _rt(channel)
+    if not rt.answer_question(req_id, body.answers) and not await rt.answer_expired_question(req_id, body.answers):
+        raise HTTPException(409, "question already answered")
     return {"ok": True}
 
 

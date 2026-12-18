@@ -471,6 +471,13 @@ def _suggestion_rules(suggestions: list) -> list[str]:
     return out
 
 
+# How an unanswered request is closed. A question closed like this can still
+# be answered later (answer_expired_question); the web UI knows these texts.
+OUTCOME_NO_ANSWER = "keine Antwort"
+OUTCOME_RESTARTED = "abgelaufen (Dienst neu gestartet)"
+EXPIRED_OUTCOMES = (OUTCOME_NO_ANSWER, OUTCOME_RESTARTED)
+
+
 def _opt_label(opt: dict, i: int) -> str:
     return (str(opt.get("label") or "").strip()) or f"Option {i + 1}"
 
@@ -737,6 +744,38 @@ class ChannelRuntime:
         p.future.set_result(answers)
         return True
 
+    async def answer_expired_question(self, req_id: str, answers: list[dict]) -> bool:
+        """A question nobody answered in time stays answerable: the answer goes
+        to the agent as a normal message (a new turn, or steering the running
+        one) and the card is marked answered."""
+        question, outcome = None, None
+        for ev in chatlog_tail(self.ch.id, max_bytes=50_000_000):
+            if ev.get("req_id") != req_id:
+                continue
+            if ev.get("type") == "question":
+                question = ev
+            elif ev.get("type") == "resolved":
+                outcome = ev.get("outcome")
+        if question is None or outcome not in EXPIRED_OUTCOMES:
+            return False
+        lines, shown = [], []
+        for qi, q in enumerate(question.get("questions") or []):
+            a = answers[qi] if qi < len(answers) else {}
+            opts = q.get("options") or []
+            chosen = [_opt_label(opts[i], i) for i in (a.get("selected") or []) if 0 <= i < len(opts)]
+            if (a.get("text") or "").strip():
+                chosen.append(a["text"].strip())
+            if not chosen:
+                continue
+            lines.append(f'- „{_clip(q.get("question") or "", 300)}“: {", ".join(chosen)}')
+            shown.append(", ".join(chosen))
+        if not lines:
+            return False
+        # Mark first: a second tap must not send the answer twice.
+        self.log.append("resolved", req_id=req_id, outcome=" | ".join(shown))
+        await self.submit("Antwort auf deine Frage von vorhin:\n" + "\n".join(lines))
+        return True
+
     def make_permission_cb(self):
         async def can_use_tool(tool_name: str, tool_input: dict, ctx: ToolPermissionContext):
             if tool_name == "AskUserQuestion":
@@ -841,12 +880,13 @@ class ChannelRuntime:
             finally:
                 self.pending.pop(req_id, None)
             if not answers:
-                self.log.append("resolved", req_id=req_id, outcome="keine Antwort")
+                self.log.append("resolved", req_id=req_id, outcome=OUTCOME_NO_ANSWER)
                 return _hook_deny(
                     f"The user did not answer within {APPROVAL_TIMEOUT // 60} min. Do NOT pick an "
                     "option for them and do NOT call AskUserQuestion again — instead briefly tell the "
-                    "user the question is still open (they can reply with their choice any time) and "
-                    "stop here. Do not start the work."
+                    "user the question is still open (they can still tap their choice on the question "
+                    "card above or reply any time; do not repeat the options) and stop here. Do not "
+                    "start the work."
                 )
             lines, shown = [], []
             for qi, q in enumerate(questions):
@@ -1427,4 +1467,4 @@ class ChannelRuntime:
     def expire_stale_requests(self) -> None:
         """Requests from a previous process can never be answered."""
         for ev in open_requests(self.ch.id):
-            self.log.append("resolved", req_id=ev["req_id"], outcome="abgelaufen (Dienst neu gestartet)")
+            self.log.append("resolved", req_id=ev["req_id"], outcome=OUTCOME_RESTARTED)
