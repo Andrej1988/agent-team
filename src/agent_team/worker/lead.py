@@ -137,8 +137,14 @@ def parse_lead(text: str) -> Optional[dict]:
             closeout.append({"id": c["id"], "note": str(c["note"]).strip(),
                              "open": [str(x).strip() for x in (c.get("open") or []) if str(x).strip()][:6],
                              "discuss": bool(c.get("discuss"))})
+    waiting = [{"id": c["id"], "note": str(c["note"]).strip()} for c in raw.get("waiting") or []
+               if isinstance(c, dict) and isinstance(c.get("id"), int) and str(c.get("note") or "").strip()]
     return {"recommend": recommend, "park": park, "create": create, "watchdog": watchdog,
-            "closeout": closeout, "summary": str(raw.get("summary") or "").strip()}
+            "closeout": closeout, "waiting": waiting, "summary": str(raw.get("summary") or "").strip()}
+
+
+def _waiting_key(t: dict) -> str:
+    return f"{t['id']}:{t.get('updated_at') or ''}"
 
 
 def _closeout_line(t: dict) -> str:
@@ -147,6 +153,18 @@ def _closeout_line(t: dict) -> str:
     for f in t.get("open_findings") or []:
         out.append(f"  open {f.get('severity')} ({f.get('role')}): " + " ".join(str(f.get("text") or "").split())[:400])
     return "\n".join(out)
+
+
+def _waiting_line(t: dict) -> str:
+    return (f"- #{t['id']} {t['title']}\n  waits for: {t.get('waits_for') or '?'}\n  so far: "
+            + " ".join(str(t.get("last_stage") or t.get("summary") or "").split())[:800])
+
+
+def waiting_card(t: dict, r: dict) -> dict:
+    """The card for a task that stopped and needs the user: what is missing,
+    and the way into its chat (nothing is decided on the card itself)."""
+    return {"title": f"Wartet auf dich: #{t['id']} {t['title']}"[:200], "text": r["note"], "source": "lead",
+            "buttons": [[{"label": "Zum Task – dort klären", "data": f"goto:{t['id']}"}]]}
 
 
 def closeout_card(t: dict, r: dict, follow_ups: list[dict]) -> dict:
@@ -197,7 +215,8 @@ def _alert_line(a: dict) -> str:
 def build_prompt(scout: dict, label: str, ideas: list[dict], active: list[dict], ledger: str,
                  budget: dict, assignment: str, persona: str, finished: Optional[list[dict]] = None,
                  decided: str = "", alerts: Optional[list[dict]] = None,
-                 backlog: Optional[list[dict]] = None, closeout: Optional[list[dict]] = None) -> str:
+                 backlog: Optional[list[dict]] = None, closeout: Optional[list[dict]] = None,
+                 stopped: Optional[list[dict]] = None) -> str:
     limit = int(scout.get("max_proposals") or 3)
     waiting = sum(1 for t in ideas if t.get("proposed_at"))
     return f"""You are the team lead for {label}. You run unattended once a day;
@@ -223,6 +242,9 @@ and the tasks below as needed.
 
 ## Done, not closed by the user yet (each shown to you once)
 {chr(10).join(_closeout_line(t) for t in (closeout or [])) or "(none)"}
+
+## Stopped, waiting for the user (each shown to you once per stop)
+{chr(10).join(_waiting_line(t) for t in (stopped or [])) or "(none)"}
 
 ## Recent results
 {ledger}
@@ -293,6 +315,13 @@ answered) and write one "closeout" entry per task:
 - "discuss": true when it is too tangled for a card (several linked
   decisions, unclear state): the card then leads into the task chat first.
 
+Stopped tasks waiting for the user: write one "waiting" entry per task
+above. "note" = two or three German sentences the user understands without
+opening the task: what is done so far, what exactly is missing from them
+(which go-ahead, which answer, which decision) and, if you have one, what
+you would do. You decide nothing here and start nothing; the card only
+leads the user into the task chat.
+
 Only report what is still true NOW: the watchdog report and logs cover a past
 window — before you mention a finding, check the current logs / state and the
 memory notes (a note may say it was fixed). Drop what is resolved.
@@ -300,7 +329,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."]}}], "closeout": [{{"id": 21, "note": "...", "open": []}}, {{"id": 22, "note": "...", "open": ["Monitoring auf dem Host neu starten"], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."]}}], "waiting": [{{"id": 8, "note": "..."}}], "closeout": [{{"id": 21, "note": "...", "open": []}}, {{"id": 22, "note": "...", "open": ["Monitoring auf dem Host neu starten"], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -361,14 +390,19 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     alerts = [{**a, "id": a["seq"], "key": f"{a['channel']}:{a['seq']}"} for a in raw_alerts
               if f"{a['channel']}:{a['seq']}" not in handled][-WATCHDOG_MAX:]
     seen_closeout = set(state.get("closeout_seen") or [])
+    seen_waiting = set(state.get("waiting_seen") or [])
     try:
-        open_done = [t for t in await asyncio.to_thread(_get, api_base, "/api/tasks/closeout")
-                     if t["id"] not in seen_closeout][:CLOSEOUT_MAX]
+        sitting = await asyncio.to_thread(_get, api_base, "/api/tasks/closeout")
+        open_done = [t for t in sitting if t.get("state", "done") == "done"
+                     and t["id"] not in seen_closeout][:CLOSEOUT_MAX]
+        # Keyed by the stop (id + last change): a task that moves on and stops again comes again.
+        open_waiting = [t for t in sitting if t.get("state") == "waiting"
+                        and _waiting_key(t) not in seen_waiting][:CLOSEOUT_MAX]
     except Exception as e:  # noqa: BLE001
         log.warning("[lead %s] closeout list unavailable: %s", sid, e)
-        open_done = []
+        open_done, open_waiting = [], []
     prompt = build_prompt(scout, label, ideas, active, ledger, budget, assignment, persona, just_done,
-                          decisions.prompt_section(control), alerts, backlog, open_done)
+                          decisions.prompt_section(control), alerts, backlog, open_done, open_waiting)
     log.info("[lead %s] starting (%d ideas, %d in backlog, %d running)", sid, len(ideas), len(backlog), len(active))
     text, tools = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
     (control / "scouts").mkdir(parents=True, exist_ok=True)
@@ -460,6 +494,9 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     closeouts = [(closeout_by_id[r["id"]], r) for r in out["closeout"] if r["id"] in closeout_by_id]
     # Only tasks that got an entry are ticked off: one the lead skipped comes again.
     state["closeout_seen"] = sorted(seen_closeout | {t["id"] for t, _ in closeouts})[-1000:]
+    waiting_by_id = {t["id"]: t for t in open_waiting}
+    waitings = [(waiting_by_id[r["id"]], r) for r in out["waiting"] if r["id"] in waiting_by_id]
+    state["waiting_seen"] = sorted(seen_waiting | {_waiting_key(t) for t, _ in waitings})[-1000:]
     state.update(last_run=time.time(), last_error=None, last_tools=tools)
     scouts.save_state(control, sid, state)
     log.info("[lead %s] done: proposed %s, parked %s, closed %s, ticked %s", sid, [t["id"] for t in proposed],
@@ -515,6 +552,13 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
         n_open = sum(1 for _, r in closeouts if r["open"] or r["discuss"])
         lines.append(f"Fertige Tasks: {len(closeouts) - n_open} zum Abschließen"
                      + (f", bei {n_open} ist noch etwas offen" if n_open else "") + " — Karten darüber.")
+    for t, r in waitings:
+        try:
+            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[lead %s] waiting card #%s failed: %s", sid, t["id"], e)
+    if waitings:
+        lines.append(f"{len(waitings)} Task(s) warten auf dich — Karten darüber.")
     for w, items in dismiss:
         key = f"{time.strftime('%Y%m%d-%H%M%S')}-{abs(hash((w['group'], items[0]['key']))) % 100000}"
         spec = {"alerts": {}, "reason": w["reason"], "group": w["group"], "created": time.time()}

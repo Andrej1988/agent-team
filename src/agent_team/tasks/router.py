@@ -458,16 +458,39 @@ def task_board(done_days: int = 7):
 CLOSEOUT_OPEN_SEVERITIES = ("med", "medium", "high", "critical")
 
 
+WAITING_STATUS = ("plan_ready", "awaiting_input", "blocked", "failed")
+
+
+def _waits_for(t: dict, stages: list[dict]) -> str:
+    """What a stopped task needs from the user, in a few words for the lead."""
+    asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
+    if asking:
+        return f"answer for stage {asking['seq']} ({asking['role']}): " + " | ".join(
+            str(q) for q in (asking.get("questions") or []))[:800]
+    if t["status"] == "blocked":
+        return f"blocked: {t.get('stop_reason') or 'stop rule'}"
+    if t["status"] == "failed":
+        return "failed: " + " ".join(str(t.get("error") or "").split())[:300]
+    nxt = next((s for s in stages if s["status"] in ("pending", "failed")), None)
+    if nxt:
+        return f"go-ahead for stage {nxt['seq']} ({nxt['role']})" + (" — it failed" if nxt["status"] == "failed" else "")
+    return "plan has no pending stage: re-plan or finish"
+
+
 @router.get("/closeout")
 def closeout():
-    """Done tasks the user has not closed yet (their task chat exists and is
-    not archived; no age limit), newest first, each with what its stages left open — for the
-    lead, who proposes closing them or names what is still missing."""
+    """Tasks whose chat is still open (exists, not archived; no age limit) and
+    that sit with the user, for the lead: the done ones (``state`` "done", newest first, with
+    what their stages left open) to propose closing, then the stopped ones (``state``
+    "waiting": a go-ahead, an answer or a decision is missing) with ``waits_for``."""
     from ..chat import log as chatlog  # late: the chat package imports this router's package
     pid = projects.current().id
     out = []
     done = [t for t in tasks_db.list_tasks(status="done") if t.get("status") == "done"]
-    for t in sorted(done, key=lambda t: t.get("updated_at") or "", reverse=True):
+    # paused_reason: parked by the budget pacer or a timed wait — resumes by itself.
+    waiting = [t for t in tasks_db.list_tasks() if t.get("status") in WAITING_STATUS and not t.get("paused_reason")]
+    newest = lambda rows: sorted(rows, key=lambda t: t.get("updated_at") or "", reverse=True)  # noqa: E731
+    for t in newest(done) + newest(waiting):
         channel = projects.task_channel_id(pid, t["id"])
         if not (chatlog.channel_dir(channel) / "log.jsonl").exists() or chatlog.archived(channel):
             continue
@@ -479,10 +502,14 @@ def closeout():
                     and str(f.get("severity") or "").lower() in CLOSEOUT_OPEN_SEVERITIES]
         last = next((s for s in reversed(stages) if s["status"] == "done"), None)
         wt = mirror.worktree_state(t["id"]) or {}
-        out.append({"id": t["id"], "title": t["title"], "updated_at": t.get("updated_at"),
-                    "summary": t.get("user_summary") or t.get("execute_summary") or "",
-                    "last_stage": (last or {}).get("summary") or "",
-                    "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel})
+        row = {"id": t["id"], "title": t["title"], "updated_at": t.get("updated_at"),
+               "state": "done" if t["status"] == "done" else "waiting",
+               "summary": t.get("user_summary") or t.get("execute_summary") or "",
+               "last_stage": (last or {}).get("summary") or "",
+               "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel}
+        if row["state"] == "waiting":
+            row["waits_for"] = _waits_for(t, stages)
+        out.append(row)
     return out
 
 

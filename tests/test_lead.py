@@ -310,6 +310,44 @@ def test_closeout_lists_done_tasks_with_an_open_chat(app_client, monkeypatch):
     rows = client.get("/p/demo/api/tasks/closeout").json()
     assert [r["id"] for r in rows] == [ids["open"]]
     assert rows[0]["channel"] == f"task-demo-{ids['open']}" and rows[0]["open_findings"] == []
+    assert rows[0]["state"] == "done" and "waits_for" not in rows[0]
+
+
+def test_closeout_lists_stopped_tasks_waiting_for_the_user(app_client, monkeypatch):
+    from agent_team.chat import log as chatlog
+    mod, client, _ = app_client
+    monkeypatch.setattr(mod, "_internal_client", lambda r: True)
+    ids = {name: db.create_task(name, "d", 2, ["demo"])["id"]
+           for name in ("blocked", "paused", "archived", "nochat", "fresh")}
+    with db._connect() as cx:
+        for name in ("blocked", "paused", "archived", "nochat"):
+            cx.execute("UPDATE tasks SET status='blocked', stop_reason='stopped by user' WHERE id=?", (ids[name],))
+        cx.execute("UPDATE tasks SET paused_reason='budget' WHERE id=?", (ids["paused"],))
+    for name in ("blocked", "paused", "archived", "fresh"):
+        chatlog.ChannelLog(projects.task_channel_id("demo", ids[name])).append("assistant", text="x")
+    chatlog.set_archived(projects.task_channel_id("demo", ids["archived"]), True)
+
+    rows = client.get("/p/demo/api/tasks/closeout").json()
+    assert [(r["id"], r["state"]) for r in rows] == [(ids["blocked"], "waiting")]
+    assert rows[0]["waits_for"] == "blocked: stopped by user"
+
+
+def test_lead_waiting_entries_and_card():
+    from agent_team.worker import lead
+    out = lead.parse_lead("""# Lead
+```json
+{"waiting": [{"id": 5, "note": "Wartet auf deine Freigabe."}, {"id": 6}, {"id": "x", "note": "nein"}],
+ "summary": "ok"}
+```
+""")
+    assert out["waiting"] == [{"id": 5, "note": "Wartet auf deine Freigabe."}]
+    card = lead.waiting_card({"id": 5, "title": "Titel"}, out["waiting"][0])
+    assert card["title"] == "Wartet auf dich: #5 Titel" and card["text"] == "Wartet auf deine Freigabe."
+    assert card["buttons"] == [[{"label": "Zum Task – dort klären", "data": "goto:5"}]]
+    prompt = lead.build_prompt({"max_proposals": 1}, "Demo", [], [], "", {}, "", "", stopped=[
+        {"id": 5, "title": "Titel", "waits_for": "go-ahead for stage 4 (integration)", "last_stage": "Review ok"}])
+    assert "#5 Titel" in prompt and "waits for: go-ahead for stage 4 (integration)" in prompt
+    assert lead._waiting_key({"id": 5, "updated_at": "a"}) != lead._waiting_key({"id": 5, "updated_at": "b"})
 
 
 def test_lead_closeout_entries_and_cards():
