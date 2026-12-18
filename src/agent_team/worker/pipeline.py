@@ -103,7 +103,10 @@ real bots. Edit files in the working tree only:
   checks; only a job that loads a lot of data (a backtest over years, model
   training) declares more, up to `16g`. All test containers share one memory
   budget and a container waits until its declared limit fits, so a generous
-  guess blocks other tasks. Exit code 137 / "Killed" means the limit was too
+  guess blocks other tasks. A helper that stays up for the whole task (a test
+  Postgres, a mock server) holds its limit the whole time: give it
+  `--memory 512m`, and remove it as soon as the stage no longer needs it.
+  Exit code 137 / "Killed" means the limit was too
   small: run it again with a higher one (the hook refuses `docker run`
   without a limit and names any further required flag, e.g.
   `--cgroup-parent`). Run heavy jobs one after another, not in parallel.
