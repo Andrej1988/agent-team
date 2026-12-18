@@ -346,3 +346,25 @@ def test_inbox_takeover_request(tmp_path, monkeypatch):
     lg.append("assistant", text="Danke, ich bin drin.")
     item = next(i for i in inbox.chat_items(p) if i["channel"] == "demo-mkt")
     assert item["kind"] == "reply" and "browser" not in item
+
+
+def test_check_works_in_an_own_chat(chat_project, monkeypatch):
+    """"Prüfen" on an alert of an own chat (c-…) used to fail with 500:
+    check chats only looked up configured and task channels."""
+    import agent_team.app as mod
+    from agent_team.chat import web
+    monkeypatch.setattr(mod, "_jwks", object())
+    monkeypatch.setattr(mod, "access_identity", lambda r: "me")
+    monkeypatch.setattr(projects, "_custom_cache", (-1.0, {}))
+    monkeypatch.setattr(projects, "_check_cache", (-1.0, {}))
+
+    async def fake_forward(method, path, body=None):
+        return {}
+
+    monkeypatch.setattr(web, "_forward", fake_forward)
+    own = projects.register_custom_channel("demo", "", "Forschung")
+    chatlog.ChannelLog(own.id).append("alert", title="Autopilot wartet auf dich", text="Proxy hängt")  # 1
+    r = TestClient(mod.app).post(f"/api/chat/{own.id}/check", json={"seq": 1})
+    assert r.status_code == 200, r.text
+    ch = projects.get_channel(r.json()["channel"])
+    assert ch.check_of == f"{own.id}:1" and ch.project == "demo"

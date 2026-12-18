@@ -250,6 +250,8 @@ def check_channel_id(source_id: str, seq: int) -> str:
 def check_channels() -> list[Channel]:
     sources = {c.id: c for p in all_projects() for c in p.channels}
     sources.update({c.id: c for c in task_channels()})
+    # own chats ("Neuer Chat") too — without them "Prüfen" there failed (500)
+    sources.update({c.id: c for c in custom_channels()})
     out = []
     for cid, meta in _check_registry().items():
         src = sources.get(meta.get("source"))
