@@ -455,6 +455,37 @@ def task_board(done_days: int = 7):
             "lead_channel": lead.id if lead else None}
 
 
+CLOSEOUT_OPEN_SEVERITIES = ("med", "medium", "high", "critical")
+
+
+@router.get("/closeout")
+def closeout():
+    """Done tasks the user has not closed yet (their task chat exists and is
+    not archived; no age limit), newest first, each with what its stages left open — for the
+    lead, who proposes closing them or names what is still missing."""
+    from ..chat import log as chatlog  # late: the chat package imports this router's package
+    pid = projects.current().id
+    out = []
+    done = [t for t in tasks_db.list_tasks(status="done") if t.get("status") == "done"]
+    for t in sorted(done, key=lambda t: t.get("updated_at") or "", reverse=True):
+        channel = projects.task_channel_id(pid, t["id"])
+        if not (chatlog.channel_dir(channel) / "log.jsonl").exists() or chatlog.archived(channel):
+            continue
+        stages = tasks_db.list_stages(t["id"])
+        findings = [{"stage": s["seq"], "role": s["role"], "id": f.get("id"), "severity": f.get("severity"),
+                     "text": str(f.get("text") or "")[:600]}
+                    for s in stages for f in (s.get("findings") or [])
+                    if isinstance(f, dict) and not f.get("resolved")
+                    and str(f.get("severity") or "").lower() in CLOSEOUT_OPEN_SEVERITIES]
+        last = next((s for s in reversed(stages) if s["status"] == "done"), None)
+        wt = mirror.worktree_state(t["id"]) or {}
+        out.append({"id": t["id"], "title": t["title"], "updated_at": t.get("updated_at"),
+                    "summary": t.get("user_summary") or t.get("execute_summary") or "",
+                    "last_stage": (last or {}).get("summary") or "",
+                    "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel})
+    return out
+
+
 SIMILAR_DAYS = 90
 
 

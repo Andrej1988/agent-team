@@ -292,3 +292,50 @@ def test_agents_get_409_for_a_restated_task_and_may_override(app_client, monkeyp
     monkeypatch.setattr(mod, "_internal_client", lambda r: False)
     monkeypatch.setattr(mod, "access_identity", lambda r: "me@example.com")
     assert c.post("/p/demo/api/tasks", json={"title": "Login mit echtem Konto prüfen"}).status_code == 201
+
+
+def test_closeout_lists_done_tasks_with_an_open_chat(app_client, monkeypatch):
+    from agent_team.chat import log as chatlog
+    mod, client, _ = app_client
+    monkeypatch.setattr(mod, "_internal_client", lambda r: True)
+    ids = {}
+    for name in ("open", "archived", "nochat", "running"):
+        ids[name] = db.create_task(name, "d", 2, ["demo"])["id"]
+    for name in ("open", "archived", "nochat"):
+        db.mark_done(ids[name])
+    for name in ("open", "archived", "running"):
+        chatlog.ChannelLog(projects.task_channel_id("demo", ids[name])).append("assistant", text="x")
+    chatlog.set_archived(projects.task_channel_id("demo", ids["archived"]), True)
+
+    rows = client.get("/p/demo/api/tasks/closeout").json()
+    assert [r["id"] for r in rows] == [ids["open"]]
+    assert rows[0]["channel"] == f"task-demo-{ids['open']}" and rows[0]["open_findings"] == []
+
+
+def test_lead_closeout_entries_and_cards():
+    from agent_team.worker import lead
+    out = lead.parse_lead("""# Lead
+```json
+{"closeout": [{"id": 1, "note": "Fertig und live."},
+              {"id": 2, "note": "Code fertig.", "open": ["Monitoring neu starten", ""]},
+              {"id": 3, "note": "Unklar.", "open": ["A"], "discuss": true},
+              {"id": "x", "note": "nein"}, {"id": 4}],
+ "summary": "ok"}
+```
+""")
+    assert [c["id"] for c in out["closeout"]] == [1, 2, 3]
+    assert out["closeout"][1]["open"] == ["Monitoring neu starten"]
+    t = {"id": 2, "title": "Titel"}
+    clean = lead.closeout_card({"id": 1, "title": "T"}, out["closeout"][0], [])
+    assert clean["title"].startswith("Abschließen: #1") and clean["buttons"] == [
+        [{"label": "Abschließen – Chat archivieren", "data": "finish:1"}]]
+    todo = lead.closeout_card(t, out["closeout"][1], [{"id": 9, "title": "Folge"}])
+    assert todo["title"].startswith("Noch offen: #2")
+    assert "Monitoring neu starten" in todo["text"] and "#9 Folge" in todo["text"]
+    assert [b["data"] for row in todo["buttons"] for b in row] == ["finish:2", "goto:2"]
+    talk = lead.closeout_card({"id": 3, "title": "T"}, out["closeout"][2], [])
+    assert [b["data"] for row in talk["buttons"] for b in row] == ["goto:3", "finish:3"]
+    prompt = lead.build_prompt({"max_proposals": 1}, "Demo", [], [], "", {}, "", "", closeout=[
+        {"id": 2, "title": "Titel", "summary": "Zusammenfassung", "unmerged": True,
+         "open_findings": [{"severity": "med", "role": "reviewer", "text": "Rest offen"}]}])
+    assert "#2 Titel [branch not merged yet]" in prompt and "Rest offen" in prompt

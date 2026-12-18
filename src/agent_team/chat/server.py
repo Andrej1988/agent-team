@@ -235,7 +235,7 @@ def command(channel: str, body: Command) -> dict:
     if not (rt.ch.service or rt.ch.lead):
         raise HTTPException(400, f"{channel!r} is not a service or lead channel")
     ev = rt.log.append("command", text=body.text, label=body.label, button_seq=body.button_seq)
-    if rt.ch.lead and body.label and body.text != "replaced" and not body.text.startswith("archive:"):
+    if rt.ch.lead and body.label and body.text != "replaced" and not body.text.startswith(("archive:", "finish:", "goto:")):
         # The user's decision, for the lead's and the scouts' next runs.
         card = next((e for e in chatlog.iter_tail(rt.ch.id) if e.get("seq") == body.button_seq), {}) \
             if body.button_seq else {}

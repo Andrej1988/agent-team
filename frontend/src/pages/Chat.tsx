@@ -786,6 +786,19 @@ export default function Chat() {
         followRef.current = true
         return
       }
+      // Lead card for a done task: "Zum Task" opens its chat (the card stays),
+      // "Abschließen" archives that chat from here.
+      const go = /^goto:(\d+)$/.exec(b.data)
+      if (go && info?.project) {
+        navigate(`/chat/task-${info.project}-${go[1]}`)
+        return
+      }
+      const fin = /^finish:(\d+)$/.exec(b.data)
+      if (fin && info?.project) {
+        await api.chat.archive(`task-${info.project}-${fin[1]}`, true)
+        await api.service.command(channel, { text: b.data, label: b.label.slice(0, 64), button_seq: seq })
+        return
+      }
       if (b.data.startsWith('archive:')) {
         // "Abschließen": a task that stopped (blocked/failed …) is finished too —
         // only archiving left it in the inbox (user 2026-10-30).
