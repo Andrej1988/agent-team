@@ -720,6 +720,9 @@ def task_actions(task_id: int):
     if not t:
         raise HTTPException(404, "task not found")
     _add_board_info([t])
+    from ..chat import log as chatlog  # late: the chat package imports this router's package
+    # lead cards for done/waiting tasks end once the task chat is archived
+    t["chat_archived"] = chatlog.archived(projects.task_channel_id(projects.current().id, task_id))
     stages = tasks_db.list_stages(task_id)
     return {"task": t, "actions": mirror.available_actions(t, stages) + mirror.summary_action(t, stages)}
 

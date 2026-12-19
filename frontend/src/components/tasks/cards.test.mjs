@@ -62,3 +62,11 @@ test('the re-plan hint in a lead answer is found', () => {
   assert.deepEqual(mentionedActions(said, [{ data: 'apply:240' }, { data: 'replan:240' }]).map((a) => a.data), ['replan:240'])
 })
 
+
+test('closeout and waiting cards end when the task chat is archived or the task runs on', () => {
+  const done = { id: 7, status: 'done' }
+  assert.equal(cardOutdated({ task: done, actions: [] }, b('finish:7', 'goto:7')), null)
+  assert.match(cardOutdated({ task: { ...done, chat_archived: true }, actions: [] }, b('finish:7', 'goto:7')), /abgeschlossen/)
+  assert.equal(cardOutdated({ task: stopped, actions: [] }, b('goto:158')), null)
+  assert.match(cardOutdated({ task: { ...stopped, status: 'running' }, actions: [] }, b('goto:158')), /läuft weiter/)
+})

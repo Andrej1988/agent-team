@@ -393,7 +393,7 @@ export interface ChatQuestion {
 
 export interface ServiceButton { label: string; data: string; confirm?: string }
 export interface TaskAction extends ServiceButton { kind: 'primary' | 'secondary' | 'danger' }
-export interface TaskActions { task: BoardTask; actions: TaskAction[] }
+export interface TaskActions { task: BoardTask & { chat_archived?: boolean }; actions: TaskAction[] }
 export interface ServiceChannel { id: string; menu: [string, string][] }
 
 export interface ChatEvent {

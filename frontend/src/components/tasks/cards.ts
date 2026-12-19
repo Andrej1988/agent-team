@@ -1,13 +1,18 @@
 // When is an open chat card over? Plain functions, tested in cards.test.mjs.
 
-type CardTask = { id: number; status: string; mode?: string | null }
+type CardTask = { id: number; status: string; mode?: string | null; chat_archived?: boolean }
 type CardButton = { data: string }
 
 // The task a card is about: proposal (start:<id>), tidy card (park/close/done/
 // delete/keep:<id>, merge:<id>:<into>) or a step of a started task. Cards
 // without such a button (✅ steps: apply, deploy, archive) never go stale.
-export const CARD_TASK = /^(?:start|park|close|done|delete|keep|merge|retry|replan|next|skip|opt|own|resume|restore):(\d+)/
+export const CARD_TASK = /^(?:start|park|close|done|delete|keep|merge|retry|replan|next|skip|opt|own|resume|restore|finish|goto):(\d+)/
 const TIDY_CARD = /^(?:keep|delete|merge):/
+// Lead cards for a done task (finish = archive its chat) or a stopped one
+// that waits for the user (goto only): over once the task chat is archived,
+// a waiting task runs on, or the task is closed (user 2026-12-19).
+const CLOSEOUT_CARD = /^(?:finish|goto):/
+const WAITING = new Set(['plan_ready', 'awaiting_input', 'blocked', 'failed'])
 
 function taskFinished(t: CardTask): string | null {
   if (t.status === 'done') return `#${t.id} schon erledigt`
@@ -25,6 +30,13 @@ export function taskMovedOn(t: CardTask): string | null {
 // task is a pipeline task too — its way-out buttons have to stay.
 export function cardOutdated(r: { task: CardTask; actions: CardButton[] }, buttons: CardButton[]): string | null {
   if (buttons.some((b) => TIDY_CARD.test(b.data))) return taskFinished(r.task)
+  if (buttons.length && buttons.every((b) => CLOSEOUT_CARD.test(b.data))) {
+    if (r.task.chat_archived) return `#${r.task.id} abgeschlossen`
+    if (r.task.status === 'closed') return `#${r.task.id} geschlossen`
+    const closeout = buttons.some((b) => b.data.startsWith('finish:'))
+    if (!closeout && !WAITING.has(r.task.status)) return r.task.status === 'done' ? `#${r.task.id} erledigt` : `#${r.task.id} läuft weiter`
+    return null
+  }
   const now = new Set(r.actions.map((a) => a.data))
   if (buttons.filter((b) => CARD_TASK.test(b.data)).some((b) => now.has(b.data))) return null
   return taskFinished(r.task) ?? 'überholt, aktueller Stand steht oben'
