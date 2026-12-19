@@ -333,12 +333,13 @@ async def delete_events(channel: str, request: Request) -> dict:
 
 async def containers_view(owner: Any, channel_id: Optional[str]) -> dict:
     """Usage of the containers owned by `owner`, plus the chat's pause marker.
-    docker-ro missing or unreachable is not an error: the UI just shows nothing."""
+    docker-ro missing or unreachable is not an error: the response then has
+    no figures (`available: false`) but still carries a held pause."""
     from ..system import docker_metrics, docker_ro, owned
     try:
         rows = await docker_metrics.containers()
     except (docker_ro.NotConfigured, httpx.HTTPError):
-        return {"available": False}
+        rows = None
     paused_at = None
     if channel_id:
         try:
@@ -346,6 +347,8 @@ async def containers_view(owner: Any, channel_id: Optional[str]) -> dict:
             paused_at = (((info or {}).get("live") or {}).get("containers_paused") or {}).get("at")
         except HTTPException:
             pass
+    if rows is None:
+        return {"available": False, "paused_at": paused_at}
     return {"available": True, "paused_at": paused_at, **owned.summarize(rows, owner)}
 
 
@@ -367,7 +370,13 @@ async def containers_command(ch: projects.Channel, action: str) -> Any:
 async def channel_containers(channel: str) -> dict:
     from ..system.owned import Owner
     ch = _channel(channel)
-    return await containers_view(Owner(ch.project, ch.id, ch.task_id), ch.id)
+    out = await containers_view(Owner(ch.project, ch.id, ch.task_id), ch.id)
+    if ch.task_id is not None:  # same picture as the task page: the task's user pause
+        from ..tasks import db as tasks_db  # tasks -> chat.web import cycle
+        with projects.use(ch.project):
+            t = tasks_db.get_task(ch.task_id)
+        out["user_paused_at"] = (t or {}).get("user_paused_at")
+    return out
 
 
 @router.post("/api/chat/{channel}/containers/{action}")

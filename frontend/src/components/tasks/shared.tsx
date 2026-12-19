@@ -32,7 +32,9 @@ const PHASE_STYLE: Record<TaskPhase, string> = {
   geschlossen: 'bg-slate-800 text-slate-500 border-slate-700',
 }
 
-type PhaseInput = { status: TaskStatus; paused_reason?: string | null; proposed_at?: string | null }
+type PhaseInput = {
+  status: TaskStatus; paused_reason?: string | null; proposed_at?: string | null; user_paused_at?: string | null
+}
 
 export function taskPhase(t: PhaseInput): TaskPhase {
   switch (t.status) {
@@ -58,7 +60,7 @@ export function StatusBadge({ task }: { task: PhaseInput }) {
   return (
     <span
       className={`inline-flex items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] tracking-wide ${PHASE_STYLE[phase]}`}
-      title={task.paused_reason ? `${task.status} · ${task.paused_reason}` : task.status}
+      title={[task.status, task.paused_reason, task.user_paused_at ? 'von dir pausiert' : ''].filter(Boolean).join(' · ')}
     >
       {/* An agent is running right now (not just "in progress" between stages). */}
       {ACTIVE_STATUSES.has(task.status) && <Loader2 size={10} className="animate-spin" />}

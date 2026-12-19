@@ -31,10 +31,15 @@ const FOLDED = 8 // Todo / Erledigt show this many until "+ n weitere"
 
 type Step = { icon: JSX.Element; text: string; tone: string }
 
+// Statuses where the user's pause holds the next stage back (see worker).
+const USER_PAUSABLE = new Set<BoardTask['status']>(['planning', 'running', 'plan_ready', 'awaiting_input'])
+
 export function nextStep(t: BoardTask): Step | null {
   const cur = t.board?.stages?.current
   const total = t.board?.stages?.total
   const at = cur && total ? ` · Stufe ${cur.index}/${total}` : ''
+  if (t.user_paused_at && USER_PAUSABLE.has(t.status))
+    return { icon: <Pause size={12} />, text: `von dir pausiert${at}`, tone: 'text-amber-300' }
   switch (t.status) {
     case 'awaiting_input':
       return { icon: <CircleHelp size={12} />, text: `Frage offen${at}`, tone: 'text-violet-300' }

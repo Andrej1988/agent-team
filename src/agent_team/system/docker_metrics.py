@@ -37,6 +37,10 @@ def stats_numbers(raw: dict) -> dict:
         cpu_pct = cpu_delta / sys_delta * ncpu * 100 if sys_delta > 0 else 0.0
         mem = raw.get("memory_stats") or {}
         usage, limit = mem.get("usage", 0), mem.get("limit", 0)
+        # without page cache, like `docker stats`: cgroup v2 inactive_file, v1 cache
+        st = mem.get("stats") or {}
+        cache = st["inactive_file"] if "inactive_file" in st else st.get("cache", 0)
+        usage = max(usage - (cache or 0), 0)
         return {"cpu_pct": round(cpu_pct, 2), "mem_mb": round(usage / 1048576, 1),
                 "mem_pct": round(usage / limit * 100, 2) if limit else 0.0,
                 "mem_limit_mb": round(limit / 1048576, 1)}

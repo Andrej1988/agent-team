@@ -512,6 +512,8 @@ export interface Task {
   stop_reason?: string | null
   // Budget pacer / wait period parked autopilot here (NULL = not paused).
   paused_reason?: string | null
+  // The user's own pause (container button): no new stage until resumed.
+  user_paused_at?: string | null
   // Tasks v2 lead: recommended for start ("Zur Freigabe") and why / park reason.
   proposed_at?: string | null
   lead_note?: string | null

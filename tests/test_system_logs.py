@@ -120,6 +120,15 @@ def test_stats_numbers_and_disk_summary():
     assert docker_metrics.stats_numbers(raw) == {"cpu_pct": 80.0, "mem_mb": 512.0, "mem_pct": 50.0,
                                                  "mem_limit_mb": 1024.0}
     assert docker_metrics.stats_numbers({})["cpu_pct"] == 0.0
+    # RAM without page cache: cgroup v2 inactive_file, cgroup v1 cache, never below 0
+    v2 = {**raw, "memory_stats": {"usage": 512 * 1048576, "limit": 1024 * 1048576,
+                                  "stats": {"inactive_file": 256 * 1048576}}}
+    assert docker_metrics.stats_numbers(v2)["mem_mb"] == 256.0 and docker_metrics.stats_numbers(v2)["mem_pct"] == 25.0
+    v1 = {**raw, "memory_stats": {"usage": 512 * 1048576, "limit": 1024 * 1048576,
+                                  "stats": {"cache": 112 * 1048576}}}
+    assert docker_metrics.stats_numbers(v1)["mem_mb"] == 400.0
+    over = {**raw, "memory_stats": {"usage": 10, "limit": 1024 * 1048576, "stats": {"inactive_file": 99}}}
+    assert docker_metrics.stats_numbers(over)["mem_mb"] == 0.0
     df = {"Images": [{"Size": 1048576 * 10}], "Containers": [{"SizeRw": 1048576}],
           "Volumes": [{"UsageData": {"Size": -1}}, {"UsageData": {"Size": 1048576 * 2}}], "BuildCache": []}
     out = docker_metrics.disk_summary(df)

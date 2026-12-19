@@ -1303,10 +1303,12 @@ class ChannelRuntime:
         cp = self.state.containers_paused
         return {"at": float(cp["at"])} if cp.get("at") else None
 
-    def set_containers_paused(self, on: bool) -> dict:
-        """docker pause / unpause this chat's own containers (blocking: call
-        it via asyncio.to_thread). While paused the autopilot starts no round."""
-        res = containers.pause(system_owned.Owner(self.ch.project, self.ch.id, self.ch.task_id), on)
+    async def set_containers_paused(self, on: bool) -> dict:
+        """docker pause / unpause this chat's own containers. Only the blocking
+        docker calls run in a thread; state, log and save stay on the event
+        loop. While paused the autopilot starts no round."""
+        owner = system_owned.Owner(self.ch.project, self.ch.id, self.ch.task_id)
+        res = await asyncio.to_thread(containers.pause, owner, on)
         n = len(res["done"])
         if on:
             if n and not self.state.containers_paused.get("at"):

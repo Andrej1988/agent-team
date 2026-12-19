@@ -243,7 +243,7 @@ def test_set_containers_paused_and_survives_reload(rt, monkeypatch):
         return {"done": ["a", "b"], "skipped": []}
 
     monkeypatch.setattr(containers, "pause", fake_pause)
-    res = rt.set_containers_paused(True)
+    res = asyncio.run(rt.set_containers_paused(True))
     assert res["done"] == ["a", "b"] and res["paused"]["at"]
     assert seen[0][0].project == "demo" and seen[0][0].chat == "demo-research" and seen[0][1] is True
     assert rt.info()["live"]["containers_paused"]["at"] == rt.state.containers_paused["at"]
@@ -252,7 +252,7 @@ def test_set_containers_paused_and_survives_reload(rt, monkeypatch):
 
     again = runtime.ChannelRuntime(rt.ch, None)
     assert again.state.containers_paused["at"] == rt.state.containers_paused["at"]
-    res = again.set_containers_paused(False)
+    res = asyncio.run(again.set_containers_paused(False))
     assert seen[-1][1] is False and res["paused"] is None
     assert again.state.containers_paused == {} and again.info()["live"]["containers_paused"] is None
     notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
@@ -262,7 +262,7 @@ def test_set_containers_paused_and_survives_reload(rt, monkeypatch):
 def test_pause_without_containers_keeps_state_empty(rt, monkeypatch):
     from agent_team.chat import containers
     monkeypatch.setattr(containers, "pause", lambda owner, on, run=None: {"done": [], "skipped": []})
-    res = rt.set_containers_paused(True)
+    res = asyncio.run(rt.set_containers_paused(True))
     assert res["paused"] is None and rt.state.containers_paused == {}
 
 
@@ -274,3 +274,24 @@ def test_long_pause_hint_once(rt):
     notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
     assert notes.count("Container seit 2 h pausiert — Datenbankverbindungen können abbrechen.") == 1
     assert json.loads(rt.state_path.read_text())["containers_paused"]["hinted"] is True
+
+
+def test_pause_runs_docker_off_loop_but_saves_on_loop(rt, monkeypatch):
+    import threading
+    from agent_team.chat import containers
+    where = {}
+
+    def fake_pause(owner, on, run=None):
+        where["pause"] = threading.get_ident()
+        return {"done": ["a"], "skipped": []}
+
+    orig_save = rt._save
+
+    def save():
+        where["save"] = threading.get_ident()
+        orig_save()
+
+    monkeypatch.setattr(containers, "pause", fake_pause)
+    monkeypatch.setattr(rt, "_save", save)
+    asyncio.run(rt.set_containers_paused(True))
+    assert where["pause"] != threading.get_ident() and where["save"] == threading.get_ident()

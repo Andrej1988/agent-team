@@ -364,3 +364,29 @@ def test_done_card_offers_a_deploy_only_when_something_deployable_changed(lead_p
     card = mirror.done_card(task, stages)
     assert card["buttons"][0][0] == {"label": "Deployen lassen", "data": "deploy:115"}
     assert "geändert in: demo-swing" in card["text"]
+
+
+def test_user_pause_shows_in_mirror_and_inbox(lead_project):
+    from agent_team import inbox
+    p, _ = lead_project
+    task = {"id": 9, "status": "plan_ready", "paused_reason": None, "user_paused_at": None}
+    stages = [{"seq": 1, "role": "implementation-engineer", "goal": "bauen", "status": "pending"}]
+    old = mirror.snapshot(task, stages)
+    task["user_paused_at"] = "2026-12-19T10:00:00"
+    out = mirror.changes(task, stages, old)
+    assert [a["title"] for a in out] == ["⏸ Von dir pausiert"]
+    paused = mirror.snapshot(task, stages)
+    assert mirror.changes(task, stages, paused) == []
+    task["user_paused_at"] = None
+    assert [a["title"] for a in mirror.changes(task, stages, paused)] == ["▶ Fortgesetzt"]
+    # snapshots from before the field: no alert for an unpaused task
+    assert mirror.changes(task, stages, {k: v for k, v in old.items() if k != "user_paused"}) == []
+
+    t = db.create_task("halt", "d", 2, [])
+    db.fail_task(t["id"], "kaputt")
+    db.set_user_paused(t["id"], True)
+    item = next(i for i in inbox.items_for(p) if i["task_id"] == t["id"])
+    assert item["detail"].startswith("von dir pausiert")
+    db.set_user_paused(t["id"], False)
+    item = next(i for i in inbox.items_for(p) if i["task_id"] == t["id"])
+    assert "von dir pausiert" not in (item["detail"] or "")

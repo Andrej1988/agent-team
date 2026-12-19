@@ -193,8 +193,7 @@ async def containers_action(channel: str, action: str) -> dict:
     """Pause / resume the chat's own containers (docker calls run off the loop)."""
     if action not in ("pause", "resume"):
         raise HTTPException(404, "action must be pause or resume")
-    rt = _rt(channel)
-    return await asyncio.to_thread(rt.set_containers_paused, action == "pause")
+    return await _rt(channel).set_containers_paused(action == "pause")
 
 
 @app.post("/channels/{channel}/permission/{req_id}")

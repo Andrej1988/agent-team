@@ -137,6 +137,7 @@ def _save_state(state: dict) -> None:
 
 def snapshot(task: dict, stages: list[dict]) -> dict:
     return {"status": task["status"], "paused": task.get("paused_reason") or "",
+            "user_paused": bool(task.get("user_paused_at")),
             "stages": {str(s["seq"]): [s["status"], s.get("verdict") or ""] for s in stages}}
 
 
@@ -189,6 +190,10 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
             out.append(card)
         elif st == "skipped":
             out.append({"title": f"↷ {label} übersprungen", "text": "übersprungen"})
+    # The user's own pause (container button) sits beside paused_reason.
+    if new["user_paused"] != bool((old or {}).get("user_paused")):
+        out.append({"title": "⏸ Von dir pausiert", "text": "Neue Stufen starten erst, wenn du fortsetzt."}
+                   if new["user_paused"] else {"title": "▶ Fortgesetzt", "text": "Neue Stufen dürfen wieder starten."})
     status, paused = new["status"], new["paused"]
     if old is not None and status == old.get("status") and paused == old.get("paused"):
         return out

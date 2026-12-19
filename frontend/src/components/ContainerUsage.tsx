@@ -18,7 +18,8 @@ function runtime(startedAt?: number | null): string {
 }
 
 /** CPU/RAM of the containers an agent session or task owns, plus pause/resume.
-    Renders nothing when the usage source is unavailable or there are no containers. */
+    Renders nothing when there are no containers and no held pause; while the
+    usage source is unavailable a held pause still shows its hint and Fortsetzen. */
 export default function ContainerUsage({ load, toggle }: {
   load: () => Promise<Usage>
   toggle: (on: boolean) => Promise<ContainerPauseResult>
@@ -48,9 +49,9 @@ export default function ContainerUsage({ load, toggle }: {
     return () => { stop(); document.removeEventListener('visibilitychange', onVis) }
   }, [refresh])
 
-  if (!data || !data.available) return null
+  if (!data) return null
   const heldPause = !!(data.paused_at || data.user_paused_at)
-  if (!data.count && !heldPause) return null
+  if (!heldPause && (!data.available || !data.count)) return null
   const running = data.running ?? 0
   const paused = data.paused ?? 0
   const list = data.containers ?? []
@@ -76,15 +77,17 @@ export default function ContainerUsage({ load, toggle }: {
   return (
     <div className="text-xs text-slate-300">
       <div className="flex flex-wrap items-center gap-2">
-        <button onClick={() => setOpen(!open)} className="flex items-center gap-1 text-left hover:text-white">
-          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          {data.count ?? 0} Container · CPU {num(data.cpu_cores ?? 0)} Kerne · RAM {gb(data.mem_mb ?? 0)}
-          {showLimit ? ` / ${gb(data.mem_limit_mb ?? 0)}` : ''} GB
-          {paused > 0 && running === 0 ? ' · pausiert' : ''}
-        </button>
+        {data.available && (
+          <button onClick={() => setOpen(!open)} className="flex items-center gap-1 text-left hover:text-white">
+            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            {data.count ?? 0} Container · CPU {num(data.cpu_cores ?? 0)} Kerne · RAM {gb(data.mem_mb ?? 0)}
+            {showLimit ? ` / ${gb(data.mem_limit_mb ?? 0)}` : ''} GB
+            {paused > 0 && running === 0 ? ' · pausiert' : ''}
+          </button>
+        )}
         {action && (
           <button onClick={click} disabled={busy}
-            title="Pausierte Container behalten ihren Speicher."
+            title="Pausierte Container behalten ihren Speicher und geben im gemeinsamen Speicher-Topf keinen Platz frei."
             className="flex items-center gap-1 whitespace-nowrap rounded border border-slate-600 px-2 py-1 text-xs text-slate-300 hover:text-white disabled:opacity-50">
             {action === 'pause' ? <Pause size={12} /> : <Play size={12} />}
             {action === 'pause' ? 'Pausieren' : 'Fortsetzen'}
@@ -97,7 +100,7 @@ export default function ContainerUsage({ load, toggle }: {
             : null}
       </div>
       {note && <div className="mt-1 text-amber-300">{note}</div>}
-      {open && (
+      {open && data.available && (
         <table className="mt-1 w-full text-left text-[11px] text-slate-400">
           <thead>
             <tr><th className="pr-2 font-normal">Name</th><th className="pr-2 font-normal">Zustand</th><th className="pr-2 font-normal">Laufzeit</th><th className="pr-2 font-normal">CPU</th><th className="font-normal">RAM</th></tr>

@@ -205,19 +205,24 @@ Chat eines Tasks zusätzlich mit `at.task`; Stufen setzen wie oben
 Task gehört, entscheidet `system/owned.py` über diese Labels.
 
 - **Anzeige:** Chat-Kopf und Task-Seite zeigen eine Zeile mit CPU und RAM der
-  eigenen Container (aus dem Stats-Speicher der Web-App, nur lesend). Ohne
-  eigene Container fehlt die Zeile; ist die Docker-Anzeige nicht erreichbar,
-  bleibt sie leer.
+  eigenen Container (aus dem Stats-Speicher der Web-App, nur lesend; RAM
+  ohne Seiten-Cache). Ohne eigene Container und ohne Pause fehlt die Zeile;
+  ist die Docker-Anzeige nicht erreichbar, fehlen die Zahlen, eine gehaltene
+  Pause zeigt aber weiter ihren Hinweis und „Fortsetzen“.
 - **Pausieren/Fortsetzen:** der Knopf ruft `docker pause`/`unpause` über den
   Chat-Dienst. Pausiert werden nur Container, die per `inspect` zum Projekt
-  und Chat gehören und im Slice aus `AT_DOCKER_LIMITS.cgroup_parent` liegen;
+  und zum Chat oder Task gehören (der Task-Chat erfasst auch die Container
+  der Stufen) und im Slice aus `AT_DOCKER_LIMITS.cgroup_parent` liegen;
   ein zwischenzeitlich beendeter Container wird übersprungen. Fortsetzen
   findet sie über die Labels, auch nach einem Neustart des Chat-Dienstes.
 - **Speicher:** pausierte Container behalten ihren Arbeitsspeicher; die
-  Pause gibt nur CPU frei.
+  Pause gibt nur CPU frei und macht in der gemeinsamen Speicher-Schlange
+  keinen Platz frei.
 - **Solange pausiert:** der Autopilot des Chats wartet, bei einem Task starten
-  keine neuen Stufen (`user_paused_at` in der Task-DB). Nach 2 Stunden Pause
-  erscheint einmalig ein Hinweis.
+  keine neuen Stufen (`user_paused_at` in der Task-DB); Inbox, Task-Liste und
+  Task-Chat zeigen „von dir pausiert“. Nach 2 Stunden Pause erscheint
+  einmalig ein Hinweis im Chat; er kommt aus dem Chat-Dienst, ein Task, der
+  nur über `user_paused_at` angehalten ist, bekommt keinen.
 - **Nie betroffen:** Container mit dem Label `com.docker.compose.project`
   (Compose-Dienste) werden weder angezeigt noch pausiert.
 

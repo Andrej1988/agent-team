@@ -41,6 +41,9 @@ _INBOX_STATUS: dict[str, tuple[str, str]] = {
 }
 
 
+USER_PAUSED = "von dir pausiert"  # task held by the container pause button (user_paused_at)
+
+
 def _detail(task: dict) -> Optional[str]:
     status = task["status"]
     if status in ("blocked",):
@@ -91,7 +94,8 @@ def items_for(project: projects.Project) -> list[dict[str, Any]]:
                 "status": t["status"],
                 "kind": kind,
                 "reason": reason,
-                "detail": (_detail(t) or "")[:500] or None,
+                "detail": (" · ".join(x for x in (USER_PAUSED if t.get("user_paused_at") else "", _detail(t)) if x)
+                           [:500] or None),
                 "updated_at": t["updated_at"],
                 "prio": t["prio"],
             })
