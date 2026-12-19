@@ -5,6 +5,7 @@ import {
   Settings2, ShieldAlert, Square, Trash2, TriangleAlert, Wrench, X,
   Globe, Repeat,
 } from 'lucide-react'
+import ContainerUsage from '../components/ContainerUsage'
 import TaskStatusBar from '../components/tasks/TaskStatusBar'
 import { CARD_TASK, cardOutdated, mentionedActions, replanHint, taskMovedOn } from '../components/tasks/cards'
 import { COMPLEXITY_LABEL } from '../components/tasks/Complexity'
@@ -1102,6 +1103,12 @@ export default function Chat() {
           <button onClick={() => setShowSettings(!showSettings)} aria-label="Einstellungen" className="text-slate-400 hover:text-white"><Settings2 size={18} /></button>
         </div>
       </div>
+      {!service && (
+        <div className="border-b border-slate-800 px-3 py-1">
+          <ContainerUsage key={channel} load={() => api.chat.containers(channel)}
+            toggle={(on) => api.chat.pauseContainers(channel, on).catch((e) => { setError(String(e)); throw e })} />
+        </div>
+      )}
       {showSettings && info && (
         <SettingsPanel channel={channel} info={info} alertCount={alertCount} onClose={() => setShowSettings(false)}
           onChanged={loadInfo} onDeleteAlerts={deleteAllAlerts} onClear={clearHistory} />

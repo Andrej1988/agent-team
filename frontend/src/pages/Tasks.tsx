@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { Archive, ArchiveRestore, ArrowLeft, Ban, Check, Columns3, GitBranch, MessageSquare, Plus, Play, RotateCcw, Save, Send, Trash2, X } from 'lucide-react'
 import { api, currentProject, type BoardTask, type ModelCatalog, type TaskChanges, type RolesResponse, type Task, type TaskCost, type TaskPrio, type TaskStage, type WorkerDefaults } from '../api/client'
 import { CatalogHint, ModelCatalogProvider, ModelPicker, StatusBadge, setRepoPrefix, shortRepo, type StreamEvent } from '../components/tasks/shared'
+import ContainerUsage from '../components/ContainerUsage'
 import PipelinePanel from '../components/tasks/PipelinePanel'
 import { ComplexityPicker } from '../components/tasks/Complexity'
 import Board from '../components/tasks/Board'
@@ -1193,6 +1194,11 @@ export default function Tasks({ initialTaskId }: { initialTaskId?: number } = {}
               {selected && !streamOpen && (
                 <ComplexityPicker task={selected}
                   onSaved={(t) => setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...t, board: x.board } : x)))} />
+              )}
+
+              {selected && !isNew && !streamOpen && (
+                <ContainerUsage key={selected.id} load={() => api.tasks.containers(selected.id)}
+                  toggle={(on) => api.tasks.pauseContainers(selected.id, on)} />
               )}
 
               {selected && !streamOpen && <BranchPanel taskId={selected.id} status={selected.status} />}

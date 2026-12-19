@@ -142,6 +142,9 @@ export const api = {
     stop: (c: string) => send<{ stopped: boolean }>(`/api/chat/${c}/stop`, 'POST'),
     reset: (c: string) => send<{ ok: boolean }>(`/api/chat/${c}/reset`, 'POST'),
     autopilot: (c: string, on: boolean) => send<ChatAutopilot>(`/api/chat/${c}/autopilot`, 'POST', { on }),
+    containers: (c: string) => get<ContainerUsage>(`/api/chat/${c}/containers`),
+    pauseContainers: (c: string, on: boolean) =>
+      send<ContainerPauseResult>(`/api/chat/${c}/containers/${on ? 'pause' : 'resume'}`, 'POST'),
     models: () => get<Record<'claude' | 'codex', { models?: CatalogModel[]; error?: string | null }>>('/api/chat-models'),
     // "Mit Agent lesen" on the Idee page: the project's lead reads the link and files an idea.
     idea: (body: { project: string; link: string; text?: string; note?: string }) =>
@@ -277,6 +280,9 @@ export const api = {
       send<Task>(`${P()}/api/tasks/${id}/autopilot`, 'POST', { level }),
     stop: (id: number) => send<Task>(`${P()}/api/tasks/${id}/stop`, 'POST'),
     resume: (id: number) => send<Task>(`${P()}/api/tasks/${id}/resume`, 'POST'),
+    containers: (id: number) => get<ContainerUsage>(`${P()}/api/tasks/${id}/containers`),
+    pauseContainers: (id: number, on: boolean) =>
+      send<ContainerPauseResult>(`${P()}/api/tasks/${id}/containers/${on ? 'pause' : 'resume'}`, 'POST'),
   },}
 
 // ---------------------------------------------------------------------------
@@ -757,4 +763,33 @@ export interface InboxChannel {
   project: string
   project_name: string
   mode: InboxMode
+}
+
+export interface ContainerInfo {
+  name: string
+  status: string
+  started_at?: number | null
+  cpu_cores: number
+  mem_mb: number
+  mem_limit_mb: number
+}
+
+export interface ContainerUsage {
+  available: boolean
+  paused_at?: number | null
+  /** Tasks only: ISO time of the user's pause, null when not paused. */
+  user_paused_at?: string | null
+  count?: number
+  running?: number
+  paused?: number
+  cpu_cores?: number
+  mem_mb?: number
+  mem_limit_mb?: number
+  containers?: ContainerInfo[]
+}
+
+export interface ContainerPauseResult {
+  done: string[]
+  skipped: { name: string; reason: string }[]
+  paused: { at: number } | null
 }
