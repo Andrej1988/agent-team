@@ -196,6 +196,31 @@ den Task-Chat, der Tagesbericht an `channel`. Nach der Prüfung `mode: on`.
 Ab `disk_warn_pct` Plattenbelegung meldet der Tageslauf `docker system df` und
 die größten Ordner.
 
+### Chat-Container: Auslastung und Pause
+
+Chat-Sitzungen setzen `AT_DOCKER_LABELS` ebenfalls (`worker/docker_gc.chat_label_env`):
+ein Chat markiert seine Container mit `at.project` und `at.chat` (Kanal), der
+Chat eines Tasks zusätzlich mit `at.task`; Stufen setzen wie oben
+`at.project`, `at.task` und `at.stage`. Ob ein Container zu einem Chat oder
+Task gehört, entscheidet `system/owned.py` über diese Labels.
+
+- **Anzeige:** Chat-Kopf und Task-Seite zeigen eine Zeile mit CPU und RAM der
+  eigenen Container (aus dem Stats-Speicher der Web-App, nur lesend). Ohne
+  eigene Container fehlt die Zeile; ist die Docker-Anzeige nicht erreichbar,
+  bleibt sie leer.
+- **Pausieren/Fortsetzen:** der Knopf ruft `docker pause`/`unpause` über den
+  Chat-Dienst. Pausiert werden nur Container, die per `inspect` zum Projekt
+  und Chat gehören und im Slice aus `AT_DOCKER_LIMITS.cgroup_parent` liegen;
+  ein zwischenzeitlich beendeter Container wird übersprungen. Fortsetzen
+  findet sie über die Labels, auch nach einem Neustart des Chat-Dienstes.
+- **Speicher:** pausierte Container behalten ihren Arbeitsspeicher; die
+  Pause gibt nur CPU frei.
+- **Solange pausiert:** der Autopilot des Chats wartet, bei einem Task starten
+  keine neuen Stufen (`user_paused_at` in der Task-DB). Nach 2 Stunden Pause
+  erscheint einmalig ein Hinweis.
+- **Nie betroffen:** Container mit dem Label `com.docker.compose.project`
+  (Compose-Dienste) werden weder angezeigt noch pausiert.
+
 ## Test-Suiten (`test_suites`)
 
 Ob die Tests grün sind, entscheidet Code, nicht der Agent (`worker/suites.py`,
