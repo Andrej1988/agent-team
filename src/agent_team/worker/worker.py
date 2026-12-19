@@ -431,6 +431,11 @@ REFINE_SPEC_MARKER = "# Refined spec"
 
 # ---- Worker core ----------------------------------------------------------
 
+def _not_user_paused(tasks: list[dict]) -> list[dict]:
+    """Drop tasks the user paused (``user_paused_at`` set)."""
+    return [t for t in tasks if not t.get("user_paused_at")]
+
+
 def _format_task_prompt(task: dict) -> str:
     repos = ", ".join(task.get("repos") or []) or "(none specified)"
     details = (task.get("details") or "").strip()
@@ -2345,6 +2350,11 @@ async def poll_loop() -> None:
                         "mode? simple mode continues", e,
                     )
                     pipeline_api_ok = False
+
+        # Tasks the user paused start nothing new (a running stage is not touched).
+        refining = _not_user_paused(refining)
+        planning = _not_user_paused(planning)
+        running = _not_user_paused(running)
 
         # --- Pipeline: orchestrator runs (read-only, share the refine cap)
         plan_cands = [t for t in planning if t["id"] not in _in_flight_plans]

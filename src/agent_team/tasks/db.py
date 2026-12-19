@@ -231,6 +231,12 @@ def _ensure_db() -> Path:
             # plan_ready instead of starting the next stage (NULL = not
             # paused). The web app's resume loop starts it once budget is free.
             cx.execute("ALTER TABLE tasks ADD COLUMN paused_reason TEXT")
+        if "user_paused_at" not in cols:
+            # Set by the user's "pause containers" button: the worker starts no
+            # refine / plan / stage run for the task until it is cleared. Kept
+            # apart from paused_reason, which the budget pacer's resume loop
+            # clears on its own.
+            cx.execute("ALTER TABLE tasks ADD COLUMN user_paused_at TEXT")
         scols = {r[1] for r in cx.execute("PRAGMA table_info(task_stages)").fetchall()}
         if scols and "tokens" not in scols:
             # input+output tokens of the stage's agent run(s), summed from the
@@ -1539,6 +1545,19 @@ def set_autopilot(task_id: int, level: str) -> Optional[dict]:
         cur = cx.execute(
             "UPDATE tasks SET autopilot=?, updated_at=? WHERE id=? AND mode='pipeline'",
             (level, now, task_id),
+        )
+        if cur.rowcount == 0:
+            return None
+    return get_task(task_id)
+
+
+def set_user_paused(task_id: int, on: bool) -> Optional[dict]:
+    """Set / clear the user's pause marker. Touches nothing else (status,
+    paused_reason, updated_at stay), so the inbox sees no change."""
+    with _connect() as cx:
+        cur = cx.execute(
+            "UPDATE tasks SET user_paused_at=? WHERE id=?",
+            (_now() if on else None, task_id),
         )
         if cur.rowcount == 0:
             return None
