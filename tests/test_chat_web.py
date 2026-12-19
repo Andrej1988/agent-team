@@ -368,3 +368,168 @@ def test_check_works_in_an_own_chat(chat_project, monkeypatch):
     assert r.status_code == 200, r.text
     ch = projects.get_channel(r.json()["channel"])
     assert ch.check_of == f"{own.id}:1" and ch.project == "demo"
+
+
+# ---------------------------------------------------------------------------
+# Container usage + pause
+# ---------------------------------------------------------------------------
+
+def _rows():
+    mine = {"at.project": "demo", "at.chat": "demo-chat"}
+    return [
+        {"name": "mine", "status": "running", "labels": mine, "cpu_pct": 150.0, "mem_mb": 100.0,
+         "mem_limit_mb": 1000.0, "started_at": "t"},
+        {"name": "other-chat", "status": "running", "labels": {"at.project": "demo", "at.chat": "x"},
+         "cpu_pct": 50.0, "mem_mb": 5.0},
+        {"name": "compose", "status": "running",
+         "labels": {**mine, "com.docker.compose.project": "stack"}, "cpu_pct": 10.0, "mem_mb": 1.0},
+    ]
+
+
+@pytest.fixture()
+def web_client(chat_project, monkeypatch):
+    import agent_team.app as mod
+    monkeypatch.setattr(mod, "_jwks", object())
+    monkeypatch.setattr(mod, "access_identity", lambda r: "me")
+    return TestClient(mod.app)
+
+
+def test_containers_view_owned_only(web_client, monkeypatch):
+    from agent_team.chat import web
+    from agent_team.system import docker_metrics
+
+    async def fake_containers():
+        return _rows()
+
+    async def fake_forward(method, path, body=None):
+        return {"live": {"containers_paused": {"at": 12.5}}}
+
+    monkeypatch.setattr(docker_metrics, "containers", fake_containers)
+    monkeypatch.setattr(web, "_forward", fake_forward)
+    r = web_client.get("/api/chat/demo-chat/containers")
+    assert r.status_code == 200
+    j = r.json()
+    assert j["available"] is True and j["paused_at"] == 12.5
+    assert j["count"] == 1 and [c["name"] for c in j["containers"]] == ["mine"]
+    assert j["cpu_cores"] == 1.5 and j["mem_limit_mb"] == 1000.0
+
+
+def test_containers_view_survives_unreachable_chat_service(web_client, monkeypatch):
+    from fastapi import HTTPException
+    from agent_team.chat import web
+    from agent_team.system import docker_metrics
+
+    async def fake_containers():
+        return _rows()
+
+    async def broken(method, path, body=None):
+        raise HTTPException(502, "down")
+
+    monkeypatch.setattr(docker_metrics, "containers", fake_containers)
+    monkeypatch.setattr(web, "_forward", broken)
+    j = web_client.get("/api/chat/demo-chat/containers").json()
+    assert j["available"] is True and j["paused_at"] is None and j["count"] == 1
+
+
+@pytest.mark.parametrize("exc", ["notconfigured", "http"])
+def test_containers_view_unavailable(web_client, monkeypatch, exc):
+    import httpx
+    from agent_team.system import docker_metrics, docker_ro
+
+    async def boom():
+        raise docker_ro.NotConfigured("x") if exc == "notconfigured" else httpx.ConnectError("x")
+
+    monkeypatch.setattr(docker_metrics, "containers", boom)
+    r = web_client.get("/api/chat/demo-chat/containers")
+    assert r.status_code == 200 and r.json() == {"available": False}
+
+
+def test_pause_route_beats_generic_catch_all(web_client, monkeypatch):
+    from agent_team.chat import web
+    calls = []
+
+    async def fake_forward(method, path, body=None):
+        calls.append((method, path))
+        return {"done": ["a"], "skipped": [], "paused": {"at": 1.0}}
+
+    monkeypatch.setattr(web, "_forward", fake_forward)
+    r = web_client.post("/api/chat/demo-chat/containers/pause")
+    assert r.status_code == 200 and r.json()["done"] == ["a"]
+    assert calls == [("POST", "/channels/demo-chat/containers/pause")]
+    assert web_client.post("/api/chat/demo-chat/containers/explode").status_code == 404
+    assert len(calls) == 1
+
+
+@pytest.fixture()
+def task_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    lead = projects.Channel(id="demo-lead", project="demo", label="Lead", cwd="/tmp", lead=True)
+    p = projects.Project(id="demo", name="Demo", data_dir=tmp_path / "projects" / "demo",
+                         team_dir=tmp_path / "teams" / "demo", channels=(lead,), tasks=True)
+    projects.register(p)
+    monkeypatch.setattr(projects, "all_projects", lambda: [p])
+    return p
+
+
+def test_pause_task_chat_sets_user_paused(web_client, task_project, monkeypatch):
+    from agent_team.chat import web
+    from agent_team.tasks import db as tasks_db
+    tasks_db._ensured.clear()
+    with projects.use(task_project):
+        t = tasks_db.create_task("t", "", 2, [])
+    ch = projects.register_task_channel("demo", t["id"], "t")
+    calls = []
+
+    async def fake_forward(method, path, body=None):
+        calls.append(path)
+        return {"done": [], "skipped": [], "paused": None}
+
+    monkeypatch.setattr(web, "_forward", fake_forward)
+    assert web_client.post(f"/api/chat/{ch.id}/containers/pause").status_code == 200
+    with projects.use(task_project):
+        assert tasks_db.get_task(t["id"])["user_paused_at"]
+    assert web_client.post(f"/api/chat/{ch.id}/containers/resume").status_code == 200
+    with projects.use(task_project):
+        assert not tasks_db.get_task(t["id"])["user_paused_at"]
+    assert len(calls) == 2
+
+
+def test_task_containers_view_includes_stage_containers(web_client, task_project, monkeypatch):
+    from agent_team.chat import web
+    from agent_team.system import docker_metrics
+    from agent_team.tasks import db as tasks_db
+    tasks_db._ensured.clear()
+    with projects.use(task_project):
+        t = tasks_db.create_task("t", "", 2, [])
+    tid = t["id"]
+    cid = projects.task_channel_id("demo", tid)
+    rows = [
+        {"name": "stage", "status": "running", "labels": {"at.project": "demo", "at.task": str(tid)},
+         "cpu_pct": 100.0, "mem_mb": 10.0},
+        {"name": "chat", "status": "paused", "labels": {"at.project": "demo", "at.chat": cid},
+         "cpu_pct": 0.0, "mem_mb": 5.0},
+        {"name": "foreign", "status": "running", "labels": {"at.project": "demo", "at.task": "999"}},
+    ]
+
+    async def fake_containers():
+        return rows
+
+    async def fake_forward(method, path, body=None):
+        return {"live": {"containers_paused": None}}
+
+    monkeypatch.setattr(docker_metrics, "containers", fake_containers)
+    monkeypatch.setattr(web, "_forward", fake_forward)
+    r = web_client.get(f"/p/demo/api/tasks/{tid}/containers")
+    assert r.status_code == 200
+    j = r.json()
+    assert sorted(c["name"] for c in j["containers"]) == ["chat", "stage"]
+    assert j["running"] == 1 and j["paused"] == 1 and j["user_paused_at"] is None
+
+    async def fwd(method, path, body=None):
+        assert path == f"/channels/{cid}/containers/pause"
+        return {"done": ["stage"], "skipped": [], "paused": {"at": 3.0}}
+    monkeypatch.setattr(web, "_forward", fwd)
+    assert web_client.post(f"/p/demo/api/tasks/{tid}/containers/pause").status_code == 200
+    with projects.use(task_project):
+        assert tasks_db.get_task(tid)["user_paused_at"]
+    assert projects.get_channel(cid).task_id == tid  # chat registered on demand

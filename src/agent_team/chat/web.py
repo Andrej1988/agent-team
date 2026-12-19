@@ -331,6 +331,50 @@ async def delete_events(channel: str, request: Request) -> dict:
     return {"deleted": chatlog.delete(channel, seqs, bool(body.get("all_alerts")), bool(body.get("all")))}
 
 
+async def containers_view(owner: Any, channel_id: Optional[str]) -> dict:
+    """Usage of the containers owned by `owner`, plus the chat's pause marker.
+    docker-ro missing or unreachable is not an error: the UI just shows nothing."""
+    from ..system import docker_metrics, docker_ro, owned
+    try:
+        rows = await docker_metrics.containers()
+    except (docker_ro.NotConfigured, httpx.HTTPError):
+        return {"available": False}
+    paused_at = None
+    if channel_id:
+        try:
+            info = await _forward("GET", f"/channels/{channel_id}")
+            paused_at = (((info or {}).get("live") or {}).get("containers_paused") or {}).get("at")
+        except HTTPException:
+            pass
+    return {"available": True, "paused_at": paused_at, **owned.summarize(rows, owner)}
+
+
+async def containers_command(ch: projects.Channel, action: str) -> Any:
+    """Pause / resume the chat's containers via the chat service; a task chat
+    also sets the task's user pause marker so the worker holds back stages."""
+    if action not in ("pause", "resume"):
+        raise HTTPException(404)
+    out = await _forward("POST", f"/channels/{ch.id}/containers/{action}")
+    if ch.task_id is not None:
+        from ..tasks import db as tasks_db  # tasks -> chat.web import cycle
+        with projects.use(ch.project):
+            tasks_db.set_user_paused(ch.task_id, action == "pause")
+    return out
+
+
+# Registered before the generic `/{channel}/{action}` catch-all below.
+@router.get("/api/chat/{channel}/containers")
+async def channel_containers(channel: str) -> dict:
+    from ..system.owned import Owner
+    ch = _channel(channel)
+    return await containers_view(Owner(ch.project, ch.id, ch.task_id), ch.id)
+
+
+@router.post("/api/chat/{channel}/containers/{action}")
+async def channel_containers_command(channel: str, action: str) -> Any:
+    return await containers_command(_channel(channel), action)
+
+
 @router.post("/api/chat/{channel}/{action}")
 async def command(channel: str, action: str, request: Request) -> Any:
     _channel(channel)

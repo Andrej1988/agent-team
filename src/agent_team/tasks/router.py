@@ -574,6 +574,42 @@ def get_task(task_id: int):
     return t
 
 
+@router.get("/{task_id}/containers")
+async def task_containers(task_id: int):
+    """Containers of the task's stages (`at.task`) and of its chat (`at.chat`)."""
+    from ..chat import web as chat_web
+    from ..system.owned import Owner
+    t = tasks_db.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    pid = projects.current().id
+    chan = projects.task_channel_id(pid, task_id)
+    try:
+        projects.get_channel(chan)
+    except projects.UnknownProject:
+        chan = None  # chat not opened yet: no chat pause state to ask for
+    out = await chat_web.containers_view(Owner(pid, projects.task_channel_id(pid, task_id), task_id), chan)
+    return {**out, "user_paused_at": t.get("user_paused_at")}
+
+
+@router.post("/{task_id}/containers/{action}")
+async def task_containers_command(task_id: int, action: str):
+    from ..chat import web as chat_web
+    if action not in ("pause", "resume"):
+        raise HTTPException(404)
+    t = tasks_db.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    pid = projects.current().id
+    try:
+        ch = projects.get_channel(projects.task_channel_id(pid, task_id))
+    except projects.UnknownProject:
+        if projects.lead_channel(pid) is None:
+            raise HTTPException(409, "kein Chat für diesen Task")
+        ch = projects.register_task_channel(pid, task_id, t["title"])
+    return await chat_web.containers_command(ch, action)
+
+
 @router.patch("/{task_id}")
 def update_task(task_id: int, body: TaskUpdate):
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
