@@ -14,6 +14,8 @@ _UNIT_S = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week": 604800
            "month": 2592000, "year": 31536000}
 _cache: dict[str, tuple[float, object]] = {}
 _locks: dict[str, asyncio.Lock] = {}
+_EMPTY = {"cpu_pct": 0.0, "mem_mb": 0.0, "mem_pct": 0.0, "mem_limit_mb": 0.0}
+_KEEP_LABEL = ("at.", "com.docker.compose.project")
 CONTAINERS_TTL_S, DISK_TTL_S = 30.0, 60.0
 
 
@@ -36,9 +38,10 @@ def stats_numbers(raw: dict) -> dict:
         mem = raw.get("memory_stats") or {}
         usage, limit = mem.get("usage", 0), mem.get("limit", 0)
         return {"cpu_pct": round(cpu_pct, 2), "mem_mb": round(usage / 1048576, 1),
-                "mem_pct": round(usage / limit * 100, 2) if limit else 0.0}
+                "mem_pct": round(usage / limit * 100, 2) if limit else 0.0,
+                "mem_limit_mb": round(limit / 1048576, 1)}
     except (KeyError, TypeError, ZeroDivisionError):
-        return {"cpu_pct": 0.0, "mem_mb": 0.0, "mem_pct": 0.0}
+        return dict(_EMPTY)
 
 
 async def _cached(key: str, ttl: float, make):
@@ -61,7 +64,7 @@ async def _stats(c, name: str, sem: asyncio.Semaphore) -> dict:
             r.raise_for_status()
             return stats_numbers(r.json())
         except Exception:  # noqa: BLE001 — one container must not spoil the list
-            return {"cpu_pct": 0.0, "mem_mb": 0.0, "mem_pct": 0.0}
+            return dict(_EMPTY)
 
 
 async def _containers_with_stats() -> list[dict]:
@@ -79,14 +82,14 @@ async def _containers_with_stats() -> list[dict]:
             "started_at": started_at(c.get("Status", "")),
             "project": labels.get("com.docker.compose.project"),
             "service": labels.get("com.docker.compose.service"),
+            "labels": {k: v for k, v in labels.items() if k.startswith(_KEEP_LABEL)},
         })
     sem = asyncio.Semaphore(32)
-    running = [r for r in rows if r["status"] == "running"]
+    running = [r for r in rows if r["status"] in ("running", "paused")]
     async with docker_ro._client(timeout=15.0) as client:
         stats = await asyncio.gather(*(_stats(client, r["name"], sem) for r in running))
-    empty = {"cpu_pct": 0.0, "mem_mb": 0.0, "mem_pct": 0.0}
     by_name = {r["name"]: s for r, s in zip(running, stats)}
-    return [{**r, **by_name.get(r["name"], empty)} for r in rows]
+    return [{**r, **by_name.get(r["name"], _EMPTY)} for r in rows]
 
 
 async def containers() -> list[dict]:

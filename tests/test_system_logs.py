@@ -117,7 +117,8 @@ def test_stats_numbers_and_disk_summary():
     raw = {"cpu_stats": {"cpu_usage": {"total_usage": 300}, "system_cpu_usage": 2000, "online_cpus": 4},
            "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000},
            "memory_stats": {"usage": 512 * 1048576, "limit": 1024 * 1048576}}
-    assert docker_metrics.stats_numbers(raw) == {"cpu_pct": 80.0, "mem_mb": 512.0, "mem_pct": 50.0}
+    assert docker_metrics.stats_numbers(raw) == {"cpu_pct": 80.0, "mem_mb": 512.0, "mem_pct": 50.0,
+                                                 "mem_limit_mb": 1024.0}
     assert docker_metrics.stats_numbers({})["cpu_pct"] == 0.0
     df = {"Images": [{"Size": 1048576 * 10}], "Containers": [{"SizeRw": 1048576}],
           "Volumes": [{"UsageData": {"Size": -1}}, {"UsageData": {"Size": 1048576 * 2}}], "BuildCache": []}
