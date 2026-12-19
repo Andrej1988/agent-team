@@ -342,3 +342,25 @@ def test_wrapper_execs_the_real_docker(tmp_path):
     out = subprocess.run(["python3", "-IS", str(WRAPPER), "run", "img"], env=env,
                          capture_output=True, text=True, timeout=30).stdout.strip()
     assert out == "run " + " ".join(L) + " img"
+
+
+def test_chat_label_env_plain():
+    assert gc.chat_label_env("demo", "demo-research", None) == {
+        "AT_DOCKER_LABELS": "at.project=demo,at.chat=demo-research"}
+
+
+def test_chat_label_env_task_chat():
+    assert gc.chat_label_env("demo", "demo-task-12", 12) == {
+        "AT_DOCKER_LABELS": "at.project=demo,at.chat=demo-task-12,at.task=12"}
+
+
+def test_chat_label_env_cleans():
+    spec = gc.chat_label_env("demo", "a,at.task=9=b", None)["AT_DOCKER_LABELS"]
+    assert spec == "at.project=demo,at.chat=a-at.task-9-b"
+    assert len(spec.split(",")) == 2
+
+
+def test_wrapper_adds_chat_label():
+    spec = gc.chat_label_env("demo", "demo-research", None)["AT_DOCKER_LABELS"]
+    out = wrapper().rewrite(["run", "x"], spec)
+    assert out == ["run", "--label", "at.project=demo", "--label", "at.chat=demo-research", "x"]

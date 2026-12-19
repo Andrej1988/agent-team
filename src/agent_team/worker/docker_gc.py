@@ -59,7 +59,7 @@ log = logging.getLogger(__name__)
 Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
 LABELS_ENV = "AT_DOCKER_LABELS"
-L_PROJECT, L_TASK, L_STAGE = "at.project", "at.task", "at.stage"
+L_PROJECT, L_TASK, L_STAGE, L_CHAT = "at.project", "at.task", "at.stage", "at.chat"
 MODES = ("off", "dry-run", "on")
 DAY = 86400.0
 GAP_S = 6 * 3600          # collector silent longer than this: coverage starts over
@@ -106,10 +106,21 @@ def config(team: dict, fallback_channel: str = "") -> Config:
                   channel=str(cfg.get("channel") or fallback_channel or "").strip())
 
 
+def _clean(s) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "-", str(s))[:80]
+
+
 def label_env(project: str, tid: int, stage: str) -> dict:
     """Stage env: the docker wrapper turns this into ``--label`` flags."""
-    clean = lambda s: re.sub(r"[^A-Za-z0-9_.-]", "-", str(s))[:80]  # noqa: E731
-    return {LABELS_ENV: f"{L_PROJECT}={clean(project)},{L_TASK}={int(tid)},{L_STAGE}={clean(stage)}"}
+    return {LABELS_ENV: f"{L_PROJECT}={_clean(project)},{L_TASK}={int(tid)},{L_STAGE}={_clean(stage)}"}
+
+
+def chat_label_env(project: str, channel: str, task_id: Optional[int]) -> dict:
+    """Chat env: containers a chat session starts carry ``at.chat`` (and ``at.task`` for task chats)."""
+    spec = f"{L_PROJECT}={_clean(project)},{L_CHAT}={_clean(channel)}"
+    if task_id is not None:
+        spec += f",{L_TASK}={int(task_id)}"
+    return {LABELS_ENV: spec}
 
 
 # ---- log --------------------------------------------------------------------

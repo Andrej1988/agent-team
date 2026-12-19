@@ -57,6 +57,7 @@ from .. import budget, git_identity, guard, limit_notice, memory_share, projects
 from ..agent_notes import QUIET_NOTE
 from .. import browser_guard
 from ..log_redaction import redact
+from ..worker import docker_gc
 from . import claude_login, scope
 from .log import ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
 from . import log as chatlog
@@ -989,7 +990,8 @@ class ChannelRuntime:
                 add_dirs=[str(channel_dir(self.ch.id) / "inbox")],
                 system_prompt={"type": "preset", "preset": "claude_code", "append": self.handoff_append() + QUIET_NOTE + scope.prompt_note(self.ch.project)
                                + (BROWSER_NOTE if self.ch.browser_mcp else "")},
-                env={**git_identity.chat(self.ch.id), **guard.docker_env(self.ch.project)},
+                env={**git_identity.chat(self.ch.id), **guard.docker_env(self.ch.project),
+                     **docker_gc.chat_label_env(self.ch.project, self.ch.id, self.ch.task_id)},
                 max_buffer_size=SDK_MAX_BUFFER_BYTES,
                 **browser_options(self.ch),
             )
@@ -1052,7 +1054,8 @@ class ChannelRuntime:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=self.ch.cwd, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, **git_identity.chat(self.ch.id), **guard.docker_env(self.ch.project)})
+                env={**os.environ, **git_identity.chat(self.ch.id), **guard.docker_env(self.ch.project),
+                     **docker_gc.chat_label_env(self.ch.project, self.ch.id, self.ch.task_id)})
             self.codex_proc = proc
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(prompt.encode()), timeout=1200)
