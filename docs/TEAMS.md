@@ -120,6 +120,12 @@ test_suites:                    # ganze Test-Suiten, die der Worker selbst ausf�
 test_suites_live:               # täglich auf dem Live-Stand
   hour: 3
   channel: myproject-tests      # rot -> Meldung hier (jeden Tag, bis es grün ist)
+docker_gc:                      # Docker-Reste fertiger Tasks entfernen (Abschnitt unten)
+  mode: dry-run                 # dry-run (Standard) | on | off; auch env AT_DOCKER_GC
+  keep_days: 7                  # Images erst so lange nach der letzten Nutzung
+  hour: 4                       # Tageslauf ab dieser Stunde
+  disk_warn_pct: 80             # Warnung ab dieser Plattenbelegung
+  channel: myproject-lead       # Tagesbericht/Warnung (Standard: test_suites_live- bzw. Lead-Kanal)
 
 scouts:
   - id: ideas                   # Schlüssel; Auftrag in scouts/ideas.md
@@ -146,6 +152,49 @@ scouts:
     every_hours: 168
     channel: myproject-lead
 ```
+
+## Docker aufräumen (`docker_gc`)
+
+Was eine Stufe in Docker anlegt, bekommt die Labels `at.project`, `at.task`
+und `at.stage`: der Worker setzt `AT_DOCKER_LABELS`, der `docker`-Wrapper im
+Worker-Image (`tools/docker-labels`) hängt sie an `run`, `create`, `build`,
+`volume create` und `network create`. Zugeordnet wird nur über Labels, nie
+über Namen (Task-Nummern gibt es in jedem Projekt). `docker compose` bekommt
+keine Labels.
+
+**Wann:** wenn ein Task `done`/`closed` wird (beim Entfernen seines
+Arbeitsordners) und einmal täglich für Verpasstes (`worker/docker_gc.py`).
+
+**Entfernt wird nur:**
+- beendete Container des Tasks (`docker rm -v`, mit ihren anonymen Volumes),
+- Netze des Tasks, die kein Container nutzt,
+- Test-Images des Tasks (nicht in einer `confirm_roles`-Stufe gebaut),
+- ungetaggte Images des Projekts und Rollback-Stände aus dem Register, die
+  seit `keep_days` kein Container benutzt hat.
+
+„Zuletzt benutzt“ hält ein Sammler fest (alle 30 Minuten,
+`<control>/docker-gc/usage.json`), nie das Bau-Datum. Hat er ein Image nie
+gesehen, wartet die Löschung, bis er `keep_days` ohne Lücke gelaufen ist.
+Rollback-Register: `<control>/docker-gc/rollback.jsonl`. Vor jeder
+`confirm_roles`-Stufe trägt der Worker die Images der laufenden Container des
+Projekts ein; eine Stufe kann selbst eintragen mit
+`python -m agent_team.worker.docker_gc register --image <id> --service <dienst>`.
+Image-IDs in `docs/tasks/*/deploy*.md` und `rollout*.md` eines Repos sind
+ebenfalls geschützt, bis `keep_days` nach der letzten Änderung der Datei.
+
+**Nie:** offene Tasks; Tasks, deren Worktree noch Commits hat, die nicht
+übernommen sind, oder ungesicherte Änderungen (der Worktree eines erledigten
+Tasks bleibt dann stehen); `:latest`; alles, was ein Container nutzt (auch ein
+gestoppter); benannte Volumes und Objekte ohne Label (nur gemeldet).
+Übrige Task-Ordner werden mit Größe gemeldet, nicht gelöscht. Ist der
+Task-Status, das Register, das Nutzungsprotokoll oder der Docker-Bestand nicht
+lesbar, wird nichts entfernt. Kein `prune`.
+
+**Probelauf:** Standard ist `dry-run`: jede Aktion steht in
+`<control>/docker-gc/gc.log` (`ts | LEVEL | msg`), die Zusammenfassung geht an
+den Task-Chat, der Tagesbericht an `channel`. Nach der Prüfung `mode: on`.
+Ab `disk_warn_pct` Plattenbelegung meldet der Tageslauf `docker system df` und
+die größten Ordner.
 
 ## Test-Suiten (`test_suites`)
 

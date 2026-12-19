@@ -106,6 +106,10 @@ real bots. Edit files in the working tree only:
   guess blocks other tasks. A helper that stays up for the whole task (a test
   Postgres, a mock server) holds its limit the whole time: give it
   `--memory 512m`, and remove it as soon as the stage no longer needs it.
+  Keep a test database's data in RAM, not in a volume: Postgres with
+  `--tmpfs /var/lib/postgresql/data`, and `--rm` (or `docker rm -v`), so no
+  volume stays behind. Your containers, volumes, networks and images get the
+  task's labels automatically; the worker removes them once the task is done.
   Exit code 137 / "Killed" means the limit was too
   small: run it again with a higher one (the hook refuses `docker run`
   without a limit and names any further required flag, e.g.

@@ -53,6 +53,11 @@ COPY --chown=devuser:devuser src/ /opt/agent-team/src/
 COPY --chown=devuser:devuser config/ /opt/agent-team/config/
 COPY --chown=devuser:devuser tools/chat-entrypoint.sh tools/worker-entrypoint.sh /opt/agent-team/
 RUN chmod +x /opt/agent-team/chat-entrypoint.sh /opt/agent-team/worker-entrypoint.sh
+# docker wrapper: labels what a task stage creates (at.project/at.task/at.stage
+# from AT_DOCKER_LABELS), so the cleanup finds it; without the env var it
+# passes everything through to /usr/bin/docker unchanged.
+COPY tools/docker-labels /usr/local/bin/docker
+RUN chmod 755 /usr/local/bin/docker
 
 USER devuser
 ENV PYTHONPATH=/opt/agent-team/src AT_PROJECTS_FILE=/opt/agent-team/config/projects.yaml

@@ -38,7 +38,7 @@ from .. import log_redaction
 from .. import budget, complexity, git_identity, guard
 from ..agent_notes import QUIET_NOTE
 from ..chat import claude_login
-from . import evidence, monitor_control, pipeline, scouts, suites, task_containers, test_gate, workspace
+from . import docker_gc, evidence, monitor_control, pipeline, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
 
 from claude_agent_sdk import (
@@ -321,6 +321,10 @@ SUITES = suites.load(TEAM, TEAM_DIR)
 if monitor_control.CONTROL_DIR:
     suites.MEMORY_FILE = monitor_control.CONTROL_DIR / "suites" / "memory.json"
 LIVE_SUITES = suites.live_config(TEAM)
+# Docker cleanup after finished tasks (docker_gc.py); reports go to this channel.
+GC = docker_gc.config(TEAM, LIVE_SUITES["channel"] or next(
+    (str(s.get("channel")) for s in TEAM.get("scouts") or [] if isinstance(s, dict) and s.get("lead")
+     and s.get("channel")), ""))
 COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
 # Roles that only run when the task changed code (``code_only_roles: [test-engineer]``):
 # otherwise the worker passes the stage itself, no agent.
@@ -1288,6 +1292,10 @@ async def stage_one(task: dict, stage: dict) -> None:
         if applied:
             await asyncio.to_thread(_notify_task, tid, "⇢ In den Live-Ordner übernommen",
                                     "\n".join(applied) + "\n\nDeployt wird jetzt aus diesem Stand.")
+    # Whatever the stage creates in Docker carries the task's labels (docker_gc).
+    env = {**env, **docker_gc.label_env(PROJECT_ID, tid, role.id)}
+    if role.id in CONFIRM_ROLES:   # before the deploy: today's images are the rollback states
+        await asyncio.to_thread(_gc_snapshot, tid, role.id)
     if isolated and role.id in CODE_ONLY_ROLES and not answer:
         try:
             changed = await asyncio.to_thread(test_gate.code_changed, WS, tid)
@@ -1421,7 +1429,7 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
     stage limit over a merge (#89). Returns an error text, or None when the
     branch now contains the live branch everywhere."""
     tid = task["id"]
-    env = workspace.stage_env(WS, tid, identity)
+    env = {**workspace.stage_env(WS, tid, identity), **docker_gc.label_env(PROJECT_ID, tid, "merge")}
     try:
         conflicts = await asyncio.to_thread(workspace.sync_live, WS, tid, env)
     except (workspace.GitError, OSError) as e:
@@ -1646,21 +1654,197 @@ def _workspace_tick() -> None:
             if task is None or task.get("status") == "closed":
                 workspace.cleanup(WS, tid, drop_branch=True)
                 log.info("[task %s] workspace removed (task %s)", tid, "deleted" if task is None else "closed")
-                task_containers.remove(tid)
+                _gc_queue.add(tid)
             elif task.get("status") == "done" and workspace.APPLY_MODE == "pr":
                 prs = workspace.pr_states(WS, tid)
                 if prs and all(v in ("MERGED", "CLOSED") for v in prs.values()):
                     workspace.write_state(WS, tid, {"prs": prs})
-                    workspace.cleanup(WS, tid, drop_branch=True)
-                    log.info("[task %s] workspace removed (done, PRs %s)", tid, prs)
-                    task_containers.remove(tid)
+                    if workspace.cleanup(WS, tid, drop_branch=True, force=False):
+                        log.info("[task %s] workspace removed (done, PRs %s)", tid, prs)
+                        _gc_queue.add(tid)
+                    else:
+                        _gc_kept(tid)
             elif task.get("status") == "done" and not workspace.state(WS, tid)["pending"]:
                 workspace.write_state(WS, tid)
-                workspace.cleanup(WS, tid)
-                log.info("[task %s] workspace removed (done, merged)", tid)
-                task_containers.remove(tid)
+                if workspace.cleanup(WS, tid, force=False):
+                    log.info("[task %s] workspace removed (done, merged)", tid)
+                    _gc_queue.add(tid)
+                else:
+                    _gc_kept(tid)
         except Exception as e:  # noqa: BLE001
             log.warning("[task %s] workspace sweep: %s", tid, e)
+
+
+# ---- Docker cleanup (docker_gc.py) ------------------------------------------
+
+_gc_queue: set[int] = set()        # finished tasks whose Docker objects are due
+_gc_kept_said: set[int] = set()
+_gc_lock = threading.Lock()
+_gc_last_collect = 0.0
+
+
+def _gc_dir() -> Path:
+    return docker_gc.gc_dir(monitor_control.CONTROL_DIR)
+
+
+def _gc_log() -> docker_gc.GcLog:
+    return docker_gc.GcLog(_gc_dir() / "gc.log")
+
+
+def _gc_kept(tid: int) -> None:
+    """A done task's worktree has changes `git worktree remove` refuses to
+    drop: kept, said once per worker run."""
+    if tid in _gc_kept_said:
+        return
+    _gc_kept_said.add(tid)
+    _gc_log()("WARN", f"Task {tid}: Arbeitsordner behalten — ungesicherte Änderungen im Worktree "
+                      f"({WS.ws(tid) if WS else '?'}), bitte selbst prüfen")
+
+
+def _gc_snapshot(tid: int, role_id: str) -> None:
+    if GC.mode == "off":
+        return
+    try:
+        got = docker_gc.snapshot(_gc_dir() / "rollback.jsonl", PROJECT_ID, tid, role_id)
+        _gc_log()("INFO", f"Task {tid}: {len(got)} Rollback-Stand/Stände vor dem Deploy registriert")
+    except Exception as e:  # noqa: BLE001 — never stop a release over this
+        _gc_log()("WARN", f"Task {tid}: Rollback-Stände nicht registriert: {e}")
+
+
+def _gc_task_open(tid: int) -> bool:
+    """True unless the task is done/closed; unreadable raises (keep all)."""
+    try:
+        t = tasks_api.get_task(tid)
+    except Exception as e:  # noqa: BLE001
+        raise docker_gc.Unreadable(f"Task {tid}: Status nicht lesbar: {e}") from e
+    if t is None or not t.get("status"):
+        raise docker_gc.Unreadable(f"Task {tid}: kein Status")
+    if t["status"] not in ("done", "closed"):
+        return True
+    if WS is not None and workspace.worktrees(WS, tid):
+        st = workspace.state(WS, tid)
+        if st["pending"] or any(r.get("dirty") or r.get("error") for r in st["repos"].values()):
+            return True      # commits not taken over / uncommitted changes
+    return False
+
+
+def _gc_roots() -> list[Path]:
+    root = WS.main_root if WS is not None else Path(CWD)
+    return [root] + [root / r for r in workspace.sub_repos(root)] if root.is_dir() else []
+
+
+def _gc_run(tids: set[int], daily: bool) -> None:
+    glog = _gc_log()
+    try:
+        inv = docker_gc.inventory()
+        protect = docker_gc.Protect(docker_gc.load_register(_gc_dir() / "rollback.jsonl"),
+                                    docker_gc.doc_mentions(_gc_roots()))
+        usage = docker_gc.load_usage(_gc_dir() / "usage.json")
+    except docker_gc.Unreadable as e:
+        glog("WARN", f"nichts entfernt: {e}")
+        return
+    if daily:
+        tids = tids | docker_gc.task_ids(inv, PROJECT_ID)
+    daily_plan = docker_gc.Plan()
+    for tid in sorted(tids):
+        try:
+            if _gc_task_open(tid):
+                continue
+        except docker_gc.Unreadable as e:
+            glog("WARN", f"Task {tid}: nichts entfernt: {e}")
+            continue
+        plan = docker_gc.task_plan(inv, PROJECT_ID, tid, CONFIRM_ROLES, protect, keep_s=GC.keep_s)
+        if not plan.actions and not plan.notes:
+            continue
+        done = docker_gc.execute(plan, GC.mode, glog)
+        text = docker_gc.summary(done, plan.notes, GC.mode)
+        if text and not daily:
+            _notify_task(tid, "🧹 Docker aufgeräumt" if GC.mode == "on" else "🧹 Docker-Aufräumen (Probelauf)", text)
+        elif text:
+            daily_plan.notes.append(f"Task {tid}: {len(done)} Objekt(e)")
+    if not daily:
+        return
+    try:
+        plan = docker_gc.image_plan(inv, PROJECT_ID, usage, protect, _gc_task_open, keep_s=GC.keep_s)
+    except docker_gc.Unreadable as e:
+        glog("WARN", f"Images: nichts entfernt: {e}")
+        plan = docker_gc.Plan()
+    plan.notes += docker_gc.unlabeled(inv, PROJECT_ID)
+    if WS is not None:
+        plan.notes += docker_gc.leftover_folders(WS.wt_root, set(workspace.task_ids(WS)))
+    done = docker_gc.execute(plan, GC.mode, glog)
+    text = docker_gc.summary(done, plan.notes + daily_plan.notes, GC.mode)
+    glog("INFO", f"Tageslauf fertig ({GC.mode}): {len(done)} Objekt(e)")
+    disk = WS.main_root if WS is not None else Path(CWD)
+    try:
+        warn = docker_gc.disk_warning(disk, GC.disk_warn_pct,
+                                      [d for d in (disk, WS.wt_root if WS else None) if d is not None])
+    except OSError as e:
+        warn = None
+        glog("WARN", f"Plattenbelegung nicht lesbar: {e}")
+    if warn:
+        glog("WARN", warn[0])
+    if GC.channel and (warn or text):
+        title, body = warn or ("🧹 Docker-Aufräumen", "")
+        if text:
+            body = f"{body}\n\n{text}".strip()
+        try:
+            scouts._notify(_api_url, GC.channel, title, body[:3500], "docker-gc", "warn" if warn else "info")
+        except Exception as e:  # noqa: BLE001
+            glog("WARN", f"Meldung an {GC.channel} fehlgeschlagen: {e}")
+
+
+def _gc_daily_due(now: float) -> bool:
+    stamp = _gc_dir() / "daily.stamp"
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    if time.localtime(now).tm_hour < GC.hour:
+        return False
+    try:
+        if stamp.read_text().strip() == today:
+            return False
+    except OSError:
+        pass
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(today)
+    return True
+
+
+def _gc_job(tids: set[int], collect: bool, daily: bool) -> None:
+    try:
+        if collect:
+            try:
+                docker_gc.collect(_gc_dir() / "usage.json", docker_gc.containers(docker_gc._run))
+            except docker_gc.Unreadable as e:
+                _gc_log()("WARN", f"Sammler: {e}")
+        if tids or daily:
+            _gc_run(tids, daily)
+    except Exception:  # noqa: BLE001
+        log.exception("docker gc failed")
+    finally:
+        _gc_lock.release()
+
+
+def _docker_gc_tick() -> None:
+    """Collector at least hourly, finished tasks as they come, a full run once
+    a day; all in one background thread, never two at once."""
+    global _gc_last_collect
+    if GC.mode == "off" or monitor_control.CONTROL_DIR is None:
+        _gc_queue.clear()
+        return
+    now = time.time()
+    collect = now - _gc_last_collect >= 1800
+    if not (collect or _gc_queue) or not _gc_lock.acquire(blocking=False):
+        return
+    try:
+        daily = _gc_daily_due(now)
+    except OSError as e:
+        log.warning("docker gc: daily stamp: %s", e)
+        daily = False
+    if collect:
+        _gc_last_collect = now
+    tids = set(_gc_queue)
+    _gc_queue.difference_update(tids)
+    threading.Thread(target=_gc_job, args=(tids, collect, daily), daemon=True, name="docker-gc").start()
 
 
 _live_suites_running = False
@@ -2124,6 +2308,7 @@ async def poll_loop() -> None:
                 await asyncio.to_thread(_workspace_tick)
             except Exception:  # noqa: BLE001
                 log.exception("workspace tick failed")
+            _docker_gc_tick()
         if api_was_up:
             _live_suites_tick(bg)
         if TEAM.get("scouts") and api_was_up:

@@ -164,7 +164,7 @@ def _kill(name: str) -> None:
         r = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{name}"],
                            capture_output=True, text=True, timeout=60)
         ids = r.stdout.split() if r.returncode == 0 else []
-        subprocess.run(["docker", "rm", "-f", *(ids or [name])], capture_output=True, timeout=60)
+        subprocess.run(["docker", "rm", "-f", "-v", *(ids or [name])], capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         pass
 

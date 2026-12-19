@@ -357,3 +357,27 @@ def test_state_and_diff_survive_bytes_that_are_not_utf8(system):
     assert workspace.commit(system, 22, "Task #22", ENV) == ["swing"]
     assert workspace.write_state(system, 22)["pending"]
     assert "scan.pdf" in system.state_path(22).with_suffix(".diff").read_text()
+
+
+def test_done_cleanup_keeps_a_worktree_with_unsaved_work(system):
+    """Done task: `force=False` keeps a worktree with untracked or changed
+    files (and its branch); ignored files such as caches do not block."""
+    ws = workspace.ensure(system, 21, ["swing"])
+    (ws / "swing" / "new.py").write_text("unsaved\n")
+    assert workspace.cleanup(system, 21, force=False) is False
+    assert (ws / "swing" / "new.py").exists() and workspace.task_ids(system) == [21]
+    (ws / "swing" / "new.py").unlink()
+    (ws / "swing" / ".env").write_text("ignored\n")
+    assert workspace.cleanup(system, 21, force=False) is True
+    assert not ws.exists() and workspace.task_ids(system) == []
+
+
+def test_done_cleanup_root_repo_with_sub_worktrees(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    main = make_repo(tmp_path / "shop", {"README.md": "root\n"}, ignore="/app/\n/data/\n.env\n")
+    make_repo(main / "app", {"main.py": "print(1)\n"})
+    make_repo(main / "data", {"d.py": "print(2)\n"})
+    lay = workspace.Layout(main, tmp_path / "wt", tmp_path / "control")
+    ws = workspace.ensure(lay, 4, ["app"])
+    assert workspace.cleanup(lay, 4, force=False) is True
+    assert not ws.exists()

@@ -512,11 +512,44 @@ def pr_states(lay: Layout, task_id: int) -> dict[str, str]:
     return out
 
 
-def cleanup(lay: Layout, task_id: int, drop_branch: bool = False) -> None:
+def _unsaved(lay: Layout, p: Path, status: list[str], skip: set[str]) -> list[str]:
+    """``git status --porcelain`` lines that are work of the task: not the
+    nested sub-repo worktrees, and nothing ``commit`` would leave out anyway
+    (secrets, links to the live checkout)."""
+    out = []
+    for ln in status:
+        path = ln[3:].strip().strip('"')
+        if not ln.strip() or path in skip:
+            continue
+        f = p / path.rstrip("/")
+        if ln.startswith("??") and (_SECRET_RE.search(path) or (f.is_symlink()
+                                    and str(os.readlink(f)).startswith(str(lay.main_root)))):
+            continue
+        out.append(ln)
+    return out
+
+
+def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = True) -> bool:
     """Remove the workspace. The branch goes too when it is merged, or when
-    ``drop_branch`` (task closed / deleted)."""
+    ``drop_branch`` (task closed / deleted).
+
+    ``force=False`` (a done task): a worktree with uncommitted changes or
+    untracked files (``git status --porcelain``; ignored files such as caches
+    do not count) is kept, with its folder and branch; returns False then.
+    A closed or deleted task was discarded on purpose and goes regardless."""
     b = branch(task_id)
     trees = worktrees(lay, task_id)
+    if not force:
+        subs = {f"{n}/" for n, _ in trees if n}   # sub-repo worktrees inside the root one
+        for name, p in trees:
+            try:
+                dirty = "\n".join(_unsaved(lay, p, _git(p, "status", "--porcelain").splitlines(),
+                                            subs if name == "" else set()))
+            except GitError as e:
+                dirty = str(e)
+            if dirty:
+                log.warning("task %s: worktree %s kept, not clean: %s", task_id, p, dirty[:300])
+                return False
     for name, p in sorted(trees, key=lambda t: t[0] == ""):   # sub-repos before the root
         main = _main_repo(lay, name)
         _git(main, "worktree", "remove", "--force", str(p), check=False)
@@ -527,6 +560,7 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False) -> None:
     for name in [""] + sub_repos(lay.main_root):
         if _is_repo(_main_repo(lay, name)):
             _git(_main_repo(lay, name), "worktree", "prune", check=False)
+    return True
 
 
 def task_ids(lay: Layout) -> list[int]:

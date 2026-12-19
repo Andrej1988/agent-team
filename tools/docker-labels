@@ -1,0 +1,69 @@
+#!/usr/local/bin/python3 -IS
+"""docker wrapper (installed as /usr/local/bin/docker in the worker image).
+
+When ``AT_DOCKER_LABELS`` is set (``at.project=p,at.task=12,at.stage=dev``,
+set by the worker for every stage), it adds those labels to the commands that
+create something: ``run``, ``create``, ``build`` (also as ``container …``,
+``image build``, ``buildx build``), ``volume create`` and ``network create``.
+Everything else, and every call without the variable, goes to the real
+docker unchanged. The worker's cleanup (agent_team/worker/docker_gc.py)
+finds a task's objects by these labels. Standalone on purpose (``-IS``): it
+runs before every docker call and must never break one.
+"""
+import os
+import sys
+
+REAL = os.environ.get("AT_DOCKER_REAL") or "/usr/bin/docker"
+# global options that take a value as the next argument
+_VALUE_OPTS = {"-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
+               "--tlscacert", "--tlscert", "--tlskey"}
+_DIRECT = {"run", "create", "build"}
+_GROUPED = {"container": {"run", "create"}, "image": {"build"}, "buildx": {"build"},
+            "builder": {"build"}, "volume": {"create"}, "network": {"create"}}
+
+
+def labels(spec):
+    out = []
+    for part in (spec or "").split(","):
+        k, sep, v = part.strip().partition("=")
+        if sep and k and v:
+            out += ["--label", f"{k}={v}"]
+    return out
+
+
+def insert_at(args):
+    """Index in args after the creating subcommand, or None."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return None
+        if a.startswith("-"):
+            i += 2 if a in _VALUE_OPTS else 1
+            continue
+        if a in _DIRECT:
+            return i + 1
+        sub = _GROUPED.get(a)
+        if sub is not None and i + 1 < len(args) and args[i + 1] in sub:
+            return i + 2
+        return None
+    return None
+
+
+def rewrite(args, spec):
+    extra = labels(spec)
+    at = insert_at(args) if extra else None
+    return list(args) if at is None else [*args[:at], *extra, *args[at:]]
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        args = rewrite(args, os.environ.get("AT_DOCKER_LABELS", ""))
+    except Exception:  # noqa: BLE001 — never block a docker call
+        args = sys.argv[1:]
+    os.execv(REAL, [REAL, *args])
+
+
+if __name__ == "__main__":
+    main()
