@@ -4,6 +4,7 @@ import { Bell, Lightbulb, Settings as SettingsIcon } from 'lucide-react'
 import { api, setProject, type ProjectInfo, CHANGED_EVENT } from './api/client'
 import { Pill, PillRow } from './components/nav/Pills'
 import { HeaderBudget } from './components/Budget'
+import DeployBanner from './components/DeployBanner'
 import Chat from './pages/Chat'
 import ChatList from './pages/ChatList'
 import Inbox from './pages/Inbox'
@@ -117,6 +118,7 @@ export default function App() {
             </NavLink>
           </div>
         </div>
+        <DeployBanner />
       </header>
       <main className="mx-auto max-w-7xl px-4 py-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
         <Routes>

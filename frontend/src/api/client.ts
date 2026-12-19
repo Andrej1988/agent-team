@@ -5,6 +5,8 @@
 // from). The current project is module state, set by the app shell before a
 // project page renders (setProject).
 
+import { deploying, RESTARTING } from '../deployState'
+
 let project = ''
 
 export function setProject(id: string) {
@@ -42,20 +44,40 @@ async function reloadIfLoggedOut(): Promise<void> {
 /** Reads are retried: when the app wakes up, the network often is not there
  *  yet and the first requests fail. */
 async function fetchRead(path: string): Promise<Response> {
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms))
   for (const wait of [700, 2000, 4000, 0]) {
     try {
       return await fetch(path, { credentials: 'same-origin', headers: seen() })
     } catch {
-      if (wait) await new Promise((done) => setTimeout(done, wait))
+      if (wait) await pause(wait)
     }
   }
+  // Deploy restart: keep waiting (up to ~2 min) instead of an error.
+  for (const wait of [5000, 10000, 15000, 30000, 60000]) {
+    if (!deploying()) break
+    await pause(wait)
+    try { return await fetch(path, { credentials: 'same-origin', headers: seen() }) } catch { /* still down */ }
+  }
   await reloadIfLoggedOut()
-  throw new Error('Keine Verbindung zum Server')
+  throw new Error(deploying() ? RESTART_MSG : 'Keine Verbindung zum Server')
+}
+
+const RESTART_MSG = 'Dienste starten nach dem Deploy neu — gleich nochmal versuchen'
+
+/** A read during a deploy restart answers 502/503/504: wait and retry. */
+async function fetchReadSettled(path: string): Promise<Response> {
+  let res = await fetchRead(path)
+  for (const wait of [3000, 5000, 10000, 15000, 30000, 60000]) {
+    if (!RESTARTING.has(res.status) || !deploying()) break
+    await new Promise((done) => setTimeout(done, wait))
+    res = await fetchRead(path)
+  }
+  return res
 }
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetchRead(path)
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`)
+  const res = await fetchReadSettled(path)
+  if (!res.ok) throw new Error(RESTARTING.has(res.status) && deploying() ? RESTART_MSG : `${res.status} ${res.statusText}`)
   return res.json()
 }
 
@@ -71,6 +93,7 @@ async function send<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
   if (!res.ok) {
+    if (RESTARTING.has(res.status) && deploying()) throw new Error(RESTART_MSG)
     let detail = `${res.status} ${res.statusText}`
     try {
       const j = await res.json()

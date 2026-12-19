@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, type ClaudeAuth, type DeployStatus, type InboxChannel, type InboxMode } from '../api/client'
 import { pillCls, PillRow } from '../components/nav/Pills'
+import { deploying, setDeploying } from '../deployState'
 import { BudgetSettings } from '../components/Budget'
 
 function b64ToBytes(s: string): ArrayBuffer {
@@ -78,7 +79,10 @@ function DeploySection() {
   const [err, setErr] = useState<string | null>(null)
   const [confirm, setConfirm] = useState(false)
   const [showLog, setShowLog] = useState(false)
-  const load = () => api.deploy.status().then((s) => { setSt(s); setErr(null) }, (e) => setErr(String(e)))
+  // During the restart at the end the status is briefly unreachable: keep
+  // the last state and poll on instead of showing "Error: 502".
+  const load = () => api.deploy.status().then((s) => { setSt(s); setErr(null) },
+    (e) => { if (!deploying()) setErr(String(e)) })
   useEffect(() => { load() }, [])
   const running = st?.job?.state === 'running' || !!st?.queued
   useEffect(() => {
@@ -93,7 +97,11 @@ function DeploySection() {
   const start = async (wait: boolean) => {
     if (!p) return
     setErr(null)
-    try { await api.deploy.start(p.head, wait); setConfirm(false); setShowLog(true); await load() } catch (e) { setErr(String(e)) }
+    try {
+      await api.deploy.start(p.head, wait); setConfirm(false); setShowLog(true)
+      setDeploying(true); window.dispatchEvent(new Event('at:deploy-started'))   // banner + patient requests at once
+      await load()
+    } catch (e) { setErr(String(e)) }
   }
   const job = st.job
   const when = (t?: number) => (t ? new Date(t * 1000).toLocaleString('de-DE') : '')
