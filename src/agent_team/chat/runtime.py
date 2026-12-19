@@ -57,8 +57,9 @@ from .. import budget, git_identity, guard, limit_notice, memory_share, projects
 from ..agent_notes import QUIET_NOTE
 from .. import browser_guard
 from ..log_redaction import redact
+from ..system import owned as system_owned
 from ..worker import docker_gc
-from . import claude_login, scope
+from . import claude_login, containers, scope
 from .log import ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
 from . import log as chatlog
 
@@ -160,6 +161,9 @@ logins and cookies stay between turns and restarts. Rules:
 - Do not read or copy cookies, tokens or saved passwords.
 """
 
+
+# After this long paused, one note: DB connections inside paused containers may time out.
+PAUSE_HINT_S = 7200
 
 # ---- autopilot (autonomous research loop, docs/AUTOPILOT.md) -----------------
 # The user switches it on per chat; after every finished turn the chat service
@@ -515,6 +519,8 @@ class ChannelState:
     session_ids: dict[str, str] = field(default_factory=dict)  # backend -> session/thread id
     # on, since, rounds, holdout_from (fixed once set), wait (budget reason), errors
     autopilot: dict[str, Any] = field(default_factory=dict)
+    # {"at": wall time, "hinted": bool} while the chat's own containers are paused; empty otherwise
+    containers_paused: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "ChannelState":
@@ -526,6 +532,7 @@ class ChannelState:
             backend=raw.get("backend"), models=dict(raw.get("models") or {}),
             perm=raw.get("perm"), session_ids=dict(raw.get("session_ids") or {}),
             autopilot=dict(raw.get("autopilot") or {}),
+            containers_paused=dict(raw.get("containers_paused") or {}),
         )
 
     def save(self, path: Path) -> None:
@@ -616,6 +623,7 @@ class ChannelRuntime:
             "perm": self.perm, "busy": self.lock.locked(),
             "session": self.state.session_ids.get(self.backend),
             "autopilot": self.autopilot_info(),
+            "live": {"containers_paused": self.containers_paused_info()},
             "defaults": {"backend": self.ch.backend, "claude_model": self.ch.claude_model,
                          "codex_model": self.ch.codex_model, "perm": self.ch.perm},
         }
@@ -1289,6 +1297,41 @@ class ChannelRuntime:
         await self.drop_client()
         self.log.append("system", text="Sitzung zurückgesetzt — die nächste Nachricht startet eine neue.")
 
+    # ---- own containers (pause / resume) ----------------------------------------
+
+    def containers_paused_info(self) -> Optional[dict]:
+        cp = self.state.containers_paused
+        return {"at": float(cp["at"])} if cp.get("at") else None
+
+    def set_containers_paused(self, on: bool) -> dict:
+        """docker pause / unpause this chat's own containers (blocking: call
+        it via asyncio.to_thread). While paused the autopilot starts no round."""
+        res = containers.pause(system_owned.Owner(self.ch.project, self.ch.id, self.ch.task_id), on)
+        n = len(res["done"])
+        if on:
+            if n and not self.state.containers_paused.get("at"):
+                self.state.containers_paused = {"at": time.time(), "hinted": False}
+            if n:
+                self.log.append("system", text=f"⏸ Container pausiert ({n})")
+        else:
+            self.state.containers_paused = {}
+            if n:
+                self.log.append("system", text=f"▶ Container fortgesetzt ({n})")
+        self._save()
+        return {**res, "paused": self.containers_paused_info()}
+
+    def pause_hint(self, now: Optional[float] = None) -> bool:
+        """Once per pause, after PAUSE_HINT_S: warn that long pauses break connections."""
+        cp = self.state.containers_paused
+        if not cp.get("at") or cp.get("hinted"):
+            return False
+        if (now or time.time()) - float(cp["at"]) < PAUSE_HINT_S:
+            return False
+        cp["hinted"] = True
+        self._save()
+        self.log.append("system", text="Container seit 2 h pausiert — Datenbankverbindungen können abbrechen.")
+        return True
+
     # ---- autopilot -------------------------------------------------------------
 
     @property
@@ -1359,6 +1402,8 @@ class ChannelRuntime:
     async def autopilot_tick(self, decide=None, now: Optional[float] = None) -> Optional[str]:
         """Start the next round if it is due. Returns what happened (tests)."""
         ap = self.state.autopilot
+        if self.state.containers_paused.get("at"):
+            return None  # the user paused the chat's containers: no new round
         if not ap.get("on") or self.lock.locked() or self.pending or self.turn_task and not self.turn_task.done():
             return None
         now = now or time.time()

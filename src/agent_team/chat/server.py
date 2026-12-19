@@ -188,6 +188,15 @@ def autopilot(channel: str, body: Autopilot) -> dict:
         raise HTTPException(400, str(e))
 
 
+@app.post("/channels/{channel}/containers/{action}")
+async def containers_action(channel: str, action: str) -> dict:
+    """Pause / resume the chat's own containers (docker calls run off the loop)."""
+    if action not in ("pause", "resume"):
+        raise HTTPException(404, "action must be pause or resume")
+    rt = _rt(channel)
+    return await asyncio.to_thread(rt.set_containers_paused, action == "pause")
+
+
 @app.post("/channels/{channel}/permission/{req_id}")
 def permission(channel: str, req_id: str, body: PermissionAnswer) -> dict:
     try:
@@ -414,8 +423,8 @@ IDLE_CLOSE_MIN = float(os.environ.get("AT_CHAT_IDLE_CLOSE_MIN", "30"))
 
 
 async def _idle_loop() -> None:
-    """Every minute: close idle sessions, and repeat turns an expired login
-    broke once the login was renewed."""
+    """Every minute: close idle sessions, repeat turns an expired login
+    broke once the login was renewed, and note long container pauses."""
     while True:
         await asyncio.sleep(60)
         creds = claude_login.credentials_mtime()
@@ -424,6 +433,7 @@ async def _idle_loop() -> None:
                 if IDLE_CLOSE_MIN > 0:
                     await rt.close_if_idle(IDLE_CLOSE_MIN * 60)
                 await rt.retry_after_login(creds)
+                rt.pause_hint()
             except Exception:  # noqa: BLE001 — one channel must not stop the rest
                 log.exception("[%s] idle/login check failed", rt.ch.id)
 

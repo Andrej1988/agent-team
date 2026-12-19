@@ -223,3 +223,54 @@ def test_model_blocked_switches_off(rt):
     rt.answers = ["Opus needs extra usage credits · switch to another model or manage usage credits"]
     run_round(rt)
     assert not rt.state.autopilot["on"]
+
+
+def test_autopilot_waits_while_paused(rt):
+    rt.set_autopilot(True)
+    rt.state.containers_paused = {"at": 1e10 - 60, "hinted": False}
+    assert run_round(rt) is None
+    assert not rt.prompts
+    rt.state.containers_paused = {}
+    assert run_round(rt) == "round"
+
+
+def test_set_containers_paused_and_survives_reload(rt, monkeypatch):
+    from agent_team.chat import containers
+    seen = []
+
+    def fake_pause(owner, on, run=None):
+        seen.append((owner, on))
+        return {"done": ["a", "b"], "skipped": []}
+
+    monkeypatch.setattr(containers, "pause", fake_pause)
+    res = rt.set_containers_paused(True)
+    assert res["done"] == ["a", "b"] and res["paused"]["at"]
+    assert seen[0][0].project == "demo" and seen[0][0].chat == "demo-research" and seen[0][1] is True
+    assert rt.info()["live"]["containers_paused"]["at"] == rt.state.containers_paused["at"]
+    notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
+    assert "⏸ Container pausiert (2)" in notes
+
+    again = runtime.ChannelRuntime(rt.ch, None)
+    assert again.state.containers_paused["at"] == rt.state.containers_paused["at"]
+    res = again.set_containers_paused(False)
+    assert seen[-1][1] is False and res["paused"] is None
+    assert again.state.containers_paused == {} and again.info()["live"]["containers_paused"] is None
+    notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
+    assert "▶ Container fortgesetzt (2)" in notes
+
+
+def test_pause_without_containers_keeps_state_empty(rt, monkeypatch):
+    from agent_team.chat import containers
+    monkeypatch.setattr(containers, "pause", lambda owner, on, run=None: {"done": [], "skipped": []})
+    res = rt.set_containers_paused(True)
+    assert res["paused"] is None and rt.state.containers_paused == {}
+
+
+def test_long_pause_hint_once(rt):
+    rt.state.containers_paused = {"at": 1000.0, "hinted": False}
+    assert not rt.pause_hint(now=1000.0 + runtime.PAUSE_HINT_S - 1)
+    assert rt.pause_hint(now=1000.0 + runtime.PAUSE_HINT_S + 1)
+    assert not rt.pause_hint(now=1000.0 + 3 * runtime.PAUSE_HINT_S)
+    notes = [e["text"] for e in chatlog.read_events(rt.ch.id) if e["type"] == "system"]
+    assert notes.count("Container seit 2 h pausiert — Datenbankverbindungen können abbrechen.") == 1
+    assert json.loads(rt.state_path.read_text())["containers_paused"]["hinted"] is True
