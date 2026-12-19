@@ -48,12 +48,14 @@ export default function ContainerUsage({ load, toggle }: {
     return () => { stop(); document.removeEventListener('visibilitychange', onVis) }
   }, [refresh])
 
-  if (!data || !data.available || !data.count) return null
+  if (!data || !data.available) return null
+  const heldPause = !!(data.paused_at || data.user_paused_at)
+  if (!data.count && !heldPause) return null
   const running = data.running ?? 0
   const paused = data.paused ?? 0
   const list = data.containers ?? []
   const showLimit = list.length > 0 && list.every((c) => c.mem_limit_mb > 0 && c.mem_limit_mb < LIMIT_TRUST_MB)
-  const action: 'pause' | 'resume' | null = running > 0 ? 'pause' : paused > 0 ? 'resume' : null
+  const action: 'pause' | 'resume' | null = running > 0 ? 'pause' : (paused > 0 || heldPause) ? 'resume' : null
 
   const click = async () => {
     if (!action) return
@@ -76,7 +78,7 @@ export default function ContainerUsage({ load, toggle }: {
       <div className="flex flex-wrap items-center gap-2">
         <button onClick={() => setOpen(!open)} className="flex items-center gap-1 text-left hover:text-white">
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          {data.count} Container · CPU {num(data.cpu_cores ?? 0)} Kerne · RAM {gb(data.mem_mb ?? 0)}
+          {data.count ?? 0} Container · CPU {num(data.cpu_cores ?? 0)} Kerne · RAM {gb(data.mem_mb ?? 0)}
           {showLimit ? ` / ${gb(data.mem_limit_mb ?? 0)}` : ''} GB
           {paused > 0 && running === 0 ? ' · pausiert' : ''}
         </button>
@@ -88,7 +90,11 @@ export default function ContainerUsage({ load, toggle }: {
             {action === 'pause' ? 'Pausieren' : 'Fortsetzen'}
           </button>
         )}
-        {data.user_paused_at && <span className="text-amber-300">Task ist pausiert, startet beim Fortsetzen</span>}
+        {data.user_paused_at
+          ? <span className="text-amber-300">Task ist pausiert, startet beim Fortsetzen</span>
+          : data.paused_at && !data.count
+            ? <span className="text-amber-300">Autopilot pausiert, läuft beim Fortsetzen weiter</span>
+            : null}
       </div>
       {note && <div className="mt-1 text-amber-300">{note}</div>}
       {open && (
