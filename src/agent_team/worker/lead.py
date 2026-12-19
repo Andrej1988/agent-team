@@ -43,7 +43,7 @@ import re
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import tasks_api
 
@@ -55,6 +55,7 @@ log = logging.getLogger("tasks-worker")
 LEAD_RE = re.compile(r"^#\s*Lead\s*\n```(?:json)?\s*\n(.*?)\n```", re.M | re.S)
 SCOUT_MARK = "(Vorschlag des Scouts"
 FOLLOW_MARK = "(Folge-Task von #"
+CREATE_MAX = 12  # follow-up ideas per run; more are named on the card as not created
 FOLLOW_DAYS = 14
 WATCHDOG_MAX = 120  # newest open alerts shown per run
 ACTIVE = ("planning", "running", "plan_ready", "awaiting_input", "blocked")
@@ -167,17 +168,29 @@ def waiting_card(t: dict, r: dict) -> dict:
             "buttons": [[{"label": "Zum Task – dort klären", "data": f"goto:{t['id']}"}]]}
 
 
-def closeout_card(t: dict, r: dict, follow_ups: list[dict]) -> dict:
+# "… (angelegt)" in an open point is the agent's claim, not a fact — the card
+# says itself which follow-ups exist (user 2026-12-19: one said "angelegt",
+# but the create had been cut off).
+_CLAIM_RE = re.compile(r"\s*[(\[–-]?\s*(?:wird |ist |bereits |schon )?(?:als Folge-?\w* )?angelegt\b[^)\]]*[)\]]?\s*$", re.I)
+
+
+def closeout_card(t: dict, r: dict, follow_ups: list[dict], missing: Iterable[str] = ()) -> dict:
     """The card for one done task: close it (archive its chat), or what is
-    still open with the way into the task chat."""
+    still open with the way into the task chat. ``follow_ups``: idea tasks
+    that exist for it (made now or earlier); ``missing``: follow-ups the lead
+    wanted that could not be created."""
     tid = t["id"]
     finish = {"label": "Abschließen – Chat archivieren", "data": f"finish:{tid}"}
     goto = {"label": "Zum Task – dort klären", "data": f"goto:{tid}"}
     lines = [r["note"]]
     if r["open"]:
-        lines.append("Noch offen:\n" + "\n".join(f"· {x}" for x in r["open"]))
+        lines.append("Noch offen:\n" + "\n".join(f"· {_CLAIM_RE.sub('', x) or x}" for x in r["open"]))
     if follow_ups:
-        lines.append("Folge-Idee angelegt: " + ", ".join(f"#{f['id']} {f['title']}" for f in follow_ups))
+        lines.append("Folge-Idee" + ("n" if len(follow_ups) > 1 else "") + " vorhanden: "
+                     + ", ".join(f"#{f['id']} {f['title']}" for f in follow_ups))
+    missing = [m for m in missing if m]
+    if missing:
+        lines.append("Nicht angelegt (bitte im Task klären): " + "; ".join(missing))
     if r["discuss"]:
         rows = [[goto], [{**finish, "label": "Trotzdem abschließen – Chat archivieren"}]]
     elif r["open"]:
@@ -310,7 +323,9 @@ answered) and write one "closeout" entry per task:
   user can do, an unanswered question, not live yet): list each point in
   "open" (short German phrases the user understands without the task).
   Work that needs doing also goes into "create" as a follow-up idea
-  ("from": this task) unless it exists already. Cosmetic or low-severity
+  ("from": this task) unless it exists already — then name its number in the
+  open point. Never write "angelegt" into "open": the card shows which
+  follow-up ideas really exist. Cosmetic or low-severity
   leftovers are not "open" — mention them in the note at most.
 - "discuss": true when it is too tangled for a card (several linked
   decisions, unclear state): the card then leads into the task chat first.
@@ -460,7 +475,11 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             log.warning("[lead %s] park #%s failed: %s", sid, t["id"], e)
 
     created = []
-    for c in out["create"][:5]:
+    not_created: dict[int, list[str]] = {}   # from-task -> titles that were cut off or failed
+    for i, c in enumerate(out["create"]):
+        if i >= CREATE_MAX:
+            not_created.setdefault(c["from"], []).append(c["title"])
+            continue
         try:
             t = await asyncio.to_thread(tasks_api.create_task, c["title"],
                                         f"{c['details']}\n\n{FOLLOW_MARK}{c['from']}, angelegt vom Lead)",
@@ -468,6 +487,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             created.append(t)
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] create follow-up failed: %s", sid, e)
+            not_created.setdefault(c["from"], []).append(c["title"])
     by_alert = {a["id"]: a for a in alerts}
     fixes, dismiss = [], []
     for w in out["watchdog"]:
@@ -542,10 +562,13 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     if kept:
         lines.append(f"{len(kept)} deiner Tasks würde ich aufräumen — Karten darüber.")
     for t, r in closeouts:
-        follow = [c for c, src in zip(created, [c["from"] for c in out["create"][:5]]) if src == t["id"]] \
-            if len(created) == len(out["create"][:5]) else []
+        # Every follow-up idea of this task, made now or in an earlier run.
+        mark = f"{FOLLOW_MARK}{t['id']},"
+        follow = [x for x in [*created, *tasks, *backlog] if mark in (x.get("details") or "")]
+        follow = list({x["id"]: x for x in follow}.values())
         try:
-            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", closeout_card(t, r, follow))
+            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}",
+                                    closeout_card(t, r, follow, not_created.get(t["id"], [])))
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] closeout card #%s failed: %s", sid, t["id"], e)
     if closeouts:

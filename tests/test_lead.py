@@ -370,6 +370,11 @@ def test_lead_closeout_entries_and_cards():
     todo = lead.closeout_card(t, out["closeout"][1], [{"id": 9, "title": "Folge"}])
     assert todo["title"].startswith("Noch offen: #2")
     assert "Monitoring neu starten" in todo["text"] and "#9 Folge" in todo["text"]
+    # the agent's "(angelegt)" is dropped; what was not created is said
+    claim = dict(out["closeout"][1], open=["Folgeaufgabe: Stückangaben ohne Stückgewicht (angelegt)"])
+    card = lead.closeout_card(t, claim, [], ["Stückangaben ohne Stückgewicht"])
+    assert "(angelegt)" not in card["text"] and "Folgeaufgabe: Stückangaben ohne Stückgewicht" in card["text"]
+    assert "Nicht angelegt (bitte im Task klären): Stückangaben ohne Stückgewicht" in card["text"]
     assert [b["data"] for row in todo["buttons"] for b in row] == ["finish:2", "goto:2"]
     talk = lead.closeout_card({"id": 3, "title": "T"}, out["closeout"][2], [])
     assert [b["data"] for row in talk["buttons"] for b in row] == ["goto:3", "finish:3"]
