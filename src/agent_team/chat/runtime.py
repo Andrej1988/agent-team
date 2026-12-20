@@ -73,6 +73,11 @@ APPROVAL_TIMEOUT = 900
 # See bot.py: after a turn that received a steering message, wait this long
 # for a follow-up turn before releasing the channel.
 STEER_GRACE_SECONDS = 3.0
+# A result before the turn showed anything is not the answer to the prompt:
+# e.g. on resume the CLI first reports a background task of the previous
+# session ("stopped") and closes that with a result of its own; the real
+# answer follows. Wait this long for it before ending the turn.
+EARLY_RESULT_WAIT_S = 60.0
 # ScheduleWakeup stays blocked: autonomous wakeup turns would post unprompted.
 DISALLOWED_TOOLS: list[str] = ["ScheduleWakeup"]
 MAX_ATTACH_BYTES = 25 * 1024 * 1024   # per attached file (images, Excel, PDF, …)
@@ -587,6 +592,13 @@ class ChannelRuntime:
         self.lock = asyncio.Lock()
         self.in_turn_q: asyncio.Queue = asyncio.Queue()
         self.steers = 0
+        # The agent is answering outside a turn (output after the turn's
+        # result, or a wake-up on a background task): shown, busy until its result.
+        self.bg_busy = False
+        self._bg_auq: set[str] = set()
+        # uuids of the prompts of the running turn (first + steered) that no
+        # result has covered yet; the turn ends when none is left.
+        self._waiting: set[str] = set()
         self.consumer: Optional[asyncio.Task] = None
         self.active_model: Optional[str] = None
         self.pending: dict[str, _Pending] = {}
@@ -949,7 +961,7 @@ class ChannelRuntime:
                 if self.lock.locked():
                     await self.in_turn_q.put(msg)
                 else:
-                    await self._push_bg(msg)
+                    await self._out_of_turn(msg)
             log.warning("[%s] receive_messages() ended", self.ch.id)
         except asyncio.CancelledError:
             raise
@@ -960,6 +972,84 @@ class ChannelRuntime:
             asyncio.create_task(self._close_dead(client))
         if self.lock.locked():
             await self.in_turn_q.put(_STREAM_LOST)
+        elif self.bg_busy:
+            self._end_bg()
+
+    async def _out_of_turn(self, msg) -> None:
+        """A message while no turn runs. Background-task events go to the
+        transcript as before; the agent's own output (text, tool calls) used to
+        be dropped here, so an answer that came after an early result never
+        reached the user. Now it is shown like a turn's, busy until its result."""
+        if isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
+            await self._push_bg(msg)
+            return
+        if isinstance(msg, ResultMessage):
+            budget.record_cost(getattr(msg, "total_cost_usd", None), f"chat:{self.ch.id}")
+            if self.bg_busy:
+                self._end_bg()
+            return
+        if isinstance(msg, (AssistantMessage, UserMessage)):
+            if not self.bg_busy:
+                self.bg_busy = True
+                self._bg_auq = set()
+                self.log.append("busy", busy=True)
+            self._render(msg, self._bg_auq)
+            return
+        if isinstance(msg, SystemMessage):
+            self._system(msg)
+
+    def _end_bg(self) -> None:
+        self.bg_busy = False
+        self.last_turn_end = time.time()
+        self.log.append("busy", busy=False)
+        self.log.append("turn_end")
+
+    async def _send(self, client: ClaudeSDKClient, prompt: str) -> str:
+        """Send a prompt with its own uuid: the result that took it in names
+        it (``user_message_uuid(s)``), so a result of a turn the session
+        started itself (a background-task notification) does not end ours."""
+        mid = str(uuid.uuid4())
+
+        async def one():
+            yield {"type": "user", "message": {"role": "user", "content": prompt},
+                   "parent_tool_use_id": None, "uuid": mid}
+
+        await client.query(one())
+        return mid
+
+    def _render(self, msg, auq_ids: set[str]) -> bool:
+        """Write the agent's text, tool calls and results to the transcript;
+        True when the message carried any of them."""
+        shown = False
+        if isinstance(msg, AssistantMessage):
+            for blk in msg.content:
+                if isinstance(blk, TextBlock) and blk.text.strip():
+                    self.log.append("assistant", text=redact(blk.text.rstrip()))
+                    self._check_auth(blk.text)
+                    shown = True
+                elif isinstance(blk, ToolUseBlock):
+                    shown = True
+                    if blk.name == "AskUserQuestion":
+                        auq_ids.add(blk.id)
+                    else:
+                        self.log.append("tool_use", name=blk.name, text=redact(fmt_tool_use(blk)))
+        elif isinstance(msg, UserMessage):
+            for blk in getattr(msg, "content", []) or []:
+                if isinstance(blk, ToolResultBlock) and getattr(blk, "tool_use_id", None) not in auq_ids:
+                    self.log.append("tool_result", text=redact(fmt_tool_result(blk)),
+                                    error=bool(getattr(blk, "is_error", False)))
+                    shown = True
+        return shown
+
+    def _system(self, msg: SystemMessage) -> None:
+        if msg.subtype != "init":
+            return
+        data = msg.data or {}
+        if data.get("model"):
+            self.active_model = data["model"]
+        sid = data.get("session_id")
+        if isinstance(sid, str) and sid and self.state.session_ids.get("claude") != sid:
+            self._set_session(sid)
 
     async def _close_dead(self, client: ClaudeSDKClient) -> None:
         try:
@@ -1150,15 +1240,17 @@ class ChannelRuntime:
             attach = "\n\n".join(attachment_note(p) for p in image_paths)
             prompt = f"{prompt}\n\n{attach}" if prompt else f"(no caption — attachment only)\n\n{attach}"
 
-        if self.lock.locked():
+        if self.lock.locked() or (self.bg_busy and self.client is not None):
             if self.backend == "codex" or self.client is None:
                 self.log.append("system", text="Läuft noch — bitte warten, bis die Antwort fertig ist.")
                 return {"steered": False, "queued": False}
             try:
-                await self.client.query(prompt)
+                mid = await self._send(self.client, prompt)
             except Exception as e:  # noqa: BLE001
                 self.log.append("error", text=f"Konnte nicht in den laufenden Turn einfügen: {e}")
                 return {"steered": False}
+            if self.lock.locked():
+                self._waiting.add(mid)
             self.steers += 1
             self.log.append("system", text="📝 in den laufenden Turn eingefügt")
             return {"steered": True}
@@ -1230,56 +1322,74 @@ class ChannelRuntime:
 
     async def _claude_turn(self, prompt: str) -> None:
         client = await self.get_client()
-        await client.query(prompt)
         q = self.in_turn_q
         self.steers = 0
+        if self.bg_busy:            # the lock is ours now; the turn shows busy itself
+            self.bg_busy = False
+        self._waiting = {await self._send(client, prompt)}
         auq_ids: set[str] = set()
-        grace = False
+        grace = 0.0                 # > 0: after a result, wait this long for more
+        shown = False               # the turn has written anything yet
         while True:
             if grace:
                 try:
-                    msg = await asyncio.wait_for(q.get(), STEER_GRACE_SECONDS)
+                    msg = await asyncio.wait_for(q.get(), grace)
                 except asyncio.TimeoutError:
                     break
                 if not isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
-                    grace = False
+                    grace = 0.0
             else:
                 msg = await q.get()
             if msg is _STREAM_LOST:
                 self.log.append("error", text="Die Verbindung zum Agenten ist abgerissen — seine Antwort kam nicht "
                                               "mehr an. Bitte die Nachricht noch einmal senden; die Sitzung bleibt erhalten.")
                 break
-            if isinstance(msg, AssistantMessage):
-                for blk in msg.content:
-                    if isinstance(blk, TextBlock) and blk.text.strip():
-                        self.log.append("assistant", text=redact(blk.text.rstrip()))
-                        self._check_auth(blk.text)
-                    elif isinstance(blk, ToolUseBlock):
-                        if blk.name == "AskUserQuestion":
-                            auq_ids.add(blk.id)
-                        else:
-                            self.log.append("tool_use", name=blk.name, text=redact(fmt_tool_use(blk)))
-            elif isinstance(msg, UserMessage):
-                for blk in getattr(msg, "content", []) or []:
-                    if isinstance(blk, ToolResultBlock) and getattr(blk, "tool_use_id", None) not in auq_ids:
-                        self.log.append("tool_result", text=redact(fmt_tool_result(blk)),
-                                        error=bool(getattr(blk, "is_error", False)))
-            elif isinstance(msg, SystemMessage) and msg.subtype == "init":
-                data = msg.data or {}
-                if data.get("model"):
-                    self.active_model = data["model"]
-                sid = data.get("session_id")
-                if isinstance(sid, str) and sid and self.state.session_ids.get("claude") != sid:
-                    self._set_session(sid)
+            if isinstance(msg, (AssistantMessage, UserMessage)):
+                shown = self._render(msg, auq_ids) or shown
+            elif isinstance(msg, SystemMessage):
+                self._system(msg)
             elif isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
                 await self._push_bg(msg)
             elif isinstance(msg, ResultMessage):
                 budget.record_cost(getattr(msg, "total_cost_usd", None), f"chat:{self.ch.id}")
-                if self.steers:
-                    self.steers = 0
-                    grace = True
-                    continue
-                break
+                verdict = self._result_ends_turn(msg, shown)
+                if verdict == "end":
+                    break
+                if verdict == "grace":
+                    grace = STEER_GRACE_SECONDS
+                elif verdict == "early":
+                    log.info("[%s] result before any output — waiting for the answer", self.ch.id)
+                    grace = EARLY_RESULT_WAIT_S
+        self._waiting = set()
+        self.steers = 0
+
+    def _result_ends_turn(self, msg: ResultMessage, shown: bool) -> str:
+        """"end", "more" (keep reading), "grace" (a steered prompt may still
+        follow) or "early" (wait a while for the real answer).
+
+        A result names the prompts it took in (uuids): it ends the turn once
+        all of ours are covered; one naming none of them belongs to a turn the
+        session started itself (e.g. on resume, the "stopped" notice of a
+        background task of the previous session) and used to end the turn
+        before the answer came — which then went nowhere."""
+        if str(getattr(msg, "terminal_reason", "") or "").startswith("aborted"):
+            return "end"                                    # interrupted
+        ids = set(getattr(msg, "user_message_uuids", None) or [])
+        if getattr(msg, "user_message_uuid", None):
+            ids.add(msg.user_message_uuid)
+        if ids:
+            if not ids & self._waiting:
+                return "more"
+            self._waiting -= ids
+            return "more" if self._waiting else "end"
+        origin = getattr(msg, "origin", None) or {}
+        if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+            return "more"                                   # injected turn, not ours
+        # CLI without uuids in results: the old rules
+        if self.steers:
+            self.steers = 0
+            return "grace"
+        return "end" if shown else "early"
 
     async def stop(self) -> bool:
         if self.state.autopilot.get("on"):
