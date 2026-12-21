@@ -8,6 +8,7 @@ team.yaml::
           docker run --rm --name {name} --memory 4g -v {repo}:/app:ro -w /app
           backend:latest python -m pytest -q -p no:cacheprovider
         timeout_min: 15             # default 20
+        timeout_full_min: 90        # optional: the command has a full mode (see below)
         selects_tests: true         # the command passes $AT_PYTEST_ARGS to pytest
     test_suites_live:               # daily run on the live checkout
       hour: 3                       # local time, default 3
@@ -21,6 +22,17 @@ at least 1 GiB) to the next run, which uses it instead of its configured
 limit. Containers in a shared memory budget then reserve what they need, not
 a generous guess. A run that ends abnormally is repeated with the configured
 limit (``run``).
+
+Full mode: slow tests that the normal run leaves out. A suite with
+``timeout_full_min`` gets ``AT_FULL=1`` in the nightly run (and only there:
+tasks, "Übernehmen", a manual or a late catch-up run stay fast) with that time
+limit, and ``AT_FULL_ADMIT_TIMEOUT`` (seconds one container may wait for the
+shared memory budget). After the normal run the command prints
+``… default run rc=<n> …`` and per slow file one line
+``AT_FULL_RESULT <key> <file> <marker> rc=<n> dur=<s> … [error=<why>]``; its
+exit code is red when either part is. No such line at all counts as red: a
+full run that ran nothing must not look green. On a time limit the command
+gets TERM and ``STOP_GRACE_FULL_S`` to remove its containers before KILL.
 
 ``{repo}`` is the repo's absolute host path (shell-quoted), ``{name}`` a
 container name prefix the worker kills on a timeout (``{name}`` and
@@ -49,6 +61,7 @@ import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -69,6 +82,14 @@ _PEAK_RE = re.compile(r"^AT_MEMORY_PEAK (\S+) (\d+)\s*$", re.M)
 # <json>", json = {file relative to the subdir: [executed ranges, missing ranges]}.
 _COV_RE = re.compile(r"^AT_COVERAGE (\S+) (\S+) (.*)$", re.M)
 
+_FULL_RE = re.compile(r"^AT_FULL_RESULT (\S+) (\S+) (\S+) (.*)$", re.M)
+_DEFAULT_RC_RE = re.compile(r"^.*\bdefault run rc=(-?\d+).*$", re.M)
+_ERROR_RE = re.compile(r"^.*\| ERROR \| .*$", re.M)
+FULL_ADMIT_TIMEOUT_S = 900
+STOP_GRACE_S = 5
+STOP_GRACE_FULL_S = 30
+FULL_WINDOW_H = 3      # a nightly run starting later than this after its hour stays fast
+
 # Adaptive memory limits (see the module doc). Set by the worker.
 MEMORY_FILE: Optional[Path] = None
 MEM_MIN = 1 << 30
@@ -86,6 +107,8 @@ class Suite:
     # The command passes $AT_PYTEST_ARGS to pytest (selected test files
     # only): needed for the "new tests fail without the change" check.
     selects: bool = False
+    # Time limit of the nightly full mode (AT_FULL=1); None = no full mode.
+    timeout_full_s: Optional[int] = None
 
 
 @dataclass
@@ -100,6 +123,8 @@ class Result:
     head: str = ""
     # repo-relative file -> {"run": ranges, "miss": ranges}; empty = not measured
     coverage: dict = field(default_factory=dict)
+    # full mode: one record per slow file; None = not a full run
+    full: Optional[list[dict]] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -119,10 +144,20 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
             minutes = float(spec.get("timeout_min") or DEFAULT_TIMEOUT_MIN)
         except (TypeError, ValueError):
             minutes = DEFAULT_TIMEOUT_MIN
+        full_s: Optional[int] = None
+        if spec.get("timeout_full_min") is not None:
+            try:
+                full_s = int(float(spec["timeout_full_min"]) * 60)
+                if full_s <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                full_s = None
+                log.warning("team.yaml test_suites.%s: timeout_full_min %r is not a number of minutes — no full mode",
+                            repo, spec["timeout_full_min"])
         cmd = " ".join(str(spec["run"]).split())
         if team_dir is not None:
             cmd = cmd.replace("{team}", shlex.quote(str(team_dir)))
-        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")))
+        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")), full_s)
     return out
 
 
@@ -183,14 +218,16 @@ def abnormal(res: "Result") -> bool:
 
 
 def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
-        coverage: bool = False) -> Result:
+        coverage: bool = False, full: bool = False) -> Result:
     """Run one suite (serialized per worker); never raises. A run that ended
     abnormally (``abnormal``) is repeated once, with the configured memory
     limit instead of the measured one and without coverage — only a test
     verdict counts. ``coverage``: ask the command for line coverage
-    (``AT_COVERAGE=1``; a command that ignores it just reports none)."""
+    (``AT_COVERAGE=1``; a command that ignores it just reports none). ``full``:
+    full mode, if the suite has one; the repeat then covers the normal run
+    only, the slow files keep their first result."""
     with _RUN_LOCK:
-        res = _run_once(suite, path, name, env, coverage=coverage)
+        res = _run_once(suite, path, name, env, coverage=coverage, full=full and suite.timeout_full_s is not None)
         if abnormal(res) and res.code is not None:   # not after a timeout: that would double it
             log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
                         suite.repo, res.code, res.summary[:120])
@@ -199,7 +236,54 @@ def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
             if abnormal(res):
                 res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
                             + res.tail)
+            if first.full is not None:
+                res.full = first.full
+                res.ok = res.ok and full_green(first.full)
+                if not res.ok and res.code == 0:
+                    res.code = 1
+                    res.tail = first.tail
+                res.failed = (res.failed + [f for f in first.failed if f not in res.failed])[:MAX_FAILED]
         return res
+
+
+def parse_full(output: str) -> list[dict]:
+    """The AT_FULL_RESULT lines: file, marker and its key=value fields."""
+    out = []
+    for m in _FULL_RE.finditer(output or ""):
+        rec: dict = {"file": m.group(2), "marker": m.group(3)}
+        for k, sep, v in (p.partition("=") for p in m.group(4).split()):
+            if sep:
+                rec[k] = int(v) if re.fullmatch(r"-?\d+", v) else v
+        out.append(rec)
+    return out
+
+
+def full_green(full: list[dict]) -> bool:
+    return bool(full) and all(f.get("rc") == 0 for f in full)
+
+
+def full_text(full: list[dict]) -> str:
+    """"Vollmodus 7/8 Dateien grün, 58 min"."""
+    if not full:
+        return "Vollmodus ohne Ergebnis"
+    green = sum(f.get("rc") == 0 for f in full)
+    secs = sum(f[k] for f in full for k in ("dur", "wait") if isinstance(f.get(k), int))
+    return f"Vollmodus {green}/{len(full)} Dateien grün, {secs / 60:.0f} min"
+
+
+def _full_failures(full: list[dict]) -> list[str]:
+    out = []
+    for f in full:
+        if f.get("rc") == 0:
+            continue
+        why = str(f.get("error") or "") or ("Speicher, Exit 137" if f.get("rc") == 137 else "")
+        if not why and f.get("strict_skips"):
+            why = f"{f['strict_skips']} Tests übersprungen, weil die Umgebung fehlt"
+        elif not why and f.get("passed") == 0:
+            why = "kein Test bestanden"
+        where = "Vollmodus-Vorbereitung" if f["file"] == "-" else f"{f['file']} [{f['marker']}]"
+        out.append(f"{where}: {why or 'rot'}")
+    return out
 
 
 def _load_memory() -> dict:
@@ -246,8 +330,40 @@ def record_peaks(output: str) -> dict[str, int]:
     return found
 
 
+def _execute(cmd: str, env: dict, timeout_s: float, name: str, grace_s: float) -> tuple[str, Optional[int]]:
+    """(stdout + stderr, exit code; None = time limit). On the limit the whole
+    process group gets TERM — a command may clean up its own containers —
+    and KILL after ``grace_s``."""
+    p = subprocess.Popen(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         errors="replace", env=env, start_new_session=True)
+
+    def stop(sig: int) -> None:
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    code: Optional[int] = None
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        stop(signal.SIGTERM)
+        try:
+            out, err = p.communicate(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            stop(signal.SIGKILL)
+            out, err = p.communicate()
+        _kill(name)
+    except BaseException:
+        stop(signal.SIGKILL)
+        p.wait()
+        raise
+    return (out or "") + (("\n" + err) if err else ""), code
+
+
 def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
-              adaptive: bool = True, coverage: bool = False) -> Result:
+              adaptive: bool = True, coverage: bool = False, full: bool = False) -> Result:
     head = ""
     try:
         head = git_head(path)
@@ -259,45 +375,63 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     _kill(name)
     t0 = time.monotonic()
     cmd = command(suite, path, name)
+    limit = suite.timeout_full_s if full and suite.timeout_full_s else suite.timeout_s
+    run_env = {**os.environ, **(env or {})}
+    for k in ("AT_SUITE_MEMORY", "AT_COVERAGE", "AT_FULL"):
+        run_env.pop(k, None)
+    if coverage:
+        run_env["AT_COVERAGE"] = "1"
+    if full:
+        run_env["AT_FULL"] = "1"
+        run_env.setdefault("AT_FULL_ADMIT_TIMEOUT", str(FULL_ADMIT_TIMEOUT_S))
+    plan = memory_plan() if adaptive else ""
+    if plan:
+        run_env["AT_SUITE_MEMORY"] = plan
+    cov: dict = {}
     try:
-        run_env = {**os.environ, **(env or {})}
-        run_env.pop("AT_SUITE_MEMORY", None)
-        run_env.pop("AT_COVERAGE", None)
-        if coverage:
-            run_env["AT_COVERAGE"] = "1"
-        plan = memory_plan() if adaptive else ""
-        if plan:
-            run_env["AT_SUITE_MEMORY"] = plan
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
-                           timeout=suite.timeout_s, env=run_env)
-        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
-        code: Optional[int] = r.returncode
-        record_peaks(out)
-        cov = parse_coverage(out)
+        out, code = _execute(cmd, run_env, limit, name, STOP_GRACE_FULL_S if full else STOP_GRACE_S)
+        if code is None:
+            out += f"\nZeitüberschreitung nach {limit // 60} min — abgebrochen."
+        else:
+            record_peaks(out)
+            cov = parse_coverage(out)
         out = _COV_RE.sub("", _PEAK_RE.sub("", out))
-    except subprocess.TimeoutExpired as e:
-        cov = {}
-        _kill(name)
-        raw = e.stdout or b""
-        out = (raw.decode(errors="replace") if isinstance(raw, bytes) else raw)
-        out += f"\nZeitüberschreitung nach {suite.timeout_s // 60} min — abgebrochen."
-        code = None
     except OSError as e:
-        out, code, cov = f"Suite nicht startbar: {e}", None, {}
+        out, code = f"Suite nicht startbar: {e}", None
     summary, failed = parse(out)
     tail = "\n".join(out.strip().splitlines()[-TAIL_LINES:])
-    res = Result(suite.repo, code == 0, code, round(time.monotonic() - t0, 1), summary, failed, tail, head,
-                 cov)
-    log.info("suite %s (%s): %s in %.0fs — %s", suite.repo, path, "green" if res.ok else "RED",
-             res.seconds, summary)
+    ok = code == 0
+    results: Optional[list[dict]] = None
+    if full:
+        results = parse_full(out)
+        ok = ok and full_green(results)
+        m = _DEFAULT_RC_RE.search(out)
+        if m:            # the suite's verdict line is the normal run's, not the last slow file's
+            summary = parse(out[:m.start()])[0]
+            if code == 0 and not ok:
+                code = 1
+            elif code == 1 and int(m.group(1)) not in (0, 1):
+                code = int(m.group(1))      # a crashed normal run stays recognisable
+        elif code == 0 and not ok:
+            code = 1
+        if code is None:
+            summary += f" — Zeitlimit {limit // 60} min erreicht"
+        if not results:
+            failed = ["Vollmodus: keine Datei gemeldet"] + failed
+        failed = (_full_failures(results) + failed)[:MAX_FAILED]
+        errors = [ln for ln in _ERROR_RE.findall(out) if ln not in tail]
+        tail = "\n".join(errors[-10:] + [tail])
+    res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, failed, tail, head, cov, results)
+    log.info("suite %s (%s): %s in %.0fs — %s%s", suite.repo, path, "green" if res.ok else "RED",
+             res.seconds, summary, f" · {full_text(results)}" if results is not None else "")
     return res
 
 
 def run_many(suites: dict[str, Suite], paths: dict[str, Path], scope: str,
-             env: Optional[dict] = None, coverage: bool = False) -> list[Result]:
+             env: Optional[dict] = None, coverage: bool = False, full: bool = False) -> list[Result]:
     """Run the suites of the given repos one after another (sorted; never two
     at once in this worker, see ``_RUN_LOCK``)."""
-    return [run(suites[r], paths[r], container_name(scope, r), env, coverage)
+    return [run(suites[r], paths[r], container_name(scope, r), env, coverage, full)
             for r in sorted(paths) if r in suites]
 
 
@@ -478,7 +612,8 @@ def all_green(results: list[Result]) -> bool:
 def short(results: list[Result]) -> str:
     """One line per repo for the chat."""
     return "\n".join(f"{'✅' if r.ok else '❌'} {r.repo}: {r.summary or ('grün' if r.ok else 'rot')}"
-                     f" ({r.seconds:.0f} s)" for r in results)
+                     f" ({r.seconds:.0f} s)" + (f" · {full_text(r.full)}" if r.full is not None else "")
+                     for r in results)
 
 
 def report(results: list[Result], tail: bool = True) -> str:
@@ -543,6 +678,14 @@ def live_due(state: dict, hour: int, now: Optional[time.struct_time] = None) -> 
     now = now or time.localtime()
     today = time.strftime("%Y-%m-%d", now)
     return state.get("day") != today and now.tm_hour >= hour
+
+
+def live_full(hour: int, manual: bool, now: Optional[time.struct_time] = None) -> bool:
+    """Full mode only at night: not for the button, and not when the run is
+    caught up later (a restart by day) — it takes hours and holds the suites
+    of every task back."""
+    now = now or time.localtime()
+    return not manual and (now.tm_hour - hour) % 24 < FULL_WINDOW_H
 
 
 def live_message(results: list[Result], before: dict) -> Optional[tuple[str, str, str]]:

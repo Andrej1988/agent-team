@@ -107,6 +107,82 @@ def test_abnormal_retry_uses_the_configured_limit(tmp_path, monkeypatch):
     assert res.ok                       # first run "OOM" with the measured limit, retry without it
 
 
+FULL_OUT = """1418 passed, 1 skipped in 130.0s
+AT_MEMORY_PEAK r 1073741824
+2026-01-02 03:10:00 | INFO | run-suite: default run rc={rc}; starting full mode
+11 passed in 356.1s
+AT_FULL_RESULT r tests/test_slow.py slow rc=0 wait=60 dur=360 peak=1 mem=6g passed=11 failed=0
+"""
+
+
+def full_suite(tmp_path, body, limit=60):
+    (tmp_path / "full.txt").write_text(body)
+    return suites.load({"test_suites": {"r": {"timeout_min": 1, "timeout_full_min": limit / 60, "run":
+        "if [ -z \"$AT_FULL\" ]; then echo 5 passed in 1s; exit 0; fi; cat {repo}/full.txt; "
+        "echo admit=$AT_FULL_ADMIT_TIMEOUT; exit $(cat {repo}/rc)"}}})["r"]
+
+
+def test_full_mode_only_when_asked_and_supported(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "MEMORY_FILE", tmp_path / "memory.json")
+    monkeypatch.setenv("AT_FULL", "1")                     # never leaks in from the worker's own env
+    (tmp_path / "rc").write_text("0")
+    s = full_suite(tmp_path, FULL_OUT.format(rc=0))
+    fast = suites.run(s, tmp_path, "n")
+    assert fast.ok and fast.full is None and fast.summary == "5 passed in 1s"
+    assert suites.run(suite("r", "echo \"[$AT_FULL]\"; echo 1 passed"), tmp_path, "n", full=True).full is None
+    res = suites.run(s, tmp_path, "n", full=True)
+    assert res.ok and res.summary.startswith("1418 passed") and "admit=900" in res.tail
+    assert "Vollmodus 1/1 Dateien grün, 7 min" in suites.short([res])
+    assert suites._load_memory()["r"]["peaks"] == [1 << 30]    # the normal run's peak only
+
+
+def test_full_mode_names_the_red_files_and_never_passes_empty(tmp_path):
+    (tmp_path / "rc").write_text("1")
+    body = (FULL_OUT.format(rc=0)
+            + "AT_FULL_RESULT r tests/test_b.py golden rc=1 wait=900 dur=0 mem=8g passed=0 error=admit-timeout\n"
+            + "AT_FULL_RESULT r tests/test_c.py slow rc=137 wait=1 dur=9 passed=0\n"
+            + "AT_FULL_RESULT r tests/test_d.py slow rc=3 wait=1 dur=9 passed=2 strict_skips=2\n")
+    res = suites.run(full_suite(tmp_path, body), tmp_path, "n", full=True)
+    assert not res.ok and not suites.abnormal(res)             # a verdict: no second hours-long run
+    assert [f.split(" ")[0] for f in res.failed] == ["tests/test_b.py", "tests/test_c.py", "tests/test_d.py"]
+    text = suites.report([res])
+    assert "1/4" in text and "admit-timeout" in text and "Exit 137" in text and "Umgebung fehlt" in text
+    (tmp_path / "rc").write_text("0")
+    none = suites.run(full_suite(tmp_path, "5 passed in 1s\n"), tmp_path, "n", full=True)
+    assert not none.ok and none.code == 1 and "keine Datei gemeldet" in none.failed[0]
+
+
+def test_full_mode_crashed_normal_run_is_repeated_without_the_slow_files(tmp_path):
+    (tmp_path / "rc").write_text("137")
+    body = FULL_OUT.format(rc=137).replace("1418 passed, 1 skipped in 130.0s", "Killed")
+    res = suites.run(full_suite(tmp_path, body), tmp_path, "n", full=True)
+    assert res.ok and res.summary == "5 passed in 1s" and len(res.full) == 1   # fast repeat + first slow results
+    red = suites.run(full_suite(tmp_path, body.replace("rc=0 wait", "rc=1 wait")), tmp_path, "n", full=True)
+    assert not red.ok and red.code == 1 and "tests/test_slow.py" in red.failed[0]
+
+
+def test_time_limit_lets_the_command_clean_up(tmp_path):
+    cmd = "trap 'touch {repo}/cleaned; exit 143' TERM; echo 2 passed in 1s; sleep 30 & wait"
+    s = suites.Suite("r", cmd, timeout_s=60, timeout_full_s=1)
+    t0 = time.monotonic()
+    res = suites.run(s, tmp_path, "task-test-suite-none", full=True)
+    assert time.monotonic() - t0 < 20 and (tmp_path / "cleaned").exists()
+    assert res.code is None and not res.ok and "Zeitlimit" in res.summary
+
+
+def test_bad_full_limit_means_no_full_mode():
+    for bad in ("x", 0, -1):
+        assert suites.load({"test_suites": {"r": {"run": "x", "timeout_full_min": bad}}})["r"].timeout_full_s is None
+
+
+def test_full_mode_at_night_only():
+    at = lambda h: time.strptime(f"2026-01-02 {h:02d}", "%Y-%m-%d %H")  # noqa: E731
+    assert suites.live_full(3, False, at(3)) and suites.live_full(3, False, at(5))
+    assert not suites.live_full(3, False, at(10))              # caught up by day after a restart
+    assert not suites.live_full(3, True, at(3))                # the button
+    assert suites.live_full(23, False, at(0))
+
+
 def test_live_due_once_a_day_from_the_hour():
     at = lambda h: time.strptime(f"2026-01-02 {h:02d}", "%Y-%m-%d %H")  # noqa: E731
     assert not suites.live_due({}, 3, at(2))

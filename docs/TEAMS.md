@@ -117,6 +117,7 @@ test_suites:                    # ganze Test-Suiten, die der Worker selbst ausf�
       docker run --rm --name {name} --memory 4g -v {repo}:/app:ro -w /app
       backend:latest python -m pytest -q -p no:cacheprovider
     timeout_min: 20
+    timeout_full_min: 90        # optional: der Befehl kennt einen Vollmodus (Nachtlauf, siehe unten)
 test_suites_live:               # täglich auf dem Live-Stand
   hour: 3
   channel: myproject-tests      # rot -> Meldung hier (jeden Tag, bis es grün ist)
@@ -251,6 +252,19 @@ nicht läuft, kann nicht rot werden.
    nichts übernommen. Ein Commit, der schon grün war, läuft nicht noch einmal.
 4. **Täglich auf dem Live-Stand** (`test_suites_live`): fängt auch Commits
    außerhalb von Tasks. `<control>/suites/live.run` startet den Lauf sofort.
+
+**Vollmodus im Nachtlauf** (`timeout_full_min`): für langsame Tests, die der
+normale Lauf auslässt. Nur Suiten mit diesem Schlüssel bekommen nachts
+`AT_FULL=1`, dieses Zeitlimit und `AT_FULL_ADMIT_TIMEOUT=900` (Sekunden, die ein
+Container auf das Speicherbudget warten darf). Tasks, „Übernehmen“, der Knopf
+„Tests jetzt“ und ein später als 3 Stunden nach `hour` nachgeholter Lauf
+bleiben schnell. Der Befehl macht zuerst den normalen Lauf, gibt
+`… default run rc=<n> …` aus und danach je Datei eine Zeile
+`AT_FULL_RESULT <schlüssel> <datei> <marker> rc=<n> dur=<s> … [error=<grund>]`.
+Eine rote Datei oder gar keine Zeile macht die Suite rot. Ergebnisse je Datei
+stehen in `<control>/suites/live.json` unter `full`. Beim Zeitlimit bekommt der
+Befehl TERM und 30 s zum Aufräumen seiner Container, dann KILL. Solange der
+Vollmodus läuft, warten die Test-Läufe der Tasks (nie zwei Suiten zugleich).
 
 Befehle laufen im Worker mit `bash -c`; über den Docker-Proxy brauchen
 Container ein `--memory`, Namen mit `{name}` (beginnt mit `task-`). Repo nur

@@ -1844,7 +1844,7 @@ def _docker_gc_tick() -> None:
 _live_suites_running = False
 
 
-def _run_live_suites(before: dict) -> None:
+def _run_live_suites(before: dict, full: bool = False) -> None:
     """Daily: the whole suites on the live checkout; red goes to the channel."""
     global _live_suites_running
     control = monitor_control.CONTROL_DIR
@@ -1852,7 +1852,7 @@ def _run_live_suites(before: dict) -> None:
         root = WS.main_root if WS is not None else Path(os.environ.get("WORKER_HOST_ROOT") or CWD)
         paths = {r: (root if r == "." else root / r) for r in SUITES}
         paths = {r: p for r, p in paths.items() if p.is_dir()}
-        results = suites.run_many(SUITES, paths, "live", coverage=True)
+        results = suites.run_many(SUITES, paths, "live", coverage=True, full=full)
         suites.save_live_state(control, {
             "day": time.strftime("%Y-%m-%d"), "at": _now_iso(),
             "repos": {r.repo: {k: v for k, v in r.to_dict().items() if k not in ("tail", "coverage")}
@@ -1876,12 +1876,14 @@ def _live_suites_tick(bg: set) -> None:
     control = monitor_control.CONTROL_DIR
     trigger = control / "suites" / "live.run"
     before = suites.load_live_state(control)
-    if not trigger.exists() and not suites.live_due(before, LIVE_SUITES["hour"]):
+    manual = trigger.exists()
+    if not manual and not suites.live_due(before, LIVE_SUITES["hour"]):
         return
     trigger.unlink(missing_ok=True)
     _live_suites_running = True
     log.info("live test suites: %s", ", ".join(sorted(SUITES)))
-    bg.add(asyncio.create_task(asyncio.to_thread(_run_live_suites, before)))
+    bg.add(asyncio.create_task(asyncio.to_thread(_run_live_suites, before,
+                                                 suites.live_full(LIVE_SUITES["hour"], manual))))
 
 
 # ---- Concurrency state (module-global, accessed only from poll_loop) ------
