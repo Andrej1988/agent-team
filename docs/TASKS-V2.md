@@ -181,6 +181,9 @@ die Uhrzeit um mehr als 12 Stunden verpasst wurde, fragt die Stufe den User.
 
 Fest eingebaut und nicht einstellbar:
 - Freigabe-Rollen (`confirm_roles`, z. B. Deploy) starten nur per Klick.
+  Sie deployen selbst: mit der lokalen `docker compose`-CLI aus dem
+  Live-Ordner (Host-Pfad), auch über einen Docker-Proxy. Helfer-Container mit
+  gemountetem `docker.sock` lehnt der Proxy ab, Skripte sollen sie nicht nutzen.
 - Stufen auf Live-Repos (`live_repos`) laufen „hands-off“ bis zur
   Freigabe-Stufe: kein Commit, keine laufenden Dienste, kein Deploy.
   Ausnahmen stehen in `hands_off_allow`.

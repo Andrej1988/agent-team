@@ -145,6 +145,39 @@ After the deploy works, commit them in every repo this task touched:
 - Do not push. List the commits (repo + hash) in your stage summary."""
 
 
+# Release stages reach Docker through a restricting proxy (one socket per
+# project). A runbook that starts a `docker:NN-cli` container with the raw
+# socket mounted is refused there, although the local CLI can do the same
+# deploy: a stage once gave up and asked the user to run it on the host.
+_RELEASE_DOCKER_RULES = """### How you deploy with Docker (binding)
+You can recreate this project's services yourself, with the `docker` /
+`docker compose` CLI in your own container:
+- Run it from the live checkout under its host path{root}, not from
+  `/workspaces/...`: only there do relative binds, `working_dir` labels and
+  volumes match the running containers. Keep the running container's compose
+  project name (label `com.docker.compose.project`), and recreate single
+  services: `docker compose -p <project> up -d --no-deps <service>`.
+- A container that mounts `/var/run/docker.sock` (e.g. a `docker:NN-cli`
+  helper) may be refused (`agent-docker-proxy: ...`). If a runbook or script
+  wants one only to get a certain CLI version, check `docker version` and
+  `docker compose version`: a local CLI of the same or a newer major version
+  does the same job. Then run the equivalent local command, fix the script or
+  runbook, and note the deviation in your summary. That is not a way around
+  the proxy: the local CLI goes through it too.
+- Keep every other safeguard of the runbook (order, backup, time window,
+  checks). First compare the resolved config (`docker compose config
+  --no-interpolate`) with `docker inspect` of the running container: same
+  volumes and bind sources, otherwise stop.
+- Ask the user only if the proxy refuses the local command itself; then quote
+  its message. Never point `DOCKER_HOST` at another socket."""
+
+# Same point for the stages that write the scripts and the plan.
+DEPLOY_SCRIPT_RULE = (
+    "Deploy scripts and runbooks run in the release stage, whose Docker access goes through a "
+    "restricting proxy: use the local `docker` / `docker compose` CLI from the live checkout's host "
+    "path, never a helper container that mounts `/var/run/docker.sock`.")
+
+
 # Appended to a release (confirm) stage of a task that worked in its own
 # worktree: the worker merged the branch before the stage started.
 RELEASE_APPLIED_NOTE = """### The task's branch is already in the live checkout (binding)
@@ -435,6 +468,7 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> st
                   "and `\"complexity_reason\"` (one German sentence) to the JSON. It picks the models "
                   "per role (low: Sonnet/Haiku, medium: Opus only for heavy roles, high: Opus almost "
                   "everywhere) — estimate from the work; when unsure, the higher one."]
+    lines += ["", DEPLOY_SCRIPT_RULE]
     lines += ["", f"End your turn with `{PLAN_MARKER}` followed by the JSON block."]
     return "\n".join(lines)
 
@@ -460,6 +494,10 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [""]
     if role.id in confirm_roles:
         lines += [_RELEASE_COMMIT_RULES.format(id=task["id"], title=task.get("title") or ""), ""]
+        root = (os.environ.get("WORKER_HOST_ROOT") or "").strip()
+        lines += [_RELEASE_DOCKER_RULES.format(root=f" (`{root}`)" if root else ""), ""]
+    elif confirm_roles:
+        lines += [DEPLOY_SCRIPT_RULE, ""]
     lines += [WAIT_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "

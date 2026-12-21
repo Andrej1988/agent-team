@@ -248,6 +248,25 @@ def test_release_stage_gets_commit_rules():
     assert "Do not push" not in pipeline.build_stage_prompt(task, stage, [stage], role, frozenset())
 
 
+def test_release_stage_deploys_with_the_local_docker_cli(monkeypatch):
+    monkeypatch.setenv("WORKER_HOST_ROOT", "/home/user/git/demo")
+    confirm = frozenset({"integration-ops"})
+    task = {"id": 5, "title": "x", "details": "", "repos": ["demo-infrastructure"]}
+
+    def prompt(role_id, confirm_roles=confirm):
+        role = pipeline.load_role(role_id)
+        stage = {"seq": 1, "goal": "g", "attempt": 1, "role": role_id, "kind": role.kind, "status": "running"}
+        return pipeline.build_stage_prompt(task, stage, [stage], role, confirm_roles)
+
+    release = prompt("integration-ops")
+    assert "How you deploy with Docker" in release and "`/home/user/git/demo`" in release
+    # The stage that writes the script must know it too, but gets no deploy rules.
+    impl = prompt("implementation-engineer")
+    assert pipeline.DEPLOY_SCRIPT_RULE in impl and "How you deploy with Docker" not in impl
+    assert pipeline.DEPLOY_SCRIPT_RULE not in prompt("implementation-engineer", frozenset())
+    assert pipeline.DEPLOY_SCRIPT_RULE in pipeline.build_plan_prompt(task, [], [])
+
+
 def test_hands_off_allow_is_listed():
     role = pipeline.load_role("implementation-engineer")
     task = {"id": 5, "title": "x", "details": "", "repos": ["demo-lstm"], "autopilot": "full-bots"}
