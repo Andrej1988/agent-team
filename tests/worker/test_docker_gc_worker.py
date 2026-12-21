@@ -37,12 +37,12 @@ def _status(monkeypatch, value):
     monkeypatch.setattr(worker.tasks_api, "get_task", get)
 
 
-def test_done_task_is_cleaned_and_summarised(env, monkeypatch):
+def test_done_task_is_cleaned_quietly(env, monkeypatch):
     calls, notes, tmp = env
     _status(monkeypatch, {"id": 7, "status": "done"})
     worker._gc_run({7}, daily=False)
     assert calls == [["docker", "rm", "-v", "c7"]]
-    assert notes and notes[0][0] == 7
+    assert notes == []                      # gc.log only
     assert "| INFO | entfernt: container c7" in (tmp / "docker-gc" / "gc.log").read_text()
 
 
@@ -73,7 +73,7 @@ def test_dry_run_mode_removes_nothing(env, monkeypatch):
     monkeypatch.setattr(worker, "GC", gc.Config(mode="dry-run"))
     _status(monkeypatch, {"id": 7, "status": "closed"})
     worker._gc_run({7}, daily=False)
-    assert calls == [] and "Probelauf" in notes[0][1]
+    assert calls == [] and notes == []
     assert "| DRY |" in (tmp / "docker-gc" / "gc.log").read_text()
 
 
@@ -97,3 +97,21 @@ def test_daily_run_finds_tasks_by_label(env, monkeypatch):
 
 def test_stage_labels_reach_the_agent_env():
     assert gc.label_env(P, 3, "dev")[gc.LABELS_ENV].startswith(f"at.project={P},at.task=3,")
+
+
+def test_daily_containers_live_images_dry_run_and_only_the_disk_speaks(env, monkeypatch):
+    calls, notes, tmp = env
+    old = gc.Image("sha256:old", ["shop:pre-task7"], 5, {gc.L_PROJECT: P})
+    monkeypatch.setattr(gc, "inventory", lambda run=None: gc.Inventory(_inv().containers, [old]))
+    monkeypatch.setattr(gc, "load_usage", lambda p: {"since": "2020-01-01T00:00:00+00:00", "images": {}})
+    monkeypatch.setattr(worker, "GC", gc.Config(channel="ops"))
+    said = []
+    monkeypatch.setattr(worker.scouts, "_notify", lambda *a: said.append(a[2]))
+    _status(monkeypatch, {"id": 7, "status": "done"})
+    monkeypatch.setattr(gc, "disk_warning", lambda *a, **k: None)
+    worker._gc_run(set(), daily=True)
+    assert calls == [["docker", "rm", "-v", "c7"]] and said == [] and notes == []
+    assert "| DRY | würde entfernen: image old" in (tmp / "docker-gc" / "gc.log").read_text()
+    monkeypatch.setattr(gc, "disk_warning", lambda *a, **k: ("Platte voll", "x"))
+    worker._gc_run(set(), daily=True)
+    assert said == ["Platte voll"]

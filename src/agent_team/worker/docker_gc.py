@@ -15,26 +15,35 @@ Removed (``task_plan``), once the task is ``done``/``closed``:
 * stopped containers with ``at.project``/``at.task`` of the task
   (``docker rm -v``: their anonymous volumes go with them),
 * the task's networks no container uses,
-* the task's own test images (``at.stage`` not a confirm role), unused.
+* the task's own test images, unused: built by a stage (not a confirm role),
+  untagged or named ``task-…``. Any other name was given on purpose (an
+  experiment, a deploy) and is only reported.
 
-Removed (``image_plan``, daily): untagged images of the project and images in
-the rollback register, once no container has used them for ``keep_days``.
-"Last used" comes from the collector (``collect``, at least hourly), never
-from the build date: bots run for days on old images. An image the collector
-never saw counts as unknown until it has watched without a gap for
-``keep_days``. An image belongs to the project when it has its ``at.project``
-label, is in its register, or the collector saw it in one of its containers.
+Old images (``image_plan``, daily): untagged images of the project and its
+rollback states, once no container has used them for ``keep_days``. A rollback
+state is recognised by its tags (``pre-…``, ``vor-…``, ``rollback-…``,
+``before-…``; a ``task-<id>`` tag beside them is fine), not by the register:
+that one lists every image running before a deploy, experiments included, and
+only protects. "Last used" comes from the collector (``collect``, at least
+hourly), never from the build date: bots run for days on old images. An image
+the collector never saw counts as unknown until it has watched without a gap
+for ``keep_days``. An image belongs to the project when it has its
+``at.project`` label, is in its register, the collector saw it in one of its
+containers, or it shares its repository name with such an image.
 
-Never: open tasks or tasks whose worktree still holds commits or changes;
-``:latest``; anything a container (any state) uses; named volumes and
-unattributed objects (only reported); images in the register or named in a
-repo's ``docs/tasks/*/deploy*.md`` / ``rollout*.md`` within the window. When
-the inventory, the task status, the register or the usage log cannot be read,
-nothing is removed. No ``prune`` of any kind.
+Never: open tasks (also the task a rollback tag names) or tasks whose worktree
+still holds commits or changes; ``:latest``; anything a container (any state)
+uses; named volumes and unattributed objects (only reported); images in the
+register or named in a repo's ``docs/tasks/*/deploy*.md`` / ``rollout*.md``
+within the window. When the inventory, the task status, the register or the
+usage log cannot be read, nothing is removed. No ``prune`` of any kind.
 
-Mode (team.yaml ``docker_gc.mode`` or env ``AT_DOCKER_GC``): ``dry-run``
-(default: logs what it would remove), ``on``, ``off``. Every action goes to
-``<control>/docker-gc/gc.log`` as ``ts | LEVEL | msg``.
+Two switches (team.yaml ``docker_gc`` or env), each ``on`` / ``dry-run`` (logs
+what it would remove) / ``off``: ``mode`` (``AT_DOCKER_GC``, default ``on``)
+for everything, ``images`` (``AT_DOCKER_GC_IMAGES``, default ``dry-run``) for
+the old images; ``images`` never goes further than ``mode``. Every action goes
+to ``<control>/docker-gc/gc.log`` as ``ts | LEVEL | msg``; the chat only hears
+about a full disk.
 """
 
 from __future__ import annotations
@@ -66,6 +75,9 @@ GAP_S = 6 * 3600          # collector silent longer than this: coverage starts o
 RECENT_S = 48 * 3600      # files written this recently are only reported, never touched
 STOPPED = {"exited", "created", "dead"}
 _HEX = re.compile(r"\b(?:sha256:)?([0-9a-f]{12,64})\b")
+_ROLLBACK_TAG = re.compile(r"^(?:pre|vor|rollback|before)[-_]")
+_TASK_TAG = re.compile(r"^task-\d+$")
+_TAG_TASK = re.compile(r"task-?(\d+)")
 _DOC_GLOBS = ("docs/tasks/*/deploy*.md", "docs/tasks/*/rollout*.md")
 
 
@@ -77,7 +89,8 @@ class Unreadable(Exception):
 
 @dataclass
 class Config:
-    mode: str = "dry-run"
+    mode: str = "on"
+    images: str = "dry-run"
     keep_days: float = 7.0
     hour: int = 4
     disk_warn_pct: float = 80.0
@@ -90,10 +103,19 @@ class Config:
 
 def config(team: dict, fallback_channel: str = "") -> Config:
     cfg = team.get("docker_gc") if isinstance(team.get("docker_gc"), dict) else {}
-    mode = str(cfg.get("mode") or os.environ.get("AT_DOCKER_GC") or "dry-run").strip().lower()
-    if mode not in MODES:
-        log.warning("docker_gc.mode %r unknown, using dry-run", mode)
-        mode = "dry-run"
+
+    def switch(key: str, env: str, default: str) -> str:
+        val = cfg.get(key)
+        if isinstance(val, bool):           # YAML reads a bare on/off as a boolean
+            val = "on" if val else "off"
+        val = str(val or os.environ.get(env) or default).strip().lower()
+        if val not in MODES:
+            log.warning("docker_gc.%s %r unknown, using dry-run", key, val)
+            return "dry-run"
+        return val
+
+    mode = switch("mode", "AT_DOCKER_GC", "on")
+    images = min(switch("images", "AT_DOCKER_GC_IMAGES", "dry-run"), mode, key=MODES.index)
 
     def num(key: str, default: float, lo: float, hi: float) -> float:
         try:
@@ -101,7 +123,7 @@ def config(team: dict, fallback_channel: str = "") -> Config:
         except (TypeError, ValueError):
             return default
 
-    return Config(mode=mode, keep_days=num("keep_days", 7, 1, 365), hour=int(num("hour", 4, 0, 23)),
+    return Config(mode=mode, images=images, keep_days=num("keep_days", 7, 1, 365), hour=int(num("hour", 4, 0, 23)),
                   disk_warn_pct=num("disk_warn_pct", 80, 1, 100),
                   channel=str(cfg.get("channel") or fallback_channel or "").strip())
 
@@ -540,6 +562,10 @@ def task_plan(inv: Inventory, project: str, tid: int, confirm_roles: Iterable[st
         why = _image_blocker(img, used_imgs, protect, project, now, keep_s)
         if img.labels.get(L_STAGE) in confirm:
             why = why or "beim Deploy gebaut, nicht als Test-Image"
+        elif not img.labels.get(L_STAGE):
+            why = why or "nicht in einer Stufe gebaut"
+        elif not all(_repo_tag(t)[0].startswith("task-") or _repo_tag(t)[1].startswith("task-") for t in img.tags):
+            why = why or "eigener Name, kein Wegwerf-Image"
         if why:
             plan.notes.append(f"Image {img.id.replace('sha256:', '')[:12]} ({name}) bleibt: {why}")
             continue
@@ -550,6 +576,18 @@ def task_plan(inv: Inventory, project: str, tid: int, confirm_roles: Iterable[st
             plan.notes.append(f"Volume {v.name} des Tasks{' (in Benutzung)' if v.name in used_vols else ''} "
                               "— benannte Volumes werden nur gemeldet")
     return plan
+
+
+def _repo_tag(ref: str) -> tuple[str, str]:
+    repo, _, tag = ref.rpartition(":")
+    return repo, tag
+
+
+def is_rollback(img: Image) -> bool:
+    """Every tag marks a rollback state (or the task that built it)."""
+    tags = [_repo_tag(t)[1] for t in img.tags]
+    return any(_ROLLBACK_TAG.match(t) for t in tags) and all(_ROLLBACK_TAG.match(t) or _TASK_TAG.match(t)
+                                                             for t in tags)
 
 
 def _image_blocker(img: Image, used: set[str], protect: Protect, project: str, now: float,
@@ -566,38 +604,50 @@ def _image_blocker(img: Image, used: set[str], protect: Protect, project: str, n
 
 def image_plan(inv: Inventory, project: str, usage: dict, protect: Protect, task_open: Callable[[int], bool],
                now: Optional[float] = None, keep_s: float = 7 * DAY) -> Plan:
-    """Untagged images of the project and its registered rollback states,
-    unused for ``keep_s``. ``task_open(tid)`` raises Unreadable when unsure."""
+    """Untagged images of the project and its rollback states, unused for
+    ``keep_s``. ``task_open(tid)`` raises Unreadable when unsure: that image
+    stays."""
     now = _now() if now is None else now
     plan = Plan()
     used = {c.image for c in inv.containers}
     seen = usage.get("images") or {}
     since = _ts(usage["since"]) if usage else None
+
+    def own(img: Image) -> bool:
+        return (img.labels.get(L_PROJECT) == project or protect.registered(img.id, project)
+                or project in ((seen.get(img.id) or {}).get("projects") or []))
+
+    repos = {_repo_tag(t)[0] for img in inv.images if own(img) for t in img.tags}
     stray, stray_size = 0, 0
     for img in inv.images:
         e = seen.get(img.id) or {}
-        mine = (img.labels.get(L_PROJECT) == project or protect.registered(img.id, project)
-                or project in (e.get("projects") or []))
+        mine = own(img) or any(_repo_tag(t)[0] in repos for t in img.tags)
         if not img.tags and not mine:
             stray, stray_size = stray + 1, stray_size + img.size
             continue
-        if not mine or (img.tags and not protect.registered(img.id, project)):
-            continue           # tagged images: only registered rollback states
+        if not mine or (img.tags and not is_rollback(img)):
+            continue
+        if _image_blocker(img, used, protect, project, now, keep_s):
+            continue
+        if e.get("last"):
+            if now - _ts(e["last"]) < keep_s:
+                continue
+        elif since is None or now - since < keep_s:
+            continue               # use unknown: the collector has not watched long enough
+        tid = str(img.labels.get(L_TASK) or "")
+        tasks = {int(m) for t in img.tags for m in _TAG_TASK.findall(_repo_tag(t)[1])}
+        if tid.isdigit():
+            tasks.add(int(tid))
         name = ", ".join(img.tags) or "ungetaggt"
-        why = _image_blocker(img, used, protect, project, now, keep_s)
-        tid = img.labels.get(L_TASK)
-        if not why and tid and str(tid).isdigit() and task_open(int(tid)):
-            why = f"Task {tid} noch offen"
-        if not why:
-            if e.get("last"):
-                if now - _ts(e["last"]) < keep_s:
-                    why = f"zuletzt benutzt {e['last'][:16]}"
-            elif since is None or now - since < keep_s:
-                why = "Nutzung unbekannt, Sammler läuft noch keine Frist lang"
-        if why:
+        try:
+            busy = [t for t in sorted(tasks) if task_open(t)]
+        except Unreadable as err:
+            plan.notes.append(f"Image {name} bleibt: {err}")
+            continue
+        if busy:
             continue
         rule = (f"zuletzt benutzt {e['last'][:10]}" if e.get("last") else "seit Frist nie benutzt")
-        plan.actions.append(Action("image", img.id, name, int(tid) if str(tid or "").isdigit() else None,
+        plan.actions.append(Action("image", img.id, name, int(tid) if tid.isdigit() else None,
                                    f"{'Rollback-Stand' if img.tags else 'ungetaggt'}, {rule}", _rmi(img), img.size))
     if stray:
         plan.notes.append(f"{stray} ungetaggte Images ohne Zuordnung zum Projekt ({_human(stray_size)}) — nur gemeldet")
@@ -680,21 +730,6 @@ def execute(plan: Plan, mode: str, gclog: GcLog, run: Optional[Runner] = None) -
             gclog("INFO", f"entfernt: {a.line()}")
             done.append(a)
     return done
-
-
-def summary(done: list[Action], notes: list[str], mode: str) -> str:
-    if not done and not notes:
-        return ""
-    head = "Probelauf — würde entfernen" if mode != "on" else "Entfernt"
-    size = sum(a.size for a in done)
-    lines = [f"{head}: {len(done)} Objekt(e){f', {_human(size)}' if size else ''}"]
-    lines += [f"· {a.line()}" for a in done[:20]]
-    if len(done) > 20:
-        lines.append(f"· … und {len(done) - 20} weitere (gc.log)")
-    if notes:
-        lines.append("Bleibt / nur gemeldet:")
-        lines += [f"· {n}" for n in notes[:15]]
-    return "\n".join(lines)
 
 
 # ---- disk watch -------------------------------------------------------------

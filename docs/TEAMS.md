@@ -121,11 +121,12 @@ test_suites_live:               # täglich auf dem Live-Stand
   hour: 3
   channel: myproject-tests      # rot -> Meldung hier (jeden Tag, bis es grün ist)
 docker_gc:                      # Docker-Reste fertiger Tasks entfernen (Abschnitt unten)
-  mode: dry-run                 # dry-run (Standard) | on | off; auch env AT_DOCKER_GC
+  mode: on                      # on (Standard) | dry-run | off; auch env AT_DOCKER_GC
+  images: dry-run               # alte Images: dry-run (Standard) | on | off; auch env AT_DOCKER_GC_IMAGES
   keep_days: 7                  # Images erst so lange nach der letzten Nutzung
   hour: 4                       # Tageslauf ab dieser Stunde
   disk_warn_pct: 80             # Warnung ab dieser Plattenbelegung
-  channel: myproject-lead       # Tagesbericht/Warnung (Standard: test_suites_live- bzw. Lead-Kanal)
+  channel: myproject-lead       # Plattenwarnung (Standard: test_suites_live- bzw. Lead-Kanal)
 
 scouts:
   - id: ideas                   # Schlüssel; Auftrag in scouts/ideas.md
@@ -168,9 +169,13 @@ Arbeitsordners) und einmal täglich für Verpasstes (`worker/docker_gc.py`).
 **Entfernt wird nur:**
 - beendete Container des Tasks (`docker rm -v`, mit ihren anonymen Volumes),
 - Netze des Tasks, die kein Container nutzt,
-- Test-Images des Tasks (nicht in einer `confirm_roles`-Stufe gebaut),
-- ungetaggte Images des Projekts und Rollback-Stände aus dem Register, die
-  seit `keep_days` kein Container benutzt hat.
+- Test-Images des Tasks: in einer Stufe gebaut (keine `confirm_roles`-Stufe),
+  ungetaggt oder `task-…` benannt; andere Namen werden nur gemeldet,
+- alte Images (`images`): ungetaggte des Projekts und Rollback-Stände, die
+  seit `keep_days` kein Container benutzt hat. Rollback-Stand heißt: alle Tags
+  beginnen mit `pre-`, `vor-`, `rollback-` oder `before-` (daneben ist
+  `task-<id>` erlaubt) und der im Tag genannte Task ist fertig. Experimente
+  mit anderem Namen bleiben.
 
 „Zuletzt benutzt“ hält ein Sammler fest (alle 30 Minuten,
 `<control>/docker-gc/usage.json`), nie das Bau-Datum. Hat er ein Image nie
@@ -190,11 +195,12 @@ gestoppter); benannte Volumes und Objekte ohne Label (nur gemeldet).
 Task-Status, das Register, das Nutzungsprotokoll oder der Docker-Bestand nicht
 lesbar, wird nichts entfernt. Kein `prune`.
 
-**Probelauf:** Standard ist `dry-run`: jede Aktion steht in
-`<control>/docker-gc/gc.log` (`ts | LEVEL | msg`), die Zusammenfassung geht an
-den Task-Chat, der Tagesbericht an `channel`. Nach der Prüfung `mode: on`.
-Ab `disk_warn_pct` Plattenbelegung meldet der Tageslauf `docker system df` und
-die größten Ordner.
+**Schalter:** `mode` gilt für alles, `images` zusätzlich für alte Images und
+geht nie weiter als `mode`. `dry-run` löscht nichts und schreibt nur auf, was
+entfernt würde. Alles steht in `<control>/docker-gc/gc.log`
+(`ts | LEVEL | msg`; Probelauf-Zeilen mit `DRY`). In den Chat (`channel`) kommt
+nur die Plattenwarnung: ab `disk_warn_pct` Belegung meldet der Tageslauf
+`docker system df` und die größten Ordner.
 
 ### Chat-Container: Auslastung und Pause
 

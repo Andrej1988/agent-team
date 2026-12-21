@@ -1750,7 +1750,7 @@ def _gc_run(tids: set[int], daily: bool) -> None:
         return
     if daily:
         tids = tids | docker_gc.task_ids(inv, PROJECT_ID)
-    daily_plan = docker_gc.Plan()
+    removed = 0
     for tid in sorted(tids):
         try:
             if _gc_task_open(tid):
@@ -1761,25 +1761,17 @@ def _gc_run(tids: set[int], daily: bool) -> None:
         plan = docker_gc.task_plan(inv, PROJECT_ID, tid, CONFIRM_ROLES, protect, keep_s=GC.keep_s)
         if not plan.actions and not plan.notes:
             continue
-        done = docker_gc.execute(plan, GC.mode, glog)
-        text = docker_gc.summary(done, plan.notes, GC.mode)
-        if text and not daily:
-            _notify_task(tid, "🧹 Docker aufgeräumt" if GC.mode == "on" else "🧹 Docker-Aufräumen (Probelauf)", text)
-        elif text:
-            daily_plan.notes.append(f"Task {tid}: {len(done)} Objekt(e)")
+        removed += len(docker_gc.execute(plan, GC.mode, glog))
     if not daily:
         return
-    try:
+    plan = docker_gc.Plan()
+    if GC.images != "off":
         plan = docker_gc.image_plan(inv, PROJECT_ID, usage, protect, _gc_task_open, keep_s=GC.keep_s)
-    except docker_gc.Unreadable as e:
-        glog("WARN", f"Images: nichts entfernt: {e}")
-        plan = docker_gc.Plan()
     plan.notes += docker_gc.unlabeled(inv, PROJECT_ID)
     if WS is not None:
         plan.notes += docker_gc.leftover_folders(WS.wt_root, set(workspace.task_ids(WS)))
-    done = docker_gc.execute(plan, GC.mode, glog)
-    text = docker_gc.summary(done, plan.notes + daily_plan.notes, GC.mode)
-    glog("INFO", f"Tageslauf fertig ({GC.mode}): {len(done)} Objekt(e)")
+    images = len(docker_gc.execute(plan, GC.images, glog))
+    glog("INFO", f"Tageslauf fertig: {removed} Task-Objekt(e) ({GC.mode}), {images} alte Images ({GC.images})")
     disk = WS.main_root if WS is not None else Path(CWD)
     try:
         warn = docker_gc.disk_warning(disk, GC.disk_warn_pct,
@@ -1789,12 +1781,9 @@ def _gc_run(tids: set[int], daily: bool) -> None:
         glog("WARN", f"Plattenbelegung nicht lesbar: {e}")
     if warn:
         glog("WARN", warn[0])
-    if GC.channel and (warn or text):
-        title, body = warn or ("🧹 Docker-Aufräumen", "")
-        if text:
-            body = f"{body}\n\n{text}".strip()
+    if warn and GC.channel:      # the only thing the chat hears; the rest is in gc.log
         try:
-            scouts._notify(_api_url, GC.channel, title, body[:3500], "docker-gc", "warn" if warn else "info")
+            scouts._notify(_api_url, GC.channel, warn[0], warn[1][:3500], "docker-gc", "warn")
         except Exception as e:  # noqa: BLE001
             glog("WARN", f"Meldung an {GC.channel} fehlgeschlagen: {e}")
 

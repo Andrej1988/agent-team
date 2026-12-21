@@ -149,13 +149,36 @@ def test_image_of_an_open_task_stays():
     assert ids(gc.image_plan(i, P, usage(), gc.Protect(), lambda t: t == 5, now=NOW)) == []
 
 
-def test_unreadable_status_propagates():
+def test_unreadable_status_keeps_that_image():
     def unreadable(_):
         raise gc.Unreadable("kein Status")
 
-    i = inv(images=[img("sha256:t", at_project=P, at_task="5")])
-    with pytest.raises(gc.Unreadable):
-        gc.image_plan(i, P, usage(), gc.Protect(), unreadable, now=NOW)
+    i = inv(images=[img("sha256:t", at_project=P, at_task="5"), img("sha256:u", at_project=P)])
+    plan = gc.image_plan(i, P, usage(), gc.Protect(), unreadable, now=NOW)
+    assert ids(plan) == ["sha256:u"] and any("kein Status" in n for n in plan.notes)
+
+
+def test_rollback_tags_go_experiments_stay():
+    """The register lists every image running before a deploy, experiments
+    too: only the tag says what is a rollback state."""
+    old = NOW - 20 * DAY
+    images = [img("sha256:live", ["shop-app:latest"]), img("sha256:exp", ["shop-app:metabt-x"]),
+              img("sha256:rb", ["shop-app:pre-task4"]), img("sha256:two", ["shop-app:vor-task-3", "shop-app:task-2"]),
+              img("sha256:mix", ["shop-app:pre-task4", "shop-app:build9"]), img("sha256:t2", ["shop-app:task-2"]),
+              img("sha256:open", ["shop-app:pre-task9"]), img("sha256:foreign", ["blog:pre-task4"])]
+    reg = gc.Protect([{"image": i, "project": P, "at": iso(old)} for i in ("sha256:exp", "sha256:live")])
+    i = inv([ctr("c", state="running", image="sha256:live")], images)
+    got = gc.image_plan(i, P, usage(**{"sha256:live": NOW, "sha256:exp": old}), reg, lambda t: t == 9, now=NOW)
+    assert ids(got) == ["sha256:rb", "sha256:two"]
+    assert got.actions[1].cmds == [["docker", "rmi", "shop-app:vor-task-3"], ["docker", "rmi", "shop-app:task-2"]]
+
+
+def test_task_image_with_its_own_name_or_from_a_chat_is_only_reported():
+    images = [img("sha256:a", ["task-7-test:1"], at_project=P, at_task="7", at_stage="dev"),
+              img("sha256:b", ["shop:experiment-7"], at_project=P, at_task="7", at_stage="dev"),
+              img("sha256:c", at_project=P, at_task="7")]
+    plan = gc.task_plan(inv(images=images), P, 7, now=NOW)
+    assert ids(plan) == ["sha256:a"] and len(plan.notes) == 2
 
 
 # ---- state files ------------------------------------------------------------
@@ -243,7 +266,6 @@ def test_dry_run_runs_nothing_and_logs(tmp_path):
     lines = (tmp_path / "gc.log").read_text().splitlines()
     assert all(len(ln.split(" | ")) >= 3 for ln in lines)
     assert lines[-1].split(" | ")[1] == "DRY" and "task-7-x" in lines[-1]
-    assert "Probelauf" in gc.summary(done, plan.notes, "dry-run")
 
 
 def test_refusal_is_logged_and_the_rest_continues(tmp_path):
@@ -258,13 +280,23 @@ def test_refusal_is_logged_and_the_rest_continues(tmp_path):
     assert "| WARN |" in (tmp_path / "gc.log").read_text()
 
 
-def test_config_defaults_to_dry_run(monkeypatch):
+def test_config_switches(monkeypatch):
     monkeypatch.delenv("AT_DOCKER_GC", raising=False)
-    assert gc.config({}).mode == "dry-run"
-    assert gc.config({"docker_gc": {"mode": "on", "keep_days": 10}}).keep_days == 10
-    assert gc.config({"docker_gc": {"mode": "bogus"}}).mode == "dry-run"
+    monkeypatch.delenv("AT_DOCKER_GC_IMAGES", raising=False)
+
+    def modes(**cfg):
+        c = gc.config({"docker_gc": cfg})
+        return c.mode, c.images
+
+    assert modes() == ("on", "dry-run")
+    assert modes(images="on", keep_days=10) == ("on", "on")
+    assert modes(mode="dry-run", images="on") == ("dry-run", "dry-run")   # never further than mode
+    assert modes(mode=False, images=True) == ("off", "off")               # YAML: bare off / on
+    assert modes(mode="bogus") == ("dry-run", "dry-run")
+    monkeypatch.setenv("AT_DOCKER_GC_IMAGES", "on")
+    assert modes() == ("on", "on")
     monkeypatch.setenv("AT_DOCKER_GC", "off")
-    assert gc.config({}).mode == "off"
+    assert modes() == ("off", "off")
 
 
 def test_disk_warning_from_threshold(tmp_path, monkeypatch):
