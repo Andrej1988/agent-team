@@ -47,7 +47,7 @@ from typing import Any, Iterable, Optional
 
 import tasks_api
 
-from .. import decisions
+from .. import decisions, untrusted
 from . import pipeline, scouts
 
 log = logging.getLogger("tasks-worker")
@@ -237,33 +237,35 @@ your output goes to the user's lead channel. Investigate read-only (no file
 edits, no git mutations, no deploys, never print secrets) — read code, logs
 and the tasks below as needed.
 
+{untrusted.NOTE}
+
 {persona}
 
 {assignment}
 
 ## Ideas (new / refined) — your backlog
-{chr(10).join(_line(t, True) for t in ideas) or "(none)"}
+{untrusted.block(chr(10).join(_line(t, True) for t in ideas))}
 
 ## Backlog — parked earlier "for later" (ids in the same space)
-{chr(10).join(_backlog_line(t) for t in (backlog or [])) or "(none)"}
+{untrusted.block(chr(10).join(_backlog_line(t) for t in (backlog or [])))}
 
 ## Running pipelines
-{chr(10).join(_line(t) for t in active) or "(none)"}
+{untrusted.block(chr(10).join(_line(t) for t in active))}
 
 ## Just finished — follow-ups they name (each shown to you once)
-{chr(10).join(f"- #{t['id']} {t['title']}{chr(10)}  " + " ".join((t.get("execute_summary") or "").split())[:1500] for t in (finished or [])) or "(none)"}
+{untrusted.block(chr(10).join(f"- #{t['id']} {t['title']}{chr(10)}  " + " ".join((t.get("execute_summary") or "").split())[:1500] for t in (finished or [])))}
 
 ## Done, not closed by the user yet (each shown to you once)
-{chr(10).join(_closeout_line(t) for t in (closeout or [])) or "(none)"}
+{untrusted.block(chr(10).join(_closeout_line(t) for t in (closeout or [])))}
 
 ## Stopped, waiting for the user (each shown to you once per stop)
-{chr(10).join(_waiting_line(t) for t in (stopped or [])) or "(none)"}
+{untrusted.block(chr(10).join(_waiting_line(t) for t in (stopped or [])))}
 
 ## Recent results
-{ledger}
+{untrusted.block(ledger)}
 
 ## Open watchdog alerts (not yet handled by you; ids in [brackets])
-{chr(10).join(_alert_line(a) for a in (alerts or [])) or "(none)"}
+{untrusted.block(chr(10).join(_alert_line(a) for a in (alerts or [])))}
 
 ## Weekly budget (pacer)
 {json.dumps(budget, ensure_ascii=False)}

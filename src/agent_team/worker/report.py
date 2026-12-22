@@ -33,6 +33,7 @@ from typing import Any, Optional
 import tasks_api
 import yaml
 
+from .. import untrusted
 from . import lead, pipeline, scouts
 
 log = logging.getLogger("tasks-worker")
@@ -204,10 +205,12 @@ def build_prompt(label: str, persona: str, facts_text: str, week: str) -> str:
 (KW {week}). Read-only: you may look at code, logs and task details to explain,
 but change nothing.
 
+{untrusted.NOTE}
+
 {persona}
 
 # Facts collected by the worker
-{facts_text}
+{untrusted.block(facts_text)}
 
 # Report
 German, for the phone, at most ~25 lines, plain language, no test-name lists:
