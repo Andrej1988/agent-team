@@ -4,6 +4,7 @@
 # given by TASKS_API_URL / WORKER_TEAM_DIR / WORKER_CWD.
 set -u
 cd /app
+unset AT_CHAT_TOKEN   # not for workers
 # shellcheck source=/dev/null
 source /app/cli-upgrade.sh
 exec python -u -m agent_team.worker.worker

@@ -37,6 +37,7 @@ import yaml
 from .. import log_redaction
 from .. import budget, complexity, git_identity, guard
 from ..agent_notes import QUIET_NOTE
+from ..chat import auth as chat_auth
 from ..chat import claude_login
 from . import docker_gc, evidence, monitor_control, pipeline, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
@@ -54,6 +55,10 @@ from claude_agent_sdk import (
     ToolUseBlock,
     UserMessage,
 )
+
+# The worker never calls the chat service: should its token be set here by
+# mistake, at least the agents do not inherit it.
+os.environ.pop(chat_auth.ENV, None)
 
 # ---- Logging --------------------------------------------------------------
 

@@ -27,6 +27,7 @@ import httpx
 
 from .. import complexity as cx_mod
 from .. import projects
+from ..chat import auth as chat_auth
 from . import agent_roles
 from . import db as tasks_db
 
@@ -46,7 +47,7 @@ def _post(channel: str, path: str, body: dict) -> None:
     if _client is None:
         _client = httpx.Client(timeout=15)
     try:
-        r = _client.post(f"{_chat_url()}/channels/{channel}/{path}", json=body)
+        r = _client.post(f"{_chat_url()}/channels/{channel}/{path}", json=body, headers=chat_auth.headers())
         if r.status_code >= 400:
             log.warning("mirror %s/%s: HTTP %s %s", channel, path, r.status_code, r.text[:200])
     except httpx.HTTPError as e:

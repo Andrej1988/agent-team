@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .chat import auth as chat_auth
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = Path("~/.agent-team/local.yaml").expanduser()
@@ -87,6 +90,7 @@ def base_env(cfg: dict) -> dict[str, str]:
         "WORKER_CLI_REFRESH_H": "0",
         "WORKER_CLI_UPGRADE_SCRIPT": "",
     }
+    env.pop(chat_auth.ENV, None)   # web and chat only, see processes()
     return env
 
 
@@ -106,10 +110,12 @@ def processes(cfg: dict) -> dict[str, tuple[list[str], dict[str, str]]]:
     """name -> (argv, env) of every child."""
     env = base_env(cfg)
     py = sys.executable
+    # New per start: only the web app and the chat service know it (chat/auth.py).
+    with_token = {**env, chat_auth.ENV: secrets.token_hex(32)}
     out = {
-        "web": ([py, "-m", "agent_team.local", "--serve-web", str(cfg["port"]), str(cfg["internal_port"])], env),
+        "web": ([py, "-m", "agent_team.local", "--serve-web", str(cfg["port"]), str(cfg["internal_port"])], with_token),
         "chat": ([py, "-m", "uvicorn", "agent_team.chat.server:app", "--host", "127.0.0.1",
-                  "--port", str(cfg["chat_port"]), "--log-level", "info", "--no-access-log"], env),
+                  "--port", str(cfg["chat_port"]), "--log-level", "info", "--no-access-log"], with_token),
     }
     os.environ["AT_PROJECTS_FILE"] = str(cfg["projects_file"])
     os.environ["AT_DATA_DIR"] = str(cfg["data_dir"])

@@ -33,6 +33,19 @@ Im Docker-Betrieb prüft die Web-App:
   nicht.
 - **Alarm-Absender:** Programme aus `AT_NOTIFY_NET` dürfen nur
   `POST /p/<projekt>/api/notify/<kanal>`.
+- **Fremde Webseiten:** Schreibende Anfragen und WebSockets aus einem Browser
+  müssen von der App selbst kommen (`Sec-Fetch-Site`, sonst `Origin` = eigener
+  Host), sonst 403. Der Tunnel muss den `Host`-Header deshalb unverändert
+  durchreichen (bei cloudflared kein `httpHostHeader` setzen).
+- **Chat-Dienst:** Wer Port 8001 erreicht, kann Agenten beauftragen. Darum
+  verlangt er außer bei `GET /healthz` ein gemeinsames Geheimnis,
+  `AT_CHAT_TOKEN`: derselbe Wert bei **web** und **chat**, sonst nirgends. Die
+  Worker brauchen es nicht. Erzeugen: `openssl rand -hex 32`. Fehlt es
+  beim Chat-Dienst, antwortet er auf alles andere mit 503 (Logzeile
+  `AT_CHAT_TOKEN is not set`); fehlt oder unterscheidet es sich nur bei web,
+  mit 403. Agenten erben es nicht. Sie laufen im Chat-Container aber unter
+  demselben Benutzer und könnten es dort aus `/proc` lesen: Es schützt vor
+  Nachbar-Containern im selben Netz, nicht vor den Chat-Agenten selbst.
 
 Den web-Container nicht direkt ins Internet stellen, nur hinter dem
 Tunnel bzw. Access.
@@ -52,6 +65,8 @@ services:
       AT_ACCESS_TEAM: <team>.cloudflareaccess.com
       AT_ACCESS_AUD: <application audience tag>
       AT_INTERNAL_NET: 172.30.0.0/24          # Subnetz von "internal"
+      AT_CHAT_URL: http://chat:8001
+      AT_CHAT_TOKEN: ${AT_CHAT_TOKEN:?fehlt}  # aus .env, gleicher Wert wie bei chat
     volumes:
       - ./config:/app/config:ro               # projects.yaml
       - ./data:/data
@@ -64,6 +79,7 @@ services:
     image: agent-team-chat:latest
     environment:
       AT_DATA_DIR: /data
+      AT_CHAT_TOKEN: ${AT_CHAT_TOKEN:?fehlt}  # nur web und chat, nicht die Worker
       AT_HOST_GIT: /srv/git                   # Host-Pfad der Repos (für die Scope-Prüfung)
     volumes:
       - ./config:/opt/agent-team/config:ro

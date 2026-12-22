@@ -26,7 +26,8 @@ in `~/.agent-team/`. Fehlt eine Funktion, sag es dem Nutzer.
 Prozesse (`agent_team/local.py` startet und überwacht sie):
 - **web**, zwei Ports: 8700 für den Browser, 8701 für die Agenten. Über den
   Agenten-Port kann niemand Tasks starten oder übernehmen.
-- **chat** auf Port 8702.
+- **chat** auf Port 8702, nur für web: Beide teilen ein Geheimnis, das bei
+  jedem Start neu erzeugt wird.
 - **worker-<projekt>** pro Projekt.
 
 ## Den Nutzer fragen (nicht raten)

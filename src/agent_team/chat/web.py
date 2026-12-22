@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from .. import browser_view, projects
+from . import auth
 from . import log as chatlog
 
 CHAT_URL = os.environ.get("AT_CHAT_URL", "http://agent-team-chat:8001").rstrip("/")
@@ -35,7 +36,7 @@ def _channel(channel: str) -> projects.Channel:
 async def _forward(method: str, path: str, body: Optional[dict] = None) -> Any:
     try:
         async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.request(method, f"{CHAT_URL}{path}", json=body)
+            r = await c.request(method, f"{CHAT_URL}{path}", json=body, headers=auth.headers())
     except httpx.HTTPError as e:
         raise HTTPException(502, f"chat service unreachable: {e}")
     if r.status_code >= 400:

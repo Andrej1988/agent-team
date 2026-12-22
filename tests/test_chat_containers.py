@@ -122,7 +122,8 @@ def test_endpoint_pause_and_resume(tmp_path, monkeypatch):
     monkeypatch.setitem(server.runtimes, ch.id, runtime.ChannelRuntime(ch, None))
     monkeypatch.setattr(containers, "pause", lambda owner, on, run=None: {
         "done": ["mine"], "skipped": [{"name": "x", "reason": "nicht im Agenten-Slice"}]})
-    client = TestClient(server.app)  # no lifespan: no background loops
+    monkeypatch.setattr(server.auth, "_token", "test-token-123456")
+    client = TestClient(server.app, headers=server.auth.headers())  # no lifespan: no background loops
     r = client.post("/channels/demo-research/containers/pause").json()
     assert r["done"] == ["mine"] and r["skipped"][0]["name"] == "x" and r["paused"]["at"]
     r = client.post("/channels/demo-research/containers/resume").json()

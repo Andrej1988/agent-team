@@ -6,8 +6,10 @@ services that post alerts. Everything the agent says goes into the channel's
 transcript (``chat/log.py``); the web app reads that directly from the shared
 data dir, so this API only takes commands.
 
-Not reachable from the tunnel: the container is only on agent-team-internal
-(it holds the Docker socket and the workspaces).
+Not reachable from the tunnel, but the container may share networks with the
+projects it works on. Every request except ``GET /healthz`` therefore needs the
+secret shared with the web app (``AT_CHAT_TOKEN``, chat/auth.py): whoever may
+call this API gives orders to agents that hold the workspaces.
 """
 
 from __future__ import annotations
@@ -28,13 +30,16 @@ from pydantic import BaseModel, Field
 from .. import budget, decisions, log_redaction, projects
 from . import log as chatlog
 from ..log_redaction import redact
-from . import claude_login
+from . import auth, claude_login
 from .log import chat_root
 from .runtime import ChannelRuntime
 
 log_redaction.install()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("agent_team.chat")
+
+if not auth.token():  # also takes it out of the environment the agents inherit
+    log.error("%s is not set: every request except GET /healthz is refused (503)", auth.ENV)
 
 # Optional legacy state.json (read-only, AT_BRIDGE_STATE): session ids of an
 # earlier bot setup, imported once per channel. Absent = nothing to import.
@@ -62,6 +67,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="agent-team-chat", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(auth.RequireToken)
 
 
 def _rt(channel: str) -> ChannelRuntime:

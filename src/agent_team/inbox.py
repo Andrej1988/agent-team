@@ -234,9 +234,10 @@ def auth_items() -> list[dict[str, Any]]:
     """Claude logged out (shared login of every agent) -> one item."""
     import httpx
 
+    from .chat import auth
     from .chat.web import CHAT_URL
     try:
-        st = httpx.get(f"{CHAT_URL}/auth/claude", timeout=30).json()
+        st = httpx.get(f"{CHAT_URL}/auth/claude", headers=auth.headers(), timeout=30).json()
     except Exception:
         return []
     if st.get("logged_in") is not False:

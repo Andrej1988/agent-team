@@ -19,6 +19,7 @@ def test_processes_for_a_local_project(tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "_registry", dict(projects._registry))
     monkeypatch.setenv("AT_PROJECTS_FILE", str(tmp_path / "projects.yaml"))
     monkeypatch.setenv("AT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AT_CHAT_TOKEN", "from-the-users-shell-1")
     repo = tmp_path / "git" / "app"
     repo.mkdir(parents=True)
     (tmp_path / "projects.yaml").write_text(
@@ -31,6 +32,11 @@ def test_processes_for_a_local_project(tmp_path, monkeypatch):
     cfg = local.load_config(tmp_path / "local.yaml")
     procs = local.processes(cfg)
     assert set(procs) == {"web", "chat", "worker-app"}
+    # one fresh chat token for web and chat, none for the workers
+    token = procs["web"][1]["AT_CHAT_TOKEN"]
+    assert len(token) == 64 and procs["chat"][1]["AT_CHAT_TOKEN"] == token
+    assert local.processes(cfg)["web"][1]["AT_CHAT_TOKEN"] != token
+    assert "AT_CHAT_TOKEN" not in procs["worker-app"][1]
     _, env = procs["worker-app"]
     assert env["TASKS_API_URL"] == "http://127.0.0.1:8701/p/app"
     assert env["WORKER_HOST_ROOT"] == str(repo) and env["WORKER_WORKTREE_ROOT"] == str(tmp_path / "wt" / "app")
