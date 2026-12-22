@@ -33,7 +33,7 @@ def test_start_creates_task_chat_with_intro(lead_project, monkeypatch):
     mod = importlib.reload(mod)
     monkeypatch.setattr(mod, "_internal_client", lambda r: False)
     monkeypatch.setattr(mod, "access_identity", lambda r: "me@example.com")
-    c = TestClient(mod.app)
+    c = TestClient(mod.app, headers={"sec-fetch-site": "same-origin"})
     t = db.create_task("Test-DB", "d", 2, ["demo-lstm"])
     db.propose_task(t["id"], "weil sicherer")
     assert c.post(f"/p/demo/api/tasks/{t['id']}/plan").status_code == 200
@@ -156,7 +156,7 @@ def test_start_of_finished_task_says_so(lead_project, monkeypatch):
     mod = importlib.reload(mod)
     monkeypatch.setattr(mod, "_internal_client", lambda r: False)
     monkeypatch.setattr(mod, "access_identity", lambda r: "me@example.com")
-    c = TestClient(mod.app)
+    c = TestClient(mod.app, headers={"sec-fetch-site": "same-origin"})
     t = db.create_task("x", "d", 2, ["demo-lstm"])
     assert c.post(f"/p/demo/api/tasks/{t['id']}/plan").status_code == 200
     r = c.post(f"/p/demo/api/tasks/{t['id']}/plan")              # second tap while planning
@@ -340,7 +340,7 @@ def test_replan_with_note_puts_the_hint_into_the_task(lead_project, monkeypatch)
     mod = importlib.reload(mod)
     monkeypatch.setattr(mod, "_internal_client", lambda r: False)
     monkeypatch.setattr(mod, "access_identity", lambda r: "me@example.com")
-    c = TestClient(mod.app)
+    c = TestClient(mod.app, headers={"sec-fetch-site": "same-origin"})
     t = db.create_task("x", "Ausgangslage.", 2, ["demo-lstm"])
     r = c.post(f"/p/demo/api/tasks/{t['id']}/plan", json={"note": "- main mergen\n- IMP-5 herausnehmen"})
     assert r.status_code == 200

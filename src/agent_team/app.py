@@ -17,6 +17,10 @@ Two ways in:
   (``/p/<project>/api/...``) without a JWT. Those containers hold the Docker
   socket anyway, so trusting them adds nothing. Anything from that subnet that
   looks tunnelled (Cloudflare headers) is still treated as tunnel traffic.
+
+A page on another site must not act with the user's login (or reach the local
+ports): writes and WebSocket handshakes from a browser need to come from the
+app itself (``_foreign_write``, ``_own_origin``).
 """
 
 from __future__ import annotations
@@ -29,12 +33,14 @@ import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import HTTPConnection
 
 from contextlib import asynccontextmanager
 
@@ -228,17 +234,70 @@ def _notify_client(request: Request) -> bool:
     return _from_net(request, NOTIFY_NET)
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_PORTS = {"http": 80, "https": 443}
+
+
+def _own_origin(conn: HTTPConnection) -> bool:
+    """The browser's Origin names the host this request was sent to. The
+    scheme is not compared: TLS ends at the tunnel, the app itself sees http."""
+    try:
+        origin = urlsplit(conn.headers.get("origin", ""))
+        host = urlsplit("//" + conn.headers.get("host", ""))
+        port = _PORTS.get(origin.scheme)
+        return (port is not None and bool(origin.hostname) and origin.hostname == host.hostname
+                and (origin.port or port) == (host.port or port))
+    except ValueError:
+        return False
+
+
+def _foreign_write(request: Request, user: bool) -> bool:
+    """A write another site's page may have sent. Browsers say where a request
+    comes from (Sec-Fetch-Site, older ones only Origin). Without either header
+    it is no current browser: fine for workers and alert senders; with the
+    user's identity (``user``) only as JSON, which no page can send to another
+    site without asking first (CORS preflight, never granted here)."""
+    if request.method in SAFE_METHODS:
+        return False
+    site = request.headers.get("sec-fetch-site")
+    if site is not None:
+        return site not in ("same-origin", "none")
+    if "origin" in request.headers:
+        return not _own_origin(request)
+    return user and request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"
+
+
+def _loopback_host(conn: HTTPConnection) -> bool:
+    """Local mode: the Host header names this machine. Any other name is a
+    site that points its own domain at 127.0.0.1 (DNS rebinding) and would
+    count as same-origin."""
+    try:
+        name = urlsplit("//" + conn.headers.get("host", "")).hostname or ""
+        return name == "localhost" or ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
 @app.middleware("http")
 async def access_gate(request: Request, call_next):
-    path = request.url.path
+    # The path the router matches on. request.url is built from the Host
+    # header, so a client could make it show any path ("Host: x/healthz?").
+    path = request.scope["path"]
     if path in PUBLIC_PATHS and request.method in ("GET", "HEAD"):
         return await call_next(request)
-    if _internal_client(request):
+    if LOCAL and not _loopback_host(request):
+        return PlainTextResponse("forbidden", status_code=403)
+    internal = _internal_client(request)
+    notify = not internal and _notify_client(request)
+    if _foreign_write(request, user=not (internal or notify)):
+        log.warning("refused cross-site %s %r", request.method, path)
+        return PlainTextResponse("forbidden: request from another site", status_code=403)
+    if internal:
         if not INTERNAL_PATH_RE.match(path):
             return PlainTextResponse("forbidden", status_code=403)
         request.state.user = "internal"
         return await call_next(request)
-    if _notify_client(request):
+    if notify:
         if not ((request.method == "POST" and NOTIFY_PATH_RE.match(path)) or SERVICE_PATH_RE.match(path)):
             return PlainTextResponse("forbidden", status_code=403)
         request.state.user = "notify"
@@ -358,9 +417,12 @@ app.include_router(system_router.router)
 
 def _ws_user(ws) -> str | None:
     """The access gate's rules for a WebSocket (HTTP middleware does not see
-    them): never internal or notify clients; else the local user or a valid
-    Access identity."""
-    if _internal_client(ws) or _notify_client(ws):
+    them): never internal or notify clients, only pages of the app itself
+    (browsers always send Origin here); else the local user or a valid Access
+    identity."""
+    if _internal_client(ws) or _notify_client(ws) or not _own_origin(ws):
+        return None
+    if LOCAL and not _loopback_host(ws):
         return None
     if LOCAL:
         return "local" if _loopback(ws) else None

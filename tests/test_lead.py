@@ -36,7 +36,7 @@ def app_client(monkeypatch, demo_project):
         return {"seq": len(calls)}
 
     monkeypatch.setattr(web, "_forward", fake_forward)
-    return mod, TestClient(mod.app), calls
+    return mod, TestClient(mod.app, headers={"sec-fetch-site": "same-origin"}), calls
 
 
 def test_propose_posts_card_and_shows_zur_freigabe(app_client, monkeypatch):

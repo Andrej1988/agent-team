@@ -391,7 +391,7 @@ def web_client(chat_project, monkeypatch):
     import agent_team.app as mod
     monkeypatch.setattr(mod, "_jwks", object())
     monkeypatch.setattr(mod, "access_identity", lambda r: "me")
-    return TestClient(mod.app)
+    return TestClient(mod.app, headers={"sec-fetch-site": "same-origin"})
 
 
 def test_containers_view_owned_only(web_client, monkeypatch):
