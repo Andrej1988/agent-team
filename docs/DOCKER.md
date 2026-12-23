@@ -68,6 +68,7 @@ services:
       AT_CHAT_URL: http://chat:8001
       AT_CHAT_TOKEN: ${AT_CHAT_TOKEN:?fehlt}  # aus .env, gleicher Wert wie bei chat
       AT_TRIGGER_DIR: /data/triggers          # Aufträge, die nur dein Klick setzt (siehe unten)
+      AT_BUDGET_CONFIG_DIR: /data/budget-config   # Budget-Einstellungen, nur web schreibt
     volumes:
       - ./config:/app/config:ro               # projects.yaml
       - ./data:/data
@@ -82,12 +83,12 @@ services:
       AT_DATA_DIR: /data
       AT_CHAT_TOKEN: ${AT_CHAT_TOKEN:?fehlt}  # nur web und chat, nicht die Worker
       AT_HOST_GIT: /srv/git                   # Host-Pfad der Repos (für die Scope-Prüfung)
+      AT_BUDGET_CONFIG_DIR: /data/budget-config   # wie bei web; hier nur lesbar
     volumes:
       - ./config:/opt/agent-team/config:ro
       - ./data:/data:ro                       # lesen ja, schreiben nur das Folgende
       - ./data/chat:/data/chat
       - ./data/budget:/data/budget
-      - ./data/projects/myproject/control/decisions.jsonl:/data/projects/myproject/control/decisions.jsonl
       - /srv/git/myproject:/workspaces/myproject
       - claude-config:/home/devuser/.claude   # Claude-Login, mit den Workern geteilt
     networks: [internal]
@@ -109,6 +110,7 @@ services:
       - /srv/git/.task-worktrees/myproject:/srv/git/.task-worktrees/myproject
       - ./data/projects/myproject/control:/control
       - ./data/triggers/myproject:/triggers:ro
+      - ./data/projects/myproject/control/decisions.jsonl:/control/decisions.jsonl:ro
       - /srv/git/myproject/.agents/team:/teams/myproject:ro
       - claude-config:/home/devuser/.claude
     networks: [internal]
@@ -134,22 +136,46 @@ gesetzt heißt, dass die Web-App an einen Ort schreibt, an dem der Worker
 nicht liest. Ohne beide bleibt alles im Control-Ordner (lokaler Modus).
 
 Die Ordner vor dem ersten Start selbst anlegen, sonst legt Docker sie als
-root an und die Web-App kann nicht hineinschreiben:
+root an und die Web-App kann nicht hineinschreiben (aus der Datei
+`decisions.jsonl` würde sogar ein Verzeichnis):
 
-    mkdir -p data/triggers/myproject data/chat data/budget
+    mkdir -p data/triggers/myproject data/chat data/budget data/projects/myproject/control
     touch data/projects/myproject/control/decisions.jsonl
 
+Der Worker meldet beim Start im Log, woher er Aufträge nimmt. Findet er
+später eine Auftragsdatei am alten Ort, verwirft er sie und schreibt das in
+den Task-Chat bzw. den Kanal des Laufs. Kommt diese Meldung nach jedem
+Klick, fehlt der Web-App `AT_TRIGGER_DIR`.
+
+### Was Agenten in `data/` nicht ändern können
+
 Der Chat-Container bekommt `data/` nur lesend. Schreiben muss der
-Chat-Dienst in `data/chat` (Verläufe, Zustand, Uploads), `data/budget`
-(Verbrauchsmessungen) und in `decisions.jsonl` je Projekt mit Lead-Kanal
-(deine Klicks auf Karten). Diese Datei wird nur fortgeschrieben, nie
-ersetzt; darum funktioniert die Einbindung als einzelne Datei. Offen bleibt:
-`data/budget/config.json` liegt im beschreibbaren Budget-Ordner, und alle
-Chat-Verläufe liegen gemeinsam in `data/chat`.
+Chat-Dienst nur in `data/chat` (Verläufe, Zustand, Uploads) und
+`data/budget` (Verbrauchsmessungen).
+
+- **Deine Entscheidungen** (`decisions.jsonl`, daraus lernen Lead und
+  Scouts): schreibt nur die Web-App, auch deine Klicks auf Karten im
+  Lead-Kanal. Der Chat liest sie über `data/`, der Worker über die Zeile
+  oben (`:ro`, als einzelne Datei über dem beschreibbaren Control-Ordner).
+  Die Datei wird nur fortgeschrieben; ersetze sie nie per Umbenennen
+  (`sed -i`, Editor), sonst sieht der Worker bis zum Neuerstellen die alte.
+- **Budget-Einstellungen** (Reserve, manuelle Pause): mit
+  `AT_BUDGET_CONFIG_DIR` bei web und chat liegen sie in einem Ordner, den
+  nur die Web-App beschreibt. Beim ersten Start übernimmt die Web-App die
+  bisherige `data/budget/config.json` dorthin; danach zählt die alte Datei
+  nicht mehr.
+
+Offen bleibt: Die Messwerte in `data/budget` kann ein Chat-Agent fälschen
+(der Pacer rechnet damit; die manuelle Pause betrifft das nicht). Alle
+Chat-Verläufe liegen gemeinsam in `data/chat`. Stand und Diff eines
+Task-Branches (`control/worktrees/<id>.json`, `.diff`), die die App vor
+„Übernehmen“ zeigt, schreibt der Worker in den Control-Ordner, den auch
+Stufen-Agenten beschreiben: Was übernommen wird, ist der Branch, nicht
+dieser Diff. Prüfe vor dem Übernehmen im Zweifel den Branch selbst.
 
 Weitere Env-Variablen (Auswahl):
 - `AT_BUDGET_MODE` (`subscription` | `usd`), `AT_BUDGET_USD_DAY` /
-  `AT_BUDGET_USD_WEEK`
+  `AT_BUDGET_USD_WEEK`, `AT_BUDGET_CONFIG_DIR` (siehe oben)
 - `WORKER_APPLY_MODE` (`merge` | `pr`), `AT_TASK_BRANCH_PREFIX`
 - `AT_GIT_IDENTITY` (`agents` | `user`), `AT_GIT_DOMAIN`
 - `AT_DEPLOY_GUARD` (JSON, siehe `src/agent_team/guard.py`)

@@ -9,7 +9,8 @@ import importlib
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_team import projects
+from agent_team import decisions, projects
+from agent_team.chat import log as chatlog
 from agent_team.tasks import db
 
 
@@ -73,6 +74,32 @@ def test_lead_channel_records_taps(app_client, monkeypatch):
                                                            "button_seq": 9})
     assert r.status_code == 200, r.text
     assert calls[-1][1] == "/channels/demo-lead/command"
+    # The web app writes the decision itself (agent-team-chat only reads the
+    # file); the card's title comes from the transcript.
+    control = projects.get("demo").control_dir
+    row, = decisions.recent(control)
+    assert (row["text"], row["channel"], row["data"]) == ("Lead: Freigeben & starten", "demo-lead", "start:3")
+    seq = chatlog.ChannelLog("demo-lead").append("alert", title="#3 Idee", text="…")["seq"]
+    c.post("/api/service/demo-lead/command", json={"text": "park:3", "label": "Parken", "button_seq": seq})
+    assert decisions.recent(control)[-1]["text"] == "#3 Idee: Parken"
+    # housekeeping taps are no decisions, and agents do not reach the route at all
+    for text in ("replaced", "archive:3", "finish:3", "goto:3"):
+        c.post("/api/service/demo-lead/command", json={"text": text, "label": "x", "button_seq": seq})
+    assert len(decisions.recent(control)) == 2
+    monkeypatch.setattr(mod, "_internal_client", lambda r: True)
+    assert c.post("/api/service/demo-lead/command", json={"text": "start:4", "label": "Freigeben"}).status_code == 403
+    assert len(decisions.recent(control)) == 2
+
+
+def test_chat_service_does_not_write_decisions(app_client, monkeypatch):
+    """Its container (chat agents) gets decisions.jsonl read-only: the tap
+    lands in the transcript there, the decision is the web app's to write."""
+    server = pytest.importorskip("agent_team.chat.server")  # needs claude_agent_sdk (chat image)
+    monkeypatch.setattr(server, "runtimes", {})
+    ev = server.command("demo-lead", server.Command(text="start:3", label="Freigeben & starten", button_seq=9))
+    assert ev["type"] == "command" and ev["label"] == "Freigeben & starten"
+    assert [e["type"] for e in chatlog.iter_tail("demo-lead")] == ["command", "resolved"]
+    assert decisions.recent(projects.get("demo").control_dir) == []
 
 
 def test_park_and_propose_rules():

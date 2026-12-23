@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime
 import urllib.request
@@ -470,6 +471,14 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
 
 
+def _notify_dropped(api_base: str, channel: str, sid: str) -> None:
+    try:
+        _notify(api_base, channel, f"Auftrag verworfen ({sid})",
+                triggers.DROPPED_NOTE.format(what="Jetzt laufen lassen"), f"scout:{sid}")
+    except Exception as e:  # noqa: BLE001
+        log.warning("[scout %s] channel notify failed: %s", sid, e)
+
+
 def _run_taken(api_base: str, sid: str, stamp: str) -> None:
     req = urllib.request.Request(
         f"{api_base}/api/scouts/{sid}/run/taken", data=json.dumps({"stamp": stamp}).encode(),
@@ -497,8 +506,9 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
         # "Jetzt laufen lassen" in the app: scouts/<id>.run — runs
         # now, also when the pacer says wait (the user's own action); only a
         # manual pause holds it.
-        if trigger_dir is not None:
-            triggers.drop_stale(control / "scouts" / f"{sid}.run")
+        if trigger_dir is not None and triggers.drop_stale(control / "scouts" / f"{sid}.run") \
+                and scout.get("channel"):
+            threading.Thread(target=_notify_dropped, args=(api_base, str(scout["channel"]), sid), daemon=True).start()
         trigger = (trigger_dir or control) / "scouts" / f"{sid}.run"
         manual = trigger.exists()
         if not manual:

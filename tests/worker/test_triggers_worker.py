@@ -114,11 +114,24 @@ def test_old_place_starts_nothing_once_the_folder_is_set(applied, tmp_path, monk
     control, tick = applied
     monkeypatch.setattr(triggers, "WORKER_DIR", tmp_path / "triggers")
     monkeypatch.setattr(worker.tasks_api, "apply_taken", lambda *a: pytest.fail("nothing to report"))
+    told = []
+    monkeypatch.setattr(worker, "_notify_task", lambda tid, title, text, buttons=None: told.append((tid, title, text)))
     (control / "worktrees" / "7.apply").write_text("1.0")     # what a stage agent could write
     (control / "worktrees" / "7.json").write_text("{}")
     assert tick() == []
     assert not (control / "worktrees" / "7.apply").exists()   # dropped, logged
     assert (control / "worktrees" / "7.json").exists()
+    # ... and said in the task chat: a tap from before the switch would otherwise just vanish
+    (tid, title, text), = told
+    assert tid == 7 and title == "Auftrag verworfen" and "Übernehmen" in text and "erneut" in text
+    assert tick() == [] and len(told) == 1                    # once per file
+
+
+def test_start_log_names_the_place_of_the_taps(tmp_path, monkeypatch):
+    monkeypatch.setattr(triggers, "WORKER_DIR", None)
+    assert triggers.describe(tmp_path) == f"{tmp_path} (control dir; TASKS_TRIGGER_DIR not set)"
+    monkeypatch.setattr(triggers, "WORKER_DIR", Path("/triggers"))
+    assert triggers.describe(tmp_path) == f"/triggers (TASKS_TRIGGER_DIR; files in {tmp_path} are dropped)"
 
 
 def _scout_tick(tmp_path, monkeypatch, trigger_dir):
@@ -129,10 +142,12 @@ def _scout_tick(tmp_path, monkeypatch, trigger_dir):
     monkeypatch.setattr(scouts, "run_scout", fake_run)
     monkeypatch.setattr(scouts, "_budget_ok", lambda _b: (False, "Wochenbudget voraus"))   # only a tap starts it
     monkeypatch.setattr(scouts, "_running", set())
+    monkeypatch.setattr(scouts.threading, "Thread", lambda target, args, **kw: type("T", (), {
+        "start": lambda self: target(*args)})())
 
     async def go():
         bg: set = set()
-        scouts.tick({"scouts": [{"id": "po"}]}, tmp_path, tmp_path / "control", "x", str(tmp_path), "http://api",
+        scouts.tick({"scouts": [{"id": "po", "channel": "demo-po"}]}, tmp_path, tmp_path / "control", "x", str(tmp_path), "http://api",
                     bg, trigger_dir)
         await asyncio.gather(*bg)
 
@@ -164,10 +179,14 @@ def test_scout_tap_from_the_trigger_folder_only(tmp_path, monkeypatch):
             raise OSError("409")
 
     monkeypatch.setattr(scouts, "_run_taken", taken)
+    told = []
+    monkeypatch.setattr(scouts, "_notify", lambda *a: told.append(a))
     (tmp_path / "control" / "scouts").mkdir(parents=True)
     (tmp_path / "control" / "scouts" / "po.run").write_text("1.0")       # old place: not a tap
     assert tick() == []
     assert not (tmp_path / "control" / "scouts" / "po.run").exists() and reports == []
+    (api_base, channel, title, text, source), = told                     # the scout's chat says so
+    assert (api_base, channel, source) == ("http://api", "demo-po", "scout:po") and "Jetzt laufen lassen" in text
     triggers.request(folder / "scouts" / "po.run")
     stamp = (folder / "scouts" / "po.run").read_text()
     assert tick() == ["po"]

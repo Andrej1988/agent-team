@@ -104,6 +104,32 @@ def test_user_activity_pauses_scouts_not_approved_tasks(monkeypatch):
     assert budget.decision(for_tasks=True).allowed
 
 
+def test_settings_folder_only_the_web_app_writes(tmp_path, monkeypatch):
+    """AT_BUDGET_CONFIG_DIR: the settings leave the folder the chat service
+    (and so its agents) writes measurements to."""
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    old, new = tmp_path / "budget" / "config.json", tmp_path / "budget-config" / "config.json"
+    budget.Config(paused=True, reserve_pct=5.0).save()
+    assert old.exists() and budget.config_file() == old          # without the variable: as before
+    budget.adopt_config()
+    assert not new.exists()
+
+    monkeypatch.setenv("AT_BUDGET_CONFIG_DIR", str(new.parent))
+    assert budget.Config.load().paused is True                   # until the web app's first start: the old file
+    budget.adopt_config()                                        # web app start takes it over once
+    assert budget.Config.load() == budget.Config(paused=True, reserve_pct=5.0)
+    old.write_text('{"paused": false, "reserve_pct": 0}')        # what an agent could write
+    assert budget.Config.load().paused is True and budget.Config.load().reserve_pct == 5.0
+    cfg = budget.Config.load()
+    cfg.paused = False
+    cfg.save()
+    assert '"paused": false' in new.read_text() and '"reserve_pct": 0}' in old.read_text()
+    budget.adopt_config()                                        # never again over an existing file
+    assert budget.Config.load().reserve_pct == 5.0
+    new.write_text("{broken")                                    # unreadable: defaults, not the old place
+    assert budget.Config.load() == budget.Config()
+
+
 def test_probe_only_while_the_user_is_in_the_app_and_data_is_an_hour_old(tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
     monkeypatch.setattr(budget, "_app_touched", 0.0)

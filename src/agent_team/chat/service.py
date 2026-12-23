@@ -25,14 +25,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .. import projects
+from .. import decisions, projects
 from . import log as chatlog
 from . import web
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -133,5 +136,18 @@ async def command(channel: str, request: Request) -> Any:
     text = str((body or {}).get("text") or "").strip()
     if not text:
         raise HTTPException(400, "body must be {text, label?, button_seq?}")
-    return await web._forward("POST", f"/channels/{channel}/command", {
-        "text": text, "label": body.get("label"), "button_seq": body.get("button_seq")})
+    label, seq = body.get("label"), body.get("button_seq")
+    ev = await web._forward("POST", f"/channels/{channel}/command", {
+        "text": text, "label": label, "button_seq": seq})
+    if ch.lead and label and text != "replaced" and not text.startswith(("archive:", "finish:", "goto:")):
+        # The user's decision, for the lead's and the scouts' next runs.
+        # Recorded here, not in agent-team-chat: only this route (behind
+        # the login, closed to the internal network) is the user's tap, and the
+        # containers agents run in get decisions.jsonl read-only.
+        card = next((e for e in chatlog.iter_tail(ch.id) if e.get("seq") == seq), {}) if seq else {}
+        try:
+            decisions.record(projects.get(ch.project).control_dir,
+                             f"{card.get('title') or ch.label}: {label}", channel=ch.id, data=text)
+        except Exception:
+            log.warning("could not record decision in %s", ch.id, exc_info=True)
+    return ev

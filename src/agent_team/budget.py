@@ -34,6 +34,7 @@ reaches ``usd_per_week`` (0 = no cap). No probe runs.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -42,6 +43,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import projects
+
+log = logging.getLogger(__name__)
 
 WEEK_S = 7 * 24 * 3600
 SAMPLE_STALE_S = 3 * 3600
@@ -55,6 +58,26 @@ _lock = threading.Lock()
 
 def budget_dir() -> Path:
     return projects.DATA_ROOT / "budget"
+
+
+def config_file() -> Path:
+    """The user's settings (reserve, manual pause …). The chat service writes
+    measurements into ``budget_dir()``, so its agents can write there too;
+    with ``AT_BUDGET_CONFIG_DIR`` (web app and chat service) the settings
+    live in a folder only the web app can write."""
+    d = os.environ.get("AT_BUDGET_CONFIG_DIR")
+    return (Path(d) if d else budget_dir()) / "config.json"
+
+
+def adopt_config() -> None:
+    """Web app start: put the settings into ``AT_BUDGET_CONFIG_DIR`` once
+    (from the old place, else the defaults) — from then on the file in
+    ``budget_dir()`` counts for nothing."""
+    if os.environ.get("AT_BUDGET_CONFIG_DIR") and not config_file().exists():
+        try:
+            Config.load().save()
+        except OSError as e:
+            log.warning("could not write %s: %s", config_file(), e)
 
 
 @dataclass
@@ -71,19 +94,27 @@ class Config:
 
     @classmethod
     def load(cls) -> "Config":
-        try:
-            raw = json.loads((budget_dir() / "config.json").read_text())
-        except (OSError, ValueError):
+        # The old place only until the web app's first start with
+        # AT_BUDGET_CONFIG_DIR (adopt_config) — never once the new file exists.
+        for f in dict.fromkeys((config_file(), budget_dir() / "config.json")):
+            try:
+                raw = json.loads(f.read_text())
+                break
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                return cls()
+        else:
             return cls()
         known = {k: raw[k] for k in cls.__dataclass_fields__ if k in raw}
         return cls(**known)
 
     def save(self) -> None:
-        d = budget_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        tmp = d / ".config.json.tmp"
+        f = config_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.parent / ".config.json.tmp"
         tmp.write_text(json.dumps(asdict(self), indent=1))
-        tmp.replace(d / "config.json")
+        tmp.replace(f)
 
 
 # ---- samples -------------------------------------------------------------------

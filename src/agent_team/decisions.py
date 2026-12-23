@@ -7,8 +7,9 @@ every scout get the recent ones in their prompt ("respect them": don't
 re-propose what was parked or deleted, follow the user's answers).
 An answer an agent passed on to a stage is kept too, marked ``by: "agent"``
 — a trail only, it never reaches a prompt.
-The web app and agent-team-chat write (both mount the data dir), the
-project's worker reads it as ``/control/decisions.jsonl``.
+Only the web app writes (taps arrive at its routes behind the login);
+agent-team-chat and the project's worker, where agents run, read it
+(``/control/decisions.jsonl``) and can have it mounted read-only.
 """
 
 from __future__ import annotations

@@ -63,6 +63,10 @@ def confirm_taken(path: Path, stamp: str) -> bool:
             path.unlink()
         except OSError:
             return False
+    # Any caller on the internal network can report a trigger taken (the
+    # stamp is readable there). That starts nothing, it only makes a click
+    # vanish — this line is the trace of it.
+    log.info("trigger %s taken (click %r)", path, stamp[:64])
     return True
 
 
@@ -70,6 +74,14 @@ def confirm_taken(path: Path, stamp: str) -> bool:
 
 def worker_dir(control: Path) -> Path:
     return WORKER_DIR or control
+
+
+def describe(control: Optional[Path]) -> str:
+    """For the worker's start log: where it takes the user's taps from. The
+    web app must write to the same place (AT_TRIGGER_DIR set or not, as here)."""
+    if WORKER_DIR is not None:
+        return f"{WORKER_DIR} (TASKS_TRIGGER_DIR; files in {control} are dropped)"
+    return f"{control} (control dir; TASKS_TRIGGER_DIR not set)"
 
 
 def take(path: Path, ack: Callable[[str], object]) -> bool:
@@ -87,13 +99,23 @@ def take(path: Path, ack: Callable[[str], object]) -> bool:
     return True
 
 
-def drop_stale(path: Path) -> None:
+def drop_stale(path: Path) -> bool:
     """A trigger at the old place in the control dir while the read-only
-    folder is in use: it starts nothing."""
+    folder is in use: it starts nothing. True when one was removed — the
+    caller tells the user (their tap from before the switch, a web app
+    without AT_TRIGGER_DIR, or a file an agent wrote)."""
     if WORKER_DIR is None or not path.exists():
-        return
+        return False
     log.warning("ignored %s: triggers come from %s only", path, WORKER_DIR)
     try:
-        path.unlink(missing_ok=True)
+        path.unlink()
     except OSError:
-        pass
+        return False
+    return True
+
+
+DROPPED_NOTE = ("Am alten Ort (Control-Ordner) lag ein Auftrag „{what}“. Er wurde verworfen und hat nichts "
+                "ausgelöst: Solche Aufträge gelten nur noch aus dem Ordner, den allein die App beschreibt.\n\n"
+                "War das dein Klick (z. B. kurz vor einer Umstellung), tippe bitte erneut. Kommt die Meldung "
+                "nach jedem Klick, fehlt der Web-App AT_TRIGGER_DIR. Hast du nicht geklickt, hat ein Agent "
+                "die Datei angelegt.")

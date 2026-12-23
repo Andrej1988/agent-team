@@ -1641,7 +1641,9 @@ def _workspace_tick() -> None:
     if WS is None or WS.control is None:
         return
     for f in (WS.control / "worktrees").glob("*.apply") if triggers.WORKER_DIR else []:
-        triggers.drop_stale(f)
+        if triggers.drop_stale(f) and f.stem.isdigit():
+            threading.Thread(target=_notify_task, daemon=True, name=f"apply-dropped-{f.stem}", args=(
+                int(f.stem), "Auftrag verworfen", triggers.DROPPED_NOTE.format(what="Übernehmen"))).start()
     reqs = triggers.worker_dir(WS.control) / "worktrees"
     for f in sorted(reqs.glob("*.apply")) if reqs.is_dir() else []:
         try:
@@ -2260,6 +2262,8 @@ async def poll_loop() -> None:
         os.environ.get("TASKS_API_URL", "(TASKS_API_URL unset)"),
         pipeline.roles_dir(),
     )
+    log.info("user taps (Übernehmen, Jetzt laufen lassen) are taken from %s",
+             triggers.describe(monitor_control.CONTROL_DIR))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

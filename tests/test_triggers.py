@@ -88,14 +88,18 @@ def test_scout_run_goes_to_the_trigger_folder(api, demo_project, tmp_path, monke
     assert not f.exists() and requested() is False
 
 
-def test_a_newer_click_survives_the_report_of_the_older_one(tmp_path):
+def test_a_newer_click_survives_the_report_of_the_older_one(tmp_path, monkeypatch):
     f = tmp_path / "worktrees" / "7.apply"
     triggers.request(f)
     old = f.read_text()
     f.write_text("newer")                       # the user tapped again meanwhile
+    logged = []
+    monkeypatch.setattr(triggers.log, "info", lambda msg, *a: logged.append(msg % a))
     assert triggers.confirm_taken(f, old) is False
-    assert f.read_text() == "newer"
+    assert f.read_text() == "newer" and not logged
     assert triggers.confirm_taken(f, "newer") is True
+    # any internal caller may report a click taken: the removal leaves a trace
+    assert logged == [f"trigger {f} taken (click 'newer')"]
     assert triggers.confirm_taken(f, "newer") is False
 
 

@@ -170,6 +170,7 @@ async def mirror_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     tasks_db.budget_gate = _budget_gate
+    budget.adopt_config()
     loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop())]
     if os.environ.get("AT_INBOX_PUSH", "1") == "1":
         loops.append(asyncio.create_task(inbox.notify_loop()))

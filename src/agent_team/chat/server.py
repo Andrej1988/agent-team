@@ -27,8 +27,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .. import budget, decisions, log_redaction, projects
-from . import log as chatlog
+from .. import budget, log_redaction, projects
 from ..log_redaction import redact
 from . import auth, claude_login
 from .log import chat_root
@@ -248,16 +247,9 @@ def command(channel: str, body: Command) -> dict:
     rt = _rt(channel)
     if not (rt.ch.service or rt.ch.lead):
         raise HTTPException(400, f"{channel!r} is not a service or lead channel")
+    # The tap as the user's decision (decisions.jsonl) is recorded by the web
+    # app (chat/service.py): this container, where chat agents run, only reads it.
     ev = rt.log.append("command", text=body.text, label=body.label, button_seq=body.button_seq)
-    if rt.ch.lead and body.label and body.text != "replaced" and not body.text.startswith(("archive:", "finish:", "goto:")):
-        # The user's decision, for the lead's and the scouts' next runs.
-        card = next((e for e in chatlog.iter_tail(rt.ch.id) if e.get("seq") == body.button_seq), {}) \
-            if body.button_seq else {}
-        try:
-            decisions.record(projects.get(rt.ch.project).control_dir,
-                             f"{card.get('title') or rt.ch.label}: {body.label}", channel=rt.ch.id, data=body.text)
-        except Exception:
-            log.warning("could not record decision in %s", rt.ch.id, exc_info=True)
     if rt.ch.lead and body.button_seq:
         # The card itself is done — kept even when the tap bubble is deleted
         # ("resolved" events are not deletable), so its buttons stay disabled.
