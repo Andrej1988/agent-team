@@ -32,9 +32,23 @@ from .. import decisions, projects
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import mirror, similar
+from . import mirror, similar, stage_result
 
 router = APIRouter()
+
+
+def _is_agent(request: Request) -> bool:
+    """Not the user: a caller on the internal network (worker, chat agents,
+    stage agents) or an alert sender — app.py sets request.state.user. The
+    browser (tunnel identity, or "local" in local mode) is the user."""
+    return getattr(request.state, "user", None) in ("internal", "notify")
+
+
+def _user_only(request: Request, what: str) -> None:
+    """Decisions that are the user's click (Tasks v2): agents get a 403."""
+    if _is_agent(request):
+        raise HTTPException(403, f"{what}: nur per Klick des Users in der App — schlage es ihm vor, "
+                                 "statt es selbst zu tun")
 
 # Last time the project's worker called the API (it polls every ~2 s).
 # Internal-network calls only — see app.py. In-memory: after a restart the
@@ -631,7 +645,8 @@ def update_task(task_id: int, body: TaskUpdate):
 
 
 @router.delete("/{task_id}", status_code=204)
-def delete_task(task_id: int):
+def delete_task(task_id: int, request: Request):
+    _user_only(request, "Löschen")
     if not tasks_db.delete_task(task_id):
         existing = tasks_db.get_task(task_id)
         if not existing:
@@ -1328,6 +1343,13 @@ class StageSessionBody(BaseModel):
 
 class AnswerBody(BaseModel):
     text: str = Field(..., min_length=1, max_length=10000)
+    # The card's attempt ("own:<task>:<seq>:<attempt>"): checked when sent.
+    attempt: Optional[int] = Field(None, ge=0)
+
+
+class NextBody(BaseModel):
+    # The stage the button was about ("next:<task>:<seq>"; 0 = nothing pending).
+    seq: Optional[int] = Field(None, ge=0)
 
 
 class AutopilotBody(BaseModel):
@@ -1342,6 +1364,8 @@ def _transition(task_id: int, fn, *args, what: str, **kwargs):
         raise HTTPException(404, "task not found")
     try:
         t = fn(task_id, *args, **kwargs)
+    except tasks_db.UserOnlyError as e:
+        raise HTTPException(403, str(e))
     except tasks_db.TransitionError as e:
         raise HTTPException(409, str(e))
     if not t:
@@ -1416,9 +1440,10 @@ def retry_plan(task_id: int):
 
 
 @router.put("/{task_id}/plan")
-def update_plan(task_id: int, body: PlanUpdateBody):
+def update_plan(task_id: int, body: PlanUpdateBody, request: Request):
     """User edit: replace the pending stages (order, roles, goals, per-stage
     model) and the limits. Completed stages are history and stay put."""
+    _user_only(request, "Plan und Limits ändern")
     return _transition(
         task_id, tasks_db.update_plan,
         [s.model_dump() for s in body.stages],
@@ -1454,9 +1479,16 @@ def plan_fail(task_id: int, body: FailBody):
 
 
 @router.post("/{task_id}/stages/next")
-def next_stage(task_id: int):
-    """Start the first pending stage (or finish / re-plan when none is left)."""
-    return _transition(task_id, tasks_db.request_next_stage, what="run the next stage")
+def next_stage(task_id: int, request: Request, body: Optional[NextBody] = None):
+    """Start the first pending stage (or finish / re-plan when none is left).
+    The caller names the stage it means (``seq``, 0 = none pending): a button
+    on an older card, or one without it, starts nothing (409). Agents never
+    start a release stage (confirm role) — that is the user's click (403)."""
+    if body is None or body.seq is None:
+        raise HTTPException(409, "überholt: dieser Knopf nennt keine Stufe — den aktuellen Stand ansehen "
+                                 "(App neu laden)")
+    return _transition(task_id, tasks_db.request_next_stage, what="run the next stage",
+                       expect_seq=body.seq, agent=_is_agent(request))
 
 
 @router.post("/{task_id}/stages/{seq}/complete")
@@ -1501,35 +1533,59 @@ def stage_session(task_id: int, seq: int, body: StageSessionBody):
 
 
 @router.post("/{task_id}/stages/{seq}/answer")
-def stage_answer(task_id: int, seq: int, body: AnswerBody):
-    """Answer an awaiting_input stage; it resumes with the answer."""
-    t = _transition(task_id, tasks_db.answer_stage, seq, body.text, what="answer")
-    decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — Antwort: {body.text}", task_id=task_id)
-    return t
+def stage_answer(task_id: int, seq: int, body: AnswerBody, request: Request):
+    """Answer an awaiting_input stage; it resumes with the answer.
+
+    An agent (task chat: "the user tells you the answer") may pass a free-text
+    answer on, but that is not the user's click: the stage gets it marked as
+    such and it stays out of the decision log. Where the stage offered options
+    or is a release stage (confirm role), only the user answers."""
+    if not _is_agent(request):
+        t = _transition(task_id, tasks_db.answer_stage, seq, body.text, what="answer", expect_attempt=body.attempt)
+        decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — Antwort: {body.text}",
+                         task_id=task_id)
+        return t
+    stage = tasks_db.get_stage(task_id, seq)
+    if not stage:
+        raise HTTPException(404, "stage not found")
+    if stage.get("options") or stage["role"] in agent_roles.CONFIRM_ROLES:
+        raise HTTPException(403, "Diese Frage beantwortet nur der User selbst in der App (Antwort antippen oder "
+                                 "„Eigene Antwort schreiben“) — sag ihm das")
+    # The attempt read above: a question asked in between is not answered.
+    return _transition(task_id, tasks_db.answer_stage, seq, f"{stage_result.AGENT_ANSWER_MARK}\n{body.text}",
+                       what="answer", expect_attempt=stage["attempt"] if body.attempt is None else body.attempt)
 
 
 class OptionBody(BaseModel):
     index: int = Field(..., ge=0, le=9)
+    # The card's attempt ("opt:<task>:<seq>:<attempt>:<i>").
+    attempt: Optional[int] = Field(None, ge=0)
 
 
 @router.post("/{task_id}/stages/{seq}/answer-option")
-def stage_answer_option(task_id: int, seq: int, body: OptionBody):
-    """The user tapped one of the answers the stage offered (task chat card)."""
+def stage_answer_option(task_id: int, seq: int, body: OptionBody, request: Request):
+    """The user tapped one of the answers the stage offered (task chat card).
+    The index only means something for the question it was shown with: a tap
+    without the attempt, or with an older one, answers nothing (409)."""
+    _user_only(request, "Eine Antwort-Option wählen")
     stage = tasks_db.get_stage(task_id, seq)
     if not stage:
         raise HTTPException(404, "stage not found")
+    if body.attempt is None or body.attempt != stage["attempt"]:
+        raise HTTPException(409, f"überholt: Stufe {seq} hat inzwischen neu gefragt — die aktuelle Frage ansehen")
     opts = stage.get("options") or []
     if body.index >= len(opts):
         raise HTTPException(409, "no such option")
     t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
-                    what="answer")
+                    what="answer", expect_attempt=body.attempt)
     decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — gewählt: {opts[body.index]}",
                      task_id=task_id)
     return t
 
 
 @router.post("/{task_id}/stages/{seq}/skip")
-def stage_skip(task_id: int, seq: int):
+def stage_skip(task_id: int, seq: int, request: Request):
+    _user_only(request, "Eine Stufe überspringen")
     return _transition(task_id, tasks_db.skip_stage, seq, what="skip stage")
 
 
@@ -1541,7 +1597,8 @@ def stage_retry(task_id: int, seq: int):
 
 
 @router.post("/{task_id}/autopilot")
-def set_autopilot(task_id: int, body: AutopilotBody):
+def set_autopilot(task_id: int, body: AutopilotBody, request: Request):
+    _user_only(request, "Autopilot umschalten")
     return _transition(task_id, tasks_db.set_autopilot, body.level, what="set autopilot")
 
 
@@ -1553,5 +1610,6 @@ def stop_pipeline(task_id: int):
 
 
 @router.post("/{task_id}/resume")
-def resume_pipeline(task_id: int):
+def resume_pipeline(task_id: int, request: Request):
+    _user_only(request, "Einen gestoppten Task fortsetzen")
     return _transition(task_id, tasks_db.resume_pipeline, what="resume")

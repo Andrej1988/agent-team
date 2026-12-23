@@ -281,3 +281,15 @@ def test_resume_after_a_wait_is_not_a_user_answer():
     for fresh in (False, True):
         text = pipeline.build_resume_prompt({"output": "halb fertig", "questions": []}, note, fresh=fresh)
         assert note in text and "User answer" not in text and "# Stage result" in text
+
+
+def test_answer_passed_on_by_an_agent_is_not_a_user_decision():
+    """The web app marks an answer an agent sent (internal network): the stage
+    must not read it as the user's approval."""
+    from agent_team.tasks import stage_result
+    stage = {"output": "halb fertig", "questions": ["A oder B?"]}
+    relayed = stage_result.AGENT_ANSWER_MARK + "\nnimm B"
+    for fresh in (False, True):
+        text = pipeline.build_resume_prompt(stage, relayed, fresh=fresh)
+        assert "nimm B" in text and "User answer" not in text and "not the user's own decision" in text
+        assert "User answer" in pipeline.build_resume_prompt(stage, "nimm B", fresh=fresh)

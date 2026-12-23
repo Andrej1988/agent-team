@@ -181,6 +181,17 @@ die Uhrzeit um mehr als 12 Stunden verpasst wurde, fragt die Stufe den User.
 
 Fest eingebaut und nicht einstellbar:
 - Freigabe-Rollen (`confirm_roles`, z. B. Deploy) starten nur per Klick.
+  Das prüft die API: Aufrufe aus dem internen Netz (Worker, Chat- und
+  Stufen-Agenten) bekommen dafür 403, ebenso für Antwort-Option wählen, Stufe
+  überspringen, gestoppten Task fortsetzen, Autopilot, Plan/Limits ändern und
+  Task löschen. Eine Freitext-Antwort darf ein Agent weiterreichen; die Stufe
+  bekommt sie als „von einem Agenten weitergereicht“ markiert, sie steht nicht
+  im Entscheidungs-Log, und bei Fragen mit Antwort-Optionen oder an einer
+  Freigabe-Stufe antwortet nur der User selbst.
+- Karten-Knöpfe nennen, was sie meinen: Antworten den Versuch der Frage
+  (`opt:<task>:<stufe>:<versuch>:<nr>`), „Nächste Stufe“ die erwartete Stufe
+  (`next:<task>:<stufe>`). Passt das nicht mehr zum Stand, antwortet die API
+  mit 409 und die Karte gilt als überholt.
   Sie deployen selbst: mit der lokalen `docker compose`-CLI aus dem
   Live-Ordner (Host-Pfad), auch über einen Docker-Proxy. Helfer-Container mit
   gemountetem `docker.sock` lehnt der Proxy ab, Skripte sollen sie nicht nutzen.

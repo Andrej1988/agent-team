@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 import ContainerUsage from '../components/ContainerUsage'
 import TaskStatusBar from '../components/tasks/TaskStatusBar'
-import { CARD_TASK, cardOutdated, mentionedActions, replanHint, taskMovedOn } from '../components/tasks/cards'
+import { CARD_TASK, cardOutdated, mentionedActions, oldButton, replanHint, taskMovedOn } from '../components/tasks/cards'
 import { COMPLEXITY_LABEL } from '../components/tasks/Complexity'
 import { api, type CatalogModel, type Complexity, type ChatChannel, type ChatEvent, type ChatQuestion, type ServiceButton, type ServiceChannel, type Task, type TaskActions } from '../api/client'
 
@@ -516,7 +516,7 @@ export default function Chat() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   // „Eigene Antwort schreiben“ on a stage question: the stage the next message answers.
-  const [own, setOwn] = useState<{ id: number; seq: number; card?: number } | null>(null)
+  const [own, setOwn] = useState<{ id: number; seq: number; attempt: number; card?: number } | null>(null)
   const [text, setText] = useState('')
   const [quote, setQuote] = useState<string | null>(null)
   const [images, setImages] = useState<{ name: string; data: string }[]>([])
@@ -749,11 +749,17 @@ export default function Chat() {
         setTimeout(() => inputRef.current?.focus(), 0)
         return
       }
-      const ow = /^own:(\d+):(\d+)$/.exec(b.data)
+      if (!service && oldButton(b.data)) {
+        // Card from before buttons named their question / stage: it could hit
+        // another one by now, so it does nothing.
+        setError('Diese Karte ist überholt. Der aktuelle Stand steht oben in der Statusleiste.')
+        return
+      }
+      const ow = /^own:(\d+):(\d+):(\d+)$/.exec(b.data)
       if (ow) {
         // My own answer instead of the offered options: the next message
         // goes straight to the stage, not through the lead.
-        setOwn({ id: Number(ow[1]), seq: Number(ow[2]), card: seq })
+        setOwn({ id: Number(ow[1]), seq: Number(ow[2]), attempt: Number(ow[3]), card: seq })
         setTimeout(() => inputRef.current?.focus(), 0)
         return
       }
@@ -818,10 +824,15 @@ export default function Chat() {
       }
       // The recorded tap says what happened, not just what was tapped.
       let done = ''
-      const op = /^opt:(\d+):(\d+):(\d+)$/.exec(b.data)
+      const op = /^opt:(\d+):(\d+):(\d+):(\d+)$/.exec(b.data)
       if (!service && op && info?.project) {
-        await api.lead.option(info.project, Number(op[1]), Number(op[2]), Number(op[3]))
+        await api.lead.option(info.project, Number(op[1]), Number(op[2]), Number(op[3]), Number(op[4]))
         done = 'beantwortet'
+      }
+      const nx = /^next:(\d+):(\d+)$/.exec(b.data)
+      if (!service && nx && info?.project) {
+        await api.lead.next(info.project, Number(nx[1]), Number(nx[2]))
+        done = 'Stufe startet'
       }
       const mg = /^merge:(\d+):(\d+)$/.exec(b.data)
       if (!service && mg && info?.project) {
@@ -901,7 +912,7 @@ export default function Chat() {
           done = `gestartet (${COMPLEXITY_LABEL[sc[2] as Complexity]}), siehe Chat #${sc[1]}`
         }
       }
-      const m = /^(start|park|close|discuss|next|done):(\d+)$/.exec(b.data)
+      const m = /^(start|park|close|discuss|done):(\d+)$/.exec(b.data)
       if (!service && m?.[1] === 'discuss') {
         // Talk it through with the lead first: the card becomes the quote of
         // my next message; nothing is recorded, the card stays open.
@@ -924,9 +935,6 @@ export default function Chat() {
         } else if (m[1] === 'close') {
           await api.lead.close(info.project, Number(m[2]))
           done = `#${m[2]} geschlossen`
-        } else if (m[1] === 'next') {
-          await api.lead.next(info.project, Number(m[2]))
-          done = 'Stufe startet'
         } else {
           await api.lead.park(info.project, Number(m[2]))
           done = `#${m[2]} im Backlog`
@@ -988,7 +996,7 @@ export default function Chat() {
     try {
       if (service) await api.service.command(channel, { text: text.trim() })
       else if (own && info?.project) {
-        await api.lead.answer(info.project, own.id, own.seq, text.trim())
+        await api.lead.answer(info.project, own.id, own.seq, text.trim(), own.attempt)
         await api.service.command(channel, { text: `✍ Antwort an Stufe ${own.seq}:\n${text.trim()}`.slice(0, 2000),
                                              button_seq: own.card })
         setOwn(null)

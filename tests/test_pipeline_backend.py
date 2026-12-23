@@ -1076,4 +1076,5 @@ def test_wait_card_says_when_and_offers_to_go_on(db, monkeypatch):
     cards = mirror.changes(task, stages, {"status": "running", "paused": "", "stages": {
         str(seq): ["running", ""], **{str(s["seq"]): ["pending", ""] for s in stages if s["seq"] != seq}}})
     assert len(cards) == 1 and "wartet bis 15.12. um 22:10" in cards[0]["title"]
-    assert any(a["data"] == f"opt:{tid}:{seq}:0" for a in mirror.available_actions(task, stages))
+    attempt = next(s["attempt"] for s in stages if s["seq"] == seq)
+    assert any(a["data"] == f"opt:{tid}:{seq}:{attempt}:0" for a in mirror.available_actions(task, stages))

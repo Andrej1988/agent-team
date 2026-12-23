@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cardOutdated, mentionedActions, replanHint, taskMovedOn } from './cards.ts'
+import { cardOutdated, mentionedActions, oldButton, replanHint, taskMovedOn } from './cards.ts'
 
 const stopped = { id: 158, status: 'blocked', mode: 'pipeline' }
 const b = (...data) => data.map((d) => ({ data: d }))
@@ -69,4 +69,33 @@ test('closeout and waiting cards end when the task chat is archived or the task 
   assert.match(cardOutdated({ task: { ...done, chat_archived: true }, actions: [] }, b('finish:7', 'goto:7')), /abgeschlossen/)
   assert.equal(cardOutdated({ task: stopped, actions: [] }, b('goto:158')), null)
   assert.match(cardOutdated({ task: { ...stopped, status: 'running' }, actions: [] }, b('goto:158')), /läuft weiter/)
+})
+
+test('a question card is over once the stage asked anew, whatever else it offers', () => {
+  const asking = { id: 480, status: 'awaiting_input', mode: 'pipeline' }
+  // the stage is at attempt 7 now; the card on top is from attempt 5
+  const actions = b('opt:480:13:7:0', 'own:480:13:7', 'skip:480:13', 'stop:480')
+  assert.match(cardOutdated({ task: asking, actions }, b('opt:480:13:5:0', 'opt:480:13:5:1', 'own:480:13:5', 'skip:480:13')), /überholt/)
+  assert.equal(cardOutdated({ task: asking, actions }, b('opt:480:13:7:0', 'own:480:13:7', 'skip:480:13')), null)
+  // a question without options: only "Eigene Antwort"
+  assert.match(cardOutdated({ task: asking, actions }, b('own:480:13:6', 'skip:480:13')), /überholt/)
+})
+
+test('a "next stage" card is over once another stage is next', () => {
+  const waiting = { id: 7, status: 'plan_ready', mode: 'pipeline' }
+  const actions = b('next:7:5', 'skip:7:5', 'replan:7', 'done:7', 'close:7')
+  // replan/done/close are still possible, but the card was about stage 3
+  assert.match(cardOutdated({ task: waiting, actions }, b('next:7:3', 'skip:7:3', 'replan:7', 'done:7', 'close:7')), /überholt/)
+  assert.equal(cardOutdated({ task: waiting, actions }, b('next:7:5', 'replan:7', 'done:7', 'close:7')), null)
+})
+
+test('cards from before buttons named their question or stage are over', () => {
+  for (const d of ['opt:480:13:0', 'own:480:13', 'next:516']) assert.equal(oldButton(d), true, d)
+  for (const d of ['opt:480:13:7:0', 'own:480:13:7', 'next:516:3', 'next:516:0', 'skip:480:13', 'retry:5:1', 'start:5'])
+    assert.equal(oldButton(d), false, d)
+  const asking = { id: 480, status: 'awaiting_input', mode: 'pipeline' }
+  const now = b('opt:480:13:7:0', 'own:480:13:7', 'skip:480:13', 'stop:480')
+  assert.match(cardOutdated({ task: asking, actions: now }, b('opt:480:13:0', 'own:480:13', 'skip:480:13')), /überholt/)
+  const waiting = { id: 516, status: 'plan_ready', mode: 'pipeline' }
+  assert.match(cardOutdated({ task: waiting, actions: b('next:516:3', 'done:516', 'close:516') }, b('next:516', 'done:516', 'close:516')), /überholt/)
 })

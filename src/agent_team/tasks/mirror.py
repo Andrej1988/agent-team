@@ -323,7 +323,10 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
     """Everything the user can do with the task right now, most useful first.
     The one list behind the cards, the task chat's status bar and the lead's
     offers, so none of them shows a way out the backend refuses or misses one
-    it allows. ``data`` is what a tap sends (Chat.tsx pressButton)."""
+    it allows. ``data`` is what a tap sends (Chat.tsx pressButton). Buttons
+    that mean "this question" / "this next stage" carry which one — opt and
+    own the stage's attempt (a new one with every question), next the pending
+    stage (0 = none) — so the same button on an older card is refused."""
     tid, status = task["id"], task["status"]
     if status == "refining":
         return []
@@ -348,11 +351,11 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
               _action("Neu planen mit Hinweis", f"replannote:{tid}")]
     asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
     if asking is not None and status in ("awaiting_input", "plan_ready"):
-        seq = asking["seq"]
-        out = [_action(f"{i + 1}. {o}" if len(o) <= 56 else f"{i + 1}. {o[:54]}…", f"opt:{tid}:{seq}:{i}", "primary")
+        seq, att = asking["seq"], int(asking.get("attempt") or 0)
+        out = [_action(f"{i + 1}. {o}" if len(o) <= 56 else f"{i + 1}. {o[:54]}…", f"opt:{tid}:{seq}:{att}:{i}", "primary")
                for i, o in enumerate(str(x) for x in (asking.get("options") or [])[:4])]
         # My own answer instead of one of the offered options: straight to the stage.
-        out.append(_action("Eigene Antwort schreiben", f"own:{tid}:{seq}", "primary" if not out else "secondary"))
+        out.append(_action("Eigene Antwort schreiben", f"own:{tid}:{seq}:{att}", "primary" if not out else "secondary"))
         if asking["role"] not in agent_roles.GATE_ROLES:
             out.append(_action(f"Stufe {seq} überspringen", f"skip:{tid}:{seq}"))
         return out + [_action("Task stoppen", f"stop:{tid}", "danger", "Task stoppen?")]
@@ -368,12 +371,13 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
     if status == "plan_ready":
         out = []
         paused = task.get("paused_reason") or ""
+        go = f"next:{tid}:{nxt['seq'] if nxt else 0}"
         if not paused:
             confirm = nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES
             label = f"{_role_label(nxt['role'])} freigeben" if confirm else "Nächste Stufe starten" if nxt else "Weiter"
-            out.append(_action(label, f"next:{tid}", "primary"))
+            out.append(_action(label, go, "primary"))
         elif paused.startswith("Budget"):
-            out.append(_action("Trotzdem jetzt weiter", f"next:{tid}", "primary"))
+            out.append(_action("Trotzdem jetzt weiter", go, "primary"))
         if nxt is not None and nxt["role"] not in agent_roles.GATE_ROLES:
             out.append(_action(f"Stufe {nxt['seq']} überspringen", f"skip:{tid}:{nxt['seq']}"))
         return out + replan + ending

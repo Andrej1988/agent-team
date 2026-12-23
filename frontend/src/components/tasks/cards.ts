@@ -26,6 +26,16 @@ export function taskMovedOn(t: CardTask): string | null {
   return taskFinished(t) ?? (t.mode === 'pipeline' ? `#${t.id} läuft bereits` : null)
 }
 
+// Buttons from before they named what they mean: an answer without the
+// question's attempt (opt:<task>:<seq>:<i>, own:<task>:<seq>) and "next"
+// without the stage (next:<task>). They could hit another question or stage
+// by now, so they count as over and a tap sends nothing.
+const OLD_BUTTON = /^(?:opt:\d+:\d+:\d+|own:\d+:\d+|next:\d+)$/
+export const oldButton = (data: string): boolean => OLD_BUTTON.test(data)
+// The buttons a question / "next stage" card is about. Such a card is over
+// once none of them is possible, whatever its general buttons (close, re-plan) say.
+const STEP_BUTTON = /^(?:opt|own|next):/
+
 // A card is over when none of its buttons is possible any more. A stopped
 // task is a pipeline task too — its way-out buttons have to stay.
 export function cardOutdated(r: { task: CardTask; actions: CardButton[] }, buttons: CardButton[]): string | null {
@@ -38,7 +48,9 @@ export function cardOutdated(r: { task: CardTask; actions: CardButton[] }, butto
     return null
   }
   const now = new Set(r.actions.map((a) => a.data))
-  if (buttons.filter((b) => CARD_TASK.test(b.data)).some((b) => now.has(b.data))) return null
+  const own = buttons.filter((b) => CARD_TASK.test(b.data))
+  const step = own.filter((b) => STEP_BUTTON.test(b.data))
+  if ((step.length ? step : own).some((b) => now.has(b.data))) return null
   return taskFinished(r.task) ?? 'überholt, aktueller Stand steht oben'
 }
 

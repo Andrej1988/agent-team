@@ -56,7 +56,7 @@ def test_changes_describe_the_pipeline():
     out = mirror.changes(task, stages, old)
     assert out[0]["title"].startswith("✓ Stufe 1") and out[0]["text"] == "fertig gebaut"
     assert out[1]["title"].startswith("🔐 Freigabe nötig: Stufe 2")  # integration-ops = confirm role
-    assert out[1]["buttons"][0][0]["data"] == "next:7"
+    assert out[1]["buttons"][0][0]["data"] == "next:7:2"   # names the stage it releases
     assert mirror.changes(task, stages, mirror.snapshot(task, stages)) == []
 
 
@@ -96,7 +96,7 @@ def test_confirm_role_card_says_deploy(lead_project):
     old = {"status": "running", "paused": "", "stages": {"1": ["running", ""], "2": ["pending", ""]}}
     card = mirror.changes(task, stages, old)[-1]
     assert card["title"].startswith("🔐 Freigabe nötig: Stufe 2") and "Live-System" in card["title"]
-    assert card["buttons"][0][0]["data"] == "next:8"
+    assert card["buttons"][0][0]["data"] == "next:8:2"
 
 
 def test_channel_summary_shows_task_working(lead_project):
@@ -118,9 +118,9 @@ def test_question_with_options_becomes_buttons_and_answers(lead_project, monkeyp
     assert res.options == ["Stufe darf sie selbst ausführen", "Ich mache es selbst"]
     task = {"id": 9, "status": "awaiting_input", "paused_reason": None}
     stages = [{"seq": 4, "role": "test-engineer", "status": "awaiting_input", "questions": res.questions,
-               "options": res.options}]
+               "options": res.options, "attempt": 3}]
     card = mirror.changes(task, stages, {"status": "running", "paused": "", "stages": {"4": ["running", ""]}})[0]
-    assert [r[0]["data"] for r in card["buttons"]][:2] == ["opt:9:4:0", "opt:9:4:1"]
+    assert [r[0]["data"] for r in card["buttons"]][:2] == ["opt:9:4:3:0", "opt:9:4:3:1"]   # with the question's attempt
     assert "1. Stufe darf sie selbst ausführen" in card["text"]
 
 
@@ -228,23 +228,26 @@ def test_every_stuck_or_waiting_state_has_a_way_out(lead_project):
     review = {"seq": 2, "role": "reviewer", "status": "done", "verdict": "fail"}
     # approval of a live stage: not the only answer any more
     a = mirror.available_actions(_task("plan_ready"), [impl, deploy])
-    assert a[0]["data"] == "next:5" and a[0]["label"].endswith("freigeben") and a[0]["kind"] == "primary"
+    assert a[0]["data"] == "next:5:2" and a[0]["label"].endswith("freigeben") and a[0]["kind"] == "primary"
     assert {"skip:5:2", "replan:5", "replannote:5", "done:5", "close:5"} <= set(_data(a))
     # a reviewer's fail at the stop can be rerun, a gate stage never skipped
     a = _data(mirror.available_actions(_task("blocked"), [impl, review]))
     assert a[0] == "retry:5:2" and not any(d.startswith("skip:") for d in a)
     # question: answers plus leaving it
-    q = {"seq": 2, "role": "data-engineer", "status": "awaiting_input", "options": ["A", "B"]}
+    q = {"seq": 2, "role": "data-engineer", "status": "awaiting_input", "options": ["A", "B"], "attempt": 1}
     a = mirror.available_actions(_task("awaiting_input"), [impl, q])
-    assert _data(a) == ["opt:5:2:0", "opt:5:2:1", "own:5:2", "skip:5:2", "stop:5"] and a[-1]["confirm"]
+    assert _data(a) == ["opt:5:2:1:0", "opt:5:2:1:1", "own:5:2:1", "skip:5:2", "stop:5"] and a[-1]["confirm"]
     # stopped by the user with stages left
     assert "resume:5" in _data(mirror.available_actions(_task("blocked"), [impl, deploy]))
     # running: only stopping, and it asks first
     a = mirror.available_actions(_task("running"), [impl])
     assert _data(a) == ["stop:5"] and a[0]["confirm"]
     # budget pause: may go on by hand; a time wait may not
-    assert "next:5" in _data(mirror.available_actions(_task("plan_ready", paused_reason="Budget: Tag"), [impl, deploy]))
-    assert "next:5" not in _data(mirror.available_actions(_task("plan_ready", paused_reason="Wartet bis 2026"), [impl, deploy]))
+    assert "next:5:2" in _data(mirror.available_actions(_task("plan_ready", paused_reason="Budget: Tag"), [impl, deploy]))
+    assert not any(d.startswith("next:") for d in _data(
+        mirror.available_actions(_task("plan_ready", paused_reason="Wartet bis 2026"), [impl, deploy])))
+    # nothing pending: "Weiter" (finish / re-plan) names stage 0
+    assert mirror.available_actions(_task("plan_ready"), [impl])[0]["data"] == "next:5:0"
     assert mirror.available_actions(_task("closed"), [])[0]["data"] == "restore:5"
 
 
@@ -312,25 +315,25 @@ def test_old_failed_stage_that_later_stages_passed_does_not_block(lead_project):
               {"seq": 6, "role": "reviewer", "status": "done", "verdict": "pass"},
               {"seq": 7, "role": "release-manager", "status": "pending"}]
     assert tasks_db.blocking_stage(stages) is None
-    assert "next:5" in _data(mirror.available_actions(_task("plan_ready"), stages))
+    assert "next:5:7" in _data(mirror.available_actions(_task("plan_ready"), stages))
     # still failed with nothing after it: retry or skip it, no "next" that the backend refuses
     stuck = [{"seq": 1, "role": "implementation-engineer", "status": "failed"},
              {"seq": 2, "role": "reviewer", "status": "pending"}]
     assert tasks_db.blocking_stage(stuck)["seq"] == 1
     acts = _data(mirror.available_actions(_task("plan_ready"), stuck))
-    assert "next:5" not in acts and "retry:5:1" in acts
+    assert not any(d.startswith("next:") for d in acts) and "retry:5:1" in acts
 
 
 def test_stage_question_offers_an_own_answer(lead_project):
     """Options are suggestions: the user can always write their own answer,
     which goes straight to the stage."""
     asking = [{"seq": 1, "role": "data-engineer", "status": "awaiting_input",
-               "options": ["Folien nur suchbar", "je Rolle", "entfernen"]}]
+               "options": ["Folien nur suchbar", "je Rolle", "entfernen"], "attempt": 2}]
     acts = mirror.available_actions(_task("awaiting_input"), asking)
-    assert "own:5:1" in _data(acts) and "opt:5:1:0" in _data(acts)
-    plain = [{"seq": 2, "role": "data-engineer", "status": "awaiting_input", "options": []}]
+    assert "own:5:1:2" in _data(acts) and "opt:5:1:2:0" in _data(acts)
+    plain = [{"seq": 2, "role": "data-engineer", "status": "awaiting_input", "options": [], "attempt": 1}]
     acts = mirror.available_actions(_task("awaiting_input"), plain)
-    assert acts[0]["data"] == "own:5:2" and acts[0]["kind"] == "primary"
+    assert acts[0]["data"] == "own:5:2:1" and acts[0]["kind"] == "primary"
 
 
 def test_replan_with_note_puts_the_hint_into_the_task(lead_project, monkeypatch):

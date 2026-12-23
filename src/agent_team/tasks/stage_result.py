@@ -32,6 +32,9 @@ VERDICTS = ("pass", "fail", "needs_input", "blocked", "wait")
 # First words of the message a parked stage resumes with (verdict ``wait``):
 # the worker must not present it as an answer of the user.
 WAIT_OVER_MARK = "[Automatic: the wait time you asked for is over]"
+# First words of an answer an agent sent (task chat, internal network): the
+# worker must not present it as the user's own decision.
+AGENT_ANSWER_MARK = "[Answer passed on by an agent, not typed or tapped by the user]"
 
 UNPARSEABLE_QUESTION = (
     "The stage did not end with a parseable `# Stage result` JSON block. "

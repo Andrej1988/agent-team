@@ -195,13 +195,16 @@ export const api = {
       send<{ deleted: number; already?: number }>(`/p/${project}/api/watchdog/dismiss/${key}`, 'POST'),
     merge: (project: string, id: number, into: number) =>
       send<Task>(`/p/${project}/api/tasks/${id}/merge`, 'POST', { into }),
-    answer: (project: string, id: number, seq: number, text: string) =>
-      send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/answer`, 'POST', { text }),
-    option: (project: string, id: number, seq: number, index: number) =>
-      send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/answer-option`, 'POST', { index }),
+    // attempt: the question the card showed; the server refuses (409) once the stage asked anew.
+    answer: (project: string, id: number, seq: number, text: string, attempt?: number) =>
+      send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/answer`, 'POST', { text, attempt }),
+    option: (project: string, id: number, seq: number, attempt: number, index: number) =>
+      send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/answer-option`, 'POST', { index, attempt }),
     remove: (project: string, id: number) => send<void>(`/p/${project}/api/tasks/${id}`, 'DELETE'),
     done: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/done`, 'POST'),
-    next: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/stages/next`, 'POST'),
+    // seq: the pending stage the button was about (0 = none); 409 if another one is next by now.
+    next: (project: string, id: number, seq: number) =>
+      send<Task>(`/p/${project}/api/tasks/${id}/stages/next`, 'POST', { seq }),
     retry: (project: string, id: number, seq: number) =>
       send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/retry`, 'POST'),
     apply: (project: string, id: number) => send<{ requested: boolean }>(`/p/${project}/api/tasks/${id}/apply`, 'POST'),
@@ -269,7 +272,7 @@ export const api = {
     plan: (id: number) => send<Task>(`${P()}/api/tasks/${id}/plan`, 'POST'),
     updatePlan: (id: number, body: PlanUpdateBody) =>
       send<Task>(`${P()}/api/tasks/${id}/plan`, 'PUT', body),
-    nextStage: (id: number) => send<Task>(`${P()}/api/tasks/${id}/stages/next`, 'POST'),
+    nextStage: (id: number, seq: number) => send<Task>(`${P()}/api/tasks/${id}/stages/next`, 'POST', { seq }),
     answerStage: (id: number, seq: number, text: string) =>
       send<Task>(`${P()}/api/tasks/${id}/stages/${seq}/answer`, 'POST', { text }),
     skipStage: (id: number, seq: number) =>

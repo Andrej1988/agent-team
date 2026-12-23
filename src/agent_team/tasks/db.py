@@ -88,6 +88,10 @@ class TransitionError(Exception):
     (mapped to HTTP 409 by the router). Plain ``None`` returns stay the
     convention for 'not found / wrong status'."""
 
+
+class UserOnlyError(TransitionError):
+    """Refused because only the user's own click may do it (HTTP 403)."""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1415,16 +1419,28 @@ def blocking_stage(stages: list[dict]) -> Optional[dict]:
     return None
 
 
-def request_next_stage(task_id: int) -> Optional[dict]:
+def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bool = False) -> Optional[dict]:
     """Start the first pending stage. Refuses while a stage is failed or
     awaiting input (retry / answer / skip it first). With nothing pending the
-    finish rule decides between done and a re-plan."""
+    finish rule decides between done and a re-plan.
+
+    ``expect_seq``: the stage the caller's button was about (0 = "nothing
+    pending, finish") — an older card must not start a later stage.
+    ``agent``: not the user's click, so never a release stage (confirm role)."""
     now = _now()
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] != "plan_ready":
             return None
         stages = _stage_rows(cx, task_id)
+        first = next((s for s in stages if s["status"] == "pending"), None)
+        if expect_seq is not None and expect_seq != (first["seq"] if first else 0):
+            raise TransitionError(
+                f"überholt: als Nächstes ist {'Stufe %d' % first['seq'] if first else 'keine Stufe mehr'} dran, "
+                f"nicht Stufe {expect_seq} — den aktuellen Stand ansehen"
+            )
+        if agent and first is not None and first["role"] in agent_roles.CONFIRM_ROLES:
+            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User per Klick frei")
         s = blocking_stage(stages)
         if s is not None:
             raise TransitionError(
@@ -1446,10 +1462,13 @@ def request_next_stage(task_id: int) -> Optional[dict]:
     return get_task(task_id)
 
 
-def answer_stage(task_id: int, seq: int, text: str) -> Optional[dict]:
+def answer_stage(task_id: int, seq: int, text: str, expect_attempt: Optional[int] = None) -> Optional[dict]:
     """Answer a stage's questions; the stage resumes (attempt+1) with the
     answer in pending_answer. Also valid from plan_ready so a task restored
-    from backlog / reopened with an awaiting stage is not stranded."""
+    from backlog / reopened with an awaiting stage is not stranded.
+    ``expect_attempt``: the attempt whose question the caller's button was
+    about — every new question is a new attempt, so an older card of the
+    same stage must not answer it."""
     now = _now()
     text = (text or "").strip()
     if not text:
@@ -1461,6 +1480,8 @@ def answer_stage(task_id: int, seq: int, text: str) -> Optional[dict]:
         stage = _stage_row(cx, task_id, seq)
         if not stage or stage["status"] != "awaiting_input":
             return None
+        if expect_attempt is not None and expect_attempt != stage["attempt"]:
+            raise TransitionError(f"überholt: Stufe {seq} hat inzwischen neu gefragt — die aktuelle Frage ansehen")
         if any(s["status"] == "running" for s in _stage_rows(cx, task_id)):
             raise TransitionError("another stage is running")
         _start_stage(cx, task_id, stage, now, pending_answer=text)

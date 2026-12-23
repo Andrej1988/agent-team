@@ -328,7 +328,10 @@ export default function PipelinePanel({
           await api.tasks.updatePlan(task.id, planBody())
           setDirty(false)
         }
-        return api.tasks.nextStage(task.id)
+        // The server wants the stage we mean (0 = none pending): read it fresh,
+        // saving the plan may have renumbered the pending ones.
+        const first = (await api.tasks.stages(task.id)).find((s) => s.status === 'pending')
+        return api.tasks.nextStage(task.id, first?.seq ?? 0)
       },
       (t) => {
         if (t.last_busy_kind?.startsWith('stage_')) onOpenStream(t.last_busy_kind)
