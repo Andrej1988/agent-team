@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation, useParams, useSearchParams } from 'react-router-dom'
-import { Bell, Lightbulb, Settings as SettingsIcon } from 'lucide-react'
+import { Bell, Lightbulb, LogOut, Settings as SettingsIcon } from 'lucide-react'
 import { api, setProject, type ProjectInfo, CHANGED_EVENT } from './api/client'
 import { Pill, PillRow } from './components/nav/Pills'
 import { HeaderBudget } from './components/Budget'
@@ -62,9 +62,11 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectInfo[]>([])
   const [inboxCount, setInboxCount] = useState(0)
   const [chatUnread, setChatUnread] = useState(0)
+  const [logoutUrl, setLogoutUrl] = useState<string | null>(null)
 
   useEffect(() => {
     api.projects().then(setProjects, () => setProjects([]))
+    api.me().then((m) => setLogoutUrl(m.logout), () => {})
   }, [])
   useEffect(() => {
     const load = () => {
@@ -116,6 +118,12 @@ export default function App() {
             <NavLink to="/settings" className={iconCls} title="Einstellungen" aria-label="Einstellungen">
               <SettingsIcon size={17} />
             </NavLink>
+            {logoutUrl && (
+              // Plain link: the login in front of the app answers it, not the router.
+              <a href={logoutUrl} className={iconCls({ isActive: false })} title="Abmelden" aria-label="Abmelden">
+                <LogOut size={17} />
+              </a>
+            )}
           </div>
         </div>
         <DeployBanner />

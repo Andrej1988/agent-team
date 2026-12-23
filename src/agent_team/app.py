@@ -328,7 +328,10 @@ def healthz() -> PlainTextResponse:
 
 @app.get("/api/me")
 def me(request: Request) -> JSONResponse:
-    return JSONResponse({"user": request.state.user})
+    # Signing out is the job of the login in front of the app; without one
+    # (local setup) there is nothing to sign out of and no button.
+    logout = "/cdn-cgi/access/logout" if _jwks is not None and not LOCAL else None
+    return JSONResponse({"user": request.state.user, "logout": logout})
 
 
 @app.get("/api/version")

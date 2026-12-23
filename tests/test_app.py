@@ -120,6 +120,19 @@ def test_inbox_lists_tasks_waiting_for_me(monkeypatch, demo_project):
     assert inbox.check_and_notify() == []                       # announced once
 
 
+def test_me_offers_logout_only_behind_access(monkeypatch):
+    import agent_team.app as mod
+    monkeypatch.setattr(mod, "access_identity", lambda r: "me")
+    from fastapi.testclient import TestClient
+    c = TestClient(mod.app)
+    monkeypatch.setattr(mod, "_jwks", object())
+    assert c.get("/api/me").json() == {"user": "me", "logout": "/cdn-cgi/access/logout"}
+    monkeypatch.setattr(mod, "LOCAL", True)
+    monkeypatch.setattr(mod, "_loopback", lambda r: True)
+    local = TestClient(mod.app, base_url="http://localhost:8700")
+    assert local.get("/api/me").json() == {"user": "local", "logout": None}
+
+
 def test_version_endpoint_hashes_index(monkeypatch, tmp_path):
     import agent_team.app as mod
     monkeypatch.setattr(mod, "_jwks", object())

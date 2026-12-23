@@ -155,7 +155,7 @@ def test_local_mode_refuses_other_pages_and_foreign_hosts(monkeypatch):
         assert c.post(path, json={}, headers=rebound).status_code == 403
         assert c.get("/p/demo/api/tasks", headers=rebound).status_code == 403
     c = TestClient(mod.app, client=("127.0.0.1", 4000), base_url="http://localhost:8700")
-    assert c.get("/api/me").json() == {"user": "local"}
+    assert c.get("/api/me").json() == {"user": "local", "logout": None}
 
 
 # ---- WebSocket -------------------------------------------------------------------

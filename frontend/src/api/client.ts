@@ -113,7 +113,7 @@ async function send<T>(path: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 // ---------------------------------------------------------------------------
 
 export const api = {
-  me: () => get<{ user: string }>('/api/me'),
+  me: () => get<{ user: string; logout: string | null }>('/api/me'),
   deploy: {
     status: () => get<DeployStatus>('/api/deploy'),
     start: (commit: string, wait = true) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit, wait }),
