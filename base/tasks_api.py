@@ -96,6 +96,7 @@ def update_task(task_id: int, **fields) -> dict:
 
 
 def delete_task(task_id: int) -> None:
+    """Refused for agents (403): deleting a task is the user's click."""
     _request("DELETE", f"/api/tasks/{task_id}")
 
 
@@ -207,7 +208,8 @@ def set_stage_session(
 
 
 def retry_stage(task_id: int, seq: int) -> dict:
-    """Run a failed stage again (same as the user's „erneut versuchen“)."""
+    """Run a failed stage again. For agents only on a task that is `failed`
+    or `limit_reached` (403 otherwise: stopped by the user, verdict `blocked`)."""
     return _request("POST", f"/api/tasks/{task_id}/stages/{seq}/retry")
 
 

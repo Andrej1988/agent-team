@@ -1441,6 +1441,10 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
             )
         if agent and first is not None and first["role"] in agent_roles.CONFIRM_ROLES:
             raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User per Klick frei")
+        if agent and (task.get("paused_reason") or ""):
+            # Parked by the budget or a wait period: going on anyway is the
+            # user's button („Trotzdem jetzt weiter“).
+            raise UserOnlyError(f"pausiert ({task['paused_reason']}) — trotzdem weiter geht nur per Klick des Users")
         s = blocking_stage(stages)
         if s is not None:
             raise TransitionError(
@@ -1537,9 +1541,13 @@ def stage_retryable(task_status: str, stage: dict, stages: list[dict]) -> bool:
             and last is not None and last["seq"] == stage["seq"])
 
 
-def retry_stage(task_id: int, seq: int) -> Optional[dict]:
+def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
     """Re-run a stage the user may retry (see stage_retryable). Fresh attempt;
-    the worker may resume the stored session."""
+    the worker may resume the stored session.
+
+    ``agent``: not the user's click. Only what the worker's auto-retry needs
+    (task ``failed`` / ``limit_reached``: login error, usage limit) — a task
+    the user stopped or a stage that reported `blocked` waits for the user."""
     now = _now()
     with _tx() as cx:
         task = _task_row(cx, task_id)
@@ -1549,6 +1557,8 @@ def retry_stage(task_id: int, seq: int) -> Optional[dict]:
         stages = _stage_rows(cx, task_id)
         if not stage or not stage_retryable(task["status"], stage, stages):
             return None
+        if agent and task["status"] not in ("failed", "limit_reached"):
+            raise UserOnlyError(f"Stufe {seq} erneut versuchen: im Status '{task['status']}' nur per Klick des Users")
         if any(s["status"] == "running" for s in stages):
             raise TransitionError("another stage is running")
         _start_stage(cx, task_id, stage, now)

@@ -160,13 +160,18 @@ def test_agent_answer_is_marked_and_no_user_decision(api):
     answer = db.get_stage(tid, 1)["pending_answer"]
     assert answer.startswith(stage_result.AGENT_ANSWER_MARK) and answer.endswith("nimm B")
     assert "Entscheidung des Users" not in answer
-    assert _decisions() == []                      # not in the user's decision log
+    # the trail says who answered; lead and scouts do not get it as a decision
+    control = projects.current().control_dir
+    row, = decisions.recent(control)
+    assert row["text"] == f"#{tid} Stufe 1 — Antwort über Agent: nimm B" and row["by"] == "agent"
+    assert "nimm B" not in decisions.prompt_section(control)
     # (how the worker words it for the stage: tests/worker/test_pipeline.py)
     # the user's own text stays the user's answer
     _finish_running(tid, _result("needs_input", questions=["Und jetzt?"]))
     assert user.post(_url(tid, "/stages/1/answer"), json={"text": "weiter"}).status_code == 200
     assert db.get_stage(tid, 1)["pending_answer"] == "weiter"
-    assert _decisions() == [f"#{tid} Stufe 1 — Antwort: weiter"]
+    assert _decisions()[1:] == [f"#{tid} Stufe 1 — Antwort: weiter"]
+    assert "Antwort: weiter" in decisions.prompt_section(control)
 
 
 def test_agent_cannot_answer_where_options_are_offered(api):
@@ -189,6 +194,48 @@ def test_agent_cannot_answer_a_release_stage(api):
     assert db.get_stage(tid, seq)["status"] == "awaiting_input"
     assert agent.post(_url(tid, f"/stages/{seq}/answer"), json={"text": "ja"}).status_code == 403
     assert user.post(_url(tid, f"/stages/{seq}/answer"), json={"text": "ja"}).status_code == 200
+
+
+def test_agent_cannot_retry_what_the_user_stopped(api):
+    """/retry is no way around /resume or the release click."""
+    user, agent = api
+    tid, seq = _before_release()
+    db.request_next_stage(tid)                     # the user's click
+    assert db.stop_pipeline(tid)["status"] == "blocked"
+    assert db.get_stage(tid, seq)["status"] == "failed"
+    assert agent.post(_url(tid, "/resume")).status_code == 403
+    r = agent.post(_url(tid, f"/stages/{seq}/retry"))
+    assert r.status_code == 403 and "nur per Klick" in r.json()["detail"]
+    assert db.get_stage(tid, seq)["status"] == "failed" and db.get_task(tid)["status"] == "blocked"
+    r = user.post(_url(tid, f"/stages/{seq}/retry"))
+    assert r.status_code == 200 and db.get_stage(tid, seq)["status"] == "running"
+
+
+def test_agent_cannot_retry_a_stage_that_reported_blocked(api):
+    user, agent = api
+    tid, seq = _before_release()
+    db.request_next_stage(tid)                     # the user's click
+    _finish_running(tid, _result("blocked"))
+    assert db.stage_retryable(db.get_task(tid)["status"], db.get_stage(tid, seq), db.list_stages(tid))
+    assert agent.post(_url(tid, f"/stages/{seq}/retry")).status_code == 403
+    assert db.get_stage(tid, seq)["status"] == "done"
+    assert user.post(_url(tid, f"/stages/{seq}/retry")).status_code == 200
+    assert db.get_stage(tid, seq)["status"] == "running"
+
+
+def test_agent_does_not_go_on_past_a_budget_pause(api):
+    """„Trotzdem jetzt weiter“ is the user's button."""
+    user, agent = api
+    tid = _pipeline(["implementation-engineer", "test-engineer"])
+    with db._tx() as cx:
+        db._set_paused(cx, tid, "Budget: Tageslimit erreicht")
+    go = mirror.available_actions(db.get_task(tid), db.list_stages(tid))[0]
+    assert go["label"] == "Trotzdem jetzt weiter" and go["data"] == f"next:{tid}:1"
+    r = agent.post(_url(tid, "/stages/next"), json={"seq": 1})
+    assert r.status_code == 403 and "pausiert" in r.json()["detail"]
+    assert db.get_task(tid)["paused_reason"] and db.get_stage(tid, 1)["status"] == "pending"
+    assert user.post(_url(tid, "/stages/next"), json={"seq": 1}).json()["status"] == "running"
+    assert not db.get_task(tid)["paused_reason"]
 
 
 # ---- what the worker and the lead need stays open ---------------------------

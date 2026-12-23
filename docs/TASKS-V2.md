@@ -184,9 +184,15 @@ Fest eingebaut und nicht einstellbar:
   Das prüft die API: Aufrufe aus dem internen Netz (Worker, Chat- und
   Stufen-Agenten) bekommen dafür 403, ebenso für Antwort-Option wählen, Stufe
   überspringen, gestoppten Task fortsetzen, Autopilot, Plan/Limits ändern und
-  Task löschen. Eine Freitext-Antwort darf ein Agent weiterreichen; die Stufe
-  bekommt sie als „von einem Agenten weitergereicht“ markiert, sie steht nicht
-  im Entscheidungs-Log, und bei Fragen mit Antwort-Optionen oder an einer
+  Task löschen. Eine Stufe erneut versuchen dürfen sie nur an einem Task im
+  Status `failed` oder `limit_reached` (das braucht der Worker nach
+  Anmeldefehler und Nutzungslimit), nicht nach einem Stopp des Users oder
+  einem Urteil `blocked`. Einen pausierten Task (Budget, Wartezeit) setzen sie
+  nicht per `/stages/next` fort. Eine Freitext-Antwort darf ein Agent
+  weiterreichen; die Stufe bekommt sie als „von einem Agenten weitergereicht“
+  markiert. Im Entscheidungs-Log steht sie als „Antwort über Agent“ (`by:
+  agent`) nur zur Nachprüfung, Lead und Scouts bekommen sie nicht als
+  Entscheidung des Users. Bei Fragen mit Antwort-Optionen oder an einer
   Freigabe-Stufe antwortet nur der User selbst.
 - Karten-Knöpfe nennen, was sie meinen: Antworten den Versuch der Frage
   (`opt:<task>:<stufe>:<versuch>:<nr>`), „Nächste Stufe“ die erwartete Stufe

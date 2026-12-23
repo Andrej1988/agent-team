@@ -1538,7 +1538,8 @@ def stage_answer(task_id: int, seq: int, body: AnswerBody, request: Request):
 
     An agent (task chat: "the user tells you the answer") may pass a free-text
     answer on, but that is not the user's click: the stage gets it marked as
-    such and it stays out of the decision log. Where the stage offered options
+    such, and the decision log keeps it as an agent's line that no prompt
+    shows as the user's decision. Where the stage offered options
     or is a release stage (confirm role), only the user answers."""
     if not _is_agent(request):
         t = _transition(task_id, tasks_db.answer_stage, seq, body.text, what="answer", expect_attempt=body.attempt)
@@ -1552,8 +1553,12 @@ def stage_answer(task_id: int, seq: int, body: AnswerBody, request: Request):
         raise HTTPException(403, "Diese Frage beantwortet nur der User selbst in der App (Antwort antippen oder "
                                  "„Eigene Antwort schreiben“) — sag ihm das")
     # The attempt read above: a question asked in between is not answered.
-    return _transition(task_id, tasks_db.answer_stage, seq, f"{stage_result.AGENT_ANSWER_MARK}\n{body.text}",
-                       what="answer", expect_attempt=stage["attempt"] if body.attempt is None else body.attempt)
+    t = _transition(task_id, tasks_db.answer_stage, seq, f"{stage_result.AGENT_ANSWER_MARK}\n{body.text}",
+                    what="answer", expect_attempt=stage["attempt"] if body.attempt is None else body.attempt)
+    # The trail of who answered what — kept out of the agents' prompts (by="agent").
+    decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — Antwort über Agent: {body.text}",
+                     task_id=task_id, by="agent")
+    return t
 
 
 class OptionBody(BaseModel):
@@ -1590,8 +1595,11 @@ def stage_skip(task_id: int, seq: int, request: Request):
 
 
 @router.post("/{task_id}/stages/{seq}/retry")
-def stage_retry(task_id: int, seq: int):
-    t = _transition(task_id, tasks_db.retry_stage, seq, what="retry stage")
+def stage_retry(task_id: int, seq: int, request: Request):
+    """Run a halted stage again. Agents (the worker's auto-retry) only on a
+    task that failed or hit the usage limit — not one the user stopped, not a
+    stage that reported `blocked` (403)."""
+    t = _transition(task_id, tasks_db.retry_stage, seq, what="retry stage", agent=_is_agent(request))
     _truncate_stream(task_id, f"stage_{seq}")
     return t
 

@@ -5,6 +5,8 @@ deploy, answer option) and every answer to a stage question lands as one
 line in ``<project data>/control/decisions.jsonl``. The lead's daily run and
 every scout get the recent ones in their prompt ("respect them": don't
 re-propose what was parked or deleted, follow the user's answers).
+An answer an agent passed on to a stage is kept too, marked ``by: "agent"``
+— a trail only, it never reaches a prompt.
 The web app and agent-team-chat write (both mount the data dir), the
 project's worker reads it as ``/control/decisions.jsonl``.
 """
@@ -41,7 +43,9 @@ def recent(control_dir: Path, n: int = 60) -> list[dict]:
 
 
 def prompt_section(control_dir: Path, n: int = 60) -> str:
-    rows = recent(control_dir, n)
+    # Lines an agent caused (by="agent": an answer it passed on) are a trail
+    # for looking back, not the user's decisions.
+    rows = [r for r in recent(control_dir, n) if r.get("by") != "agent"]
     body = "\n".join(f"- {r['ts']}: {r['text']}" for r in rows) or "(none yet)"
     return f"""
 ## The user's recent decisions — respect them

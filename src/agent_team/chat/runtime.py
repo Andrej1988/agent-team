@@ -369,8 +369,10 @@ explain and steer for the user:
                   options or is a release stage: there the user answers on the
                   card (tap an option or „Eigene Antwort schreiben“) — tell them.
   Not yours, the routes refuse agents: releasing a deploy/live stage, picking
-  an answer option, skipping a stage, resuming a stopped task, autopilot, plan
-  and limits, deleting a task. Offer the button (POST {api}/{id}/offer) instead.
+  an answer option, skipping a stage, resuming a stopped task, retrying a
+  stage of a stopped task or one that reported blocked, going on past a
+  budget/wait pause, autopilot, plan and limits, deleting a task. Offer the
+  button (POST {api}/{id}/offer) instead.
   re-plan with the user's wishes (they wrote them here, or tapped „Neu planen
   mit Hinweis“): append them to the task — PATCH {api}/{id} with the existing
   details plus a section "Hinweis zum Neuplanen: …" (the planner reads the
