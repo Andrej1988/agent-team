@@ -67,6 +67,7 @@ services:
       AT_INTERNAL_NET: 172.30.0.0/24          # Subnetz von "internal"
       AT_CHAT_URL: http://chat:8001
       AT_CHAT_TOKEN: ${AT_CHAT_TOKEN:?fehlt}  # aus .env, gleicher Wert wie bei chat
+      AT_TRIGGER_DIR: /data/triggers          # Aufträge, die nur dein Klick setzt (siehe unten)
     volumes:
       - ./config:/app/config:ro               # projects.yaml
       - ./data:/data
@@ -83,7 +84,10 @@ services:
       AT_HOST_GIT: /srv/git                   # Host-Pfad der Repos (für die Scope-Prüfung)
     volumes:
       - ./config:/opt/agent-team/config:ro
-      - ./data:/data
+      - ./data:/data:ro                       # lesen ja, schreiben nur das Folgende
+      - ./data/chat:/data/chat
+      - ./data/budget:/data/budget
+      - ./data/projects/myproject/control/decisions.jsonl:/data/projects/myproject/control/decisions.jsonl
       - /srv/git/myproject:/workspaces/myproject
       - claude-config:/home/devuser/.claude   # Claude-Login, mit den Workern geteilt
     networks: [internal]
@@ -94,6 +98,7 @@ services:
     environment:
       TASKS_API_URL: http://web:8000/p/myproject
       TASKS_CONTROL_DIR: /control
+      TASKS_TRIGGER_DIR: /triggers
       WORKER_CWD: /workspaces/myproject
       WORKER_TEAM_DIR: /teams/myproject
       WORKER_HOST_ROOT: /srv/git/myproject             # gleiche Pfade innen wie außen,
@@ -103,6 +108,7 @@ services:
       - /srv/git/myproject:/srv/git/myproject
       - /srv/git/.task-worktrees/myproject:/srv/git/.task-worktrees/myproject
       - ./data/projects/myproject/control:/control
+      - ./data/triggers/myproject:/triggers:ro
       - /srv/git/myproject/.agents/team:/teams/myproject:ro
       - claude-config:/home/devuser/.claude
     networks: [internal]
@@ -113,6 +119,33 @@ networks:
 volumes:
   claude-config: {}
 ```
+
+### Aufträge, die nur dein Klick setzt
+
+„Übernehmen“ und „Jetzt laufen lassen“ erreichen den Worker als Datei. Im
+Control-Ordner könnte sie jeder Stufen-Agent selbst anlegen, denn der
+Worker-Container hat ihn beschreibbar. Mit `AT_TRIGGER_DIR` (web) und
+`TASKS_TRIGGER_DIR` (Worker) liegen sie in einem eigenen Ordner, den nur
+die Web-App beschreibt: `<AT_TRIGGER_DIR>/<projekt>/…`, beim Worker `:ro`
+eingebunden. Der Worker meldet einen Auftrag über die API als übernommen,
+die Web-App löscht die Datei; vorher startet nichts. Dateien am alten Ort
+lösen dann nichts mehr aus. Beide Variablen gehören zusammen: nur eine
+gesetzt heißt, dass die Web-App an einen Ort schreibt, an dem der Worker
+nicht liest. Ohne beide bleibt alles im Control-Ordner (lokaler Modus).
+
+Die Ordner vor dem ersten Start selbst anlegen, sonst legt Docker sie als
+root an und die Web-App kann nicht hineinschreiben:
+
+    mkdir -p data/triggers/myproject data/chat data/budget
+    touch data/projects/myproject/control/decisions.jsonl
+
+Der Chat-Container bekommt `data/` nur lesend. Schreiben muss der
+Chat-Dienst in `data/chat` (Verläufe, Zustand, Uploads), `data/budget`
+(Verbrauchsmessungen) und in `decisions.jsonl` je Projekt mit Lead-Kanal
+(deine Klicks auf Karten). Diese Datei wird nur fortgeschrieben, nie
+ersetzt; darum funktioniert die Einbindung als einzelne Datei. Offen bleibt:
+`data/budget/config.json` liegt im beschreibbaren Budget-Ordner, und alle
+Chat-Verläufe liegen gemeinsam in `data/chat`.
 
 Weitere Env-Variablen (Auswahl):
 - `AT_BUDGET_MODE` (`subscription` | `usd`), `AT_BUDGET_USD_DAY` /

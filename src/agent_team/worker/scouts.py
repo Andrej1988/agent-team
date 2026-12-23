@@ -46,7 +46,7 @@ from typing import Any, Optional
 
 import tasks_api
 
-from .. import budget, decisions, guard, untrusted
+from .. import budget, decisions, guard, triggers, untrusted
 from . import pipeline, suites, usage
 
 log = logging.getLogger("tasks-worker")
@@ -470,9 +470,18 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
 
 
+def _run_taken(api_base: str, sid: str, stamp: str) -> None:
+    req = urllib.request.Request(
+        f"{api_base}/api/scouts/{sid}/run/taken", data=json.dumps({"stamp": stamp}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    urllib.request.urlopen(req, timeout=8).read()
+
+
 def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str,
-         bg: set) -> None:
-    """Start due scouts (one at a time per scout) when the budget allows."""
+         bg: set, trigger_dir: Optional[Path] = None) -> None:
+    """Start due scouts (one at a time per scout) when the budget allows.
+    ``trigger_dir``: the read-only folder of the user's taps (triggers.py);
+    None = they are in ``control``."""
     now = time.time()
     scouts_ = team.get("scouts") or []
     always = {str(s.get("id")) for s in scouts_ if s.get("always")}
@@ -485,10 +494,12 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
         if sid not in always and _running - always:
             continue
         state = load_state(control, sid)
-        # "Jetzt laufen lassen" in the app: <control>/scouts/<id>.run — runs
+        # "Jetzt laufen lassen" in the app: scouts/<id>.run — runs
         # now, also when the pacer says wait (the user's own action); only a
         # manual pause holds it.
-        trigger = control / "scouts" / f"{sid}.run"
+        if trigger_dir is not None:
+            triggers.drop_stale(control / "scouts" / f"{sid}.run")
+        trigger = (trigger_dir or control) / "scouts" / f"{sid}.run"
         manual = trigger.exists()
         if not manual:
             if not due(scout, state, now):
@@ -500,7 +511,8 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
         if not ok and not ((manual or scout.get("always")) and reason != "manuell pausiert"):
             continue
         if manual:
-            trigger.unlink(missing_ok=True)
+            if not triggers.take(trigger, lambda stamp, i=sid: _run_taken(api_base, i, stamp)):
+                continue
             log.info("[scout %s] started by hand", sid)
         state["last_attempt"] = now
         save_state(control, sid, state)

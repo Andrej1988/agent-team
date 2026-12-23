@@ -213,6 +213,12 @@ def retry_stage(task_id: int, seq: int) -> dict:
     return _request("POST", f"/api/tasks/{task_id}/stages/{seq}/retry")
 
 
+def apply_taken(task_id: int, stamp: str) -> dict:
+    """Worker: the "Übernehmen" trigger with this stamp is picked up — the
+    web app removes it (409 when it is gone or a newer tap replaced it)."""
+    return _request("POST", f"/api/tasks/{task_id}/apply/taken", {"stamp": stamp})
+
+
 def retry_plan(task_id: int) -> dict:
     """Plan again after a login/limit stop (refused for anything else)."""
     return _request("POST", f"/api/tasks/{task_id}/plan/retry")

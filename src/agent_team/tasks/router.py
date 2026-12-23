@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import complexity as cx_mod
-from .. import decisions, projects
+from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
@@ -934,10 +934,22 @@ def apply_task_branch(task_id: int, request: Request):
         raise HTTPException(404, "task not found")
     if mirror.worktree_state(task_id) is None:
         raise HTTPException(409, "Task hat keinen eigenen Branch")
-    d = projects.current().control_dir / "worktrees"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f"{task_id}.apply").write_text(str(time.time()))
+    triggers.request(triggers.web_dir(projects.current()) / "worktrees" / f"{task_id}.apply")
     return {"requested": True}
+
+
+class TriggerTaken(BaseModel):
+    stamp: str = Field(..., max_length=64)
+
+
+@router.post("/{task_id}/apply/taken")
+def apply_taken(task_id: int, body: TriggerTaken):
+    """The worker picked the "Übernehmen" tap up (triggers.py): remove the
+    trigger with this stamp — nothing else. 409 when it is gone or newer."""
+    if not triggers.confirm_taken(triggers.web_dir(projects.current()) / "worktrees" / f"{task_id}.apply",
+                                  body.stamp):
+        raise HTTPException(409, "kein Auftrag mit dieser Kennung")
+    return {"taken": True}
 
 
 @router.post("/{task_id}/done")

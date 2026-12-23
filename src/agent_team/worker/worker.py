@@ -35,7 +35,7 @@ import tasks_api  # base/tasks_api.py, on PYTHONPATH
 import yaml
 
 from .. import log_redaction
-from .. import budget, complexity, git_identity, guard
+from .. import budget, complexity, git_identity, guard, triggers
 from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
@@ -1635,21 +1635,25 @@ _ws_sweep_last = 0.0
 
 
 def _workspace_tick() -> None:
-    """"Übernehmen" taps (control/worktrees/<id>.apply from the web app) and
-    the sweep that removes workspaces of finished / closed / deleted tasks."""
+    """"Übernehmen" taps (worktrees/<id>.apply from the web app, triggers.py)
+    and the sweep that removes workspaces of finished / closed / deleted tasks."""
     global _ws_sweep_last
     if WS is None or WS.control is None:
         return
-    reqs = WS.control / "worktrees"
+    for f in (WS.control / "worktrees").glob("*.apply") if triggers.WORKER_DIR else []:
+        triggers.drop_stale(f)
+    reqs = triggers.worker_dir(WS.control) / "worktrees"
     for f in sorted(reqs.glob("*.apply")) if reqs.is_dir() else []:
         try:
             tid = int(f.stem)
         except ValueError:
-            f.unlink(missing_ok=True)
+            if not triggers.WORKER_DIR:
+                f.unlink(missing_ok=True)
             continue
         if tid in _in_flight_stage_tasks or tid in _applying:
             continue  # a stage is still writing / already applying; next poll
-        f.unlink(missing_ok=True)
+        if not triggers.take(f, lambda stamp, tid=tid: tasks_api.apply_taken(tid, stamp)):
+            continue
         # In its own thread: the test gate may run whole suites for minutes.
         _applying.add(tid)
         threading.Thread(target=_handle_apply, args=(tid,), daemon=True, name=f"apply-{tid}").start()
@@ -2314,7 +2318,7 @@ async def poll_loop() -> None:
             _live_suites_tick(bg)
         if TEAM.get("scouts") and api_was_up:
             scouts.tick(TEAM, TEAM_DIR, monitor_control.CONTROL_DIR, PROJECT_LABEL, CWD,
-                        os.environ.get("TASKS_API_URL", ""), bg)
+                        os.environ.get("TASKS_API_URL", ""), bg, triggers.WORKER_DIR)
 
         try:
             refining = await asyncio.to_thread(tasks_api.list_tasks, "refining")

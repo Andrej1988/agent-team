@@ -44,7 +44,7 @@ from starlette.requests import HTTPConnection
 
 from contextlib import asynccontextmanager
 
-from . import browser_view, budget, deploy, inbox, projects, push
+from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
 from .tasks import db as tasks_db
@@ -482,6 +482,7 @@ def _team_scouts(project: str) -> list[dict]:
 def list_scouts(project: str) -> list[dict]:
     """The project's scheduled runs (scouts, lead, weekly report) and their state."""
     control = projects.get(project).control_dir / "scouts"
+    requested = triggers.web_dir(projects.get(project)) / "scouts"
     out = []
     for s in _team_scouts(project):
         sid = str(s["id"])
@@ -492,7 +493,7 @@ def list_scouts(project: str) -> list[dict]:
         out.append({"id": sid, "role": s.get("role"), "lead": bool(s.get("lead")), "report": bool(s.get("report")),
                     "channel": s.get("channel"),
                     "every_hours": s.get("every_hours"), "last_run": state.get("last_run"),
-                    "last_error": state.get("last_error"), "requested": (control / f"{sid}.run").exists()})
+                    "last_error": state.get("last_error"), "requested": (requested / f"{sid}.run").exists()})
     return out
 
 
@@ -504,10 +505,23 @@ def run_scout_now(project: str, sid: str, request: Request) -> dict:
         raise HTTPException(403, "only from the app")
     if sid not in {str(s["id"]) for s in _team_scouts(project)}:
         raise HTTPException(404, f"no scheduled run {sid!r} in {project}")
-    control = projects.get(project).control_dir / "scouts"
-    control.mkdir(parents=True, exist_ok=True)
-    (control / f"{sid}.run").write_text(str(time.time()))
+    triggers.request(triggers.web_dir(projects.get(project)) / "scouts" / f"{sid}.run")
     return {"requested": True}
+
+
+class TriggerTaken(BaseModel):
+    stamp: str
+
+
+@app.post("/p/{project}/api/scouts/{sid}/run/taken")
+def scout_run_taken(project: str, sid: str, body: TriggerTaken) -> dict:
+    """The worker picked the "Jetzt laufen lassen" tap up (triggers.py):
+    remove the trigger with this stamp — nothing else."""
+    if sid not in {str(s["id"]) for s in _team_scouts(project)}:
+        raise HTTPException(404, f"no scheduled run {sid!r} in {project}")
+    if not triggers.confirm_taken(triggers.web_dir(projects.get(project)) / "scouts" / f"{sid}.run", body.stamp):
+        raise HTTPException(409, "kein Auftrag mit dieser Kennung")
+    return {"taken": True}
 
 
 def _watchdog_channels(project: str) -> list[projects.Channel]:
