@@ -294,3 +294,162 @@ def test_output_outside_a_turn_is_shown_not_dropped(tmp_path, monkeypatch):
     assert any(e["type"] == "assistant" and e["text"] == "nachgereicht" for e in ev)
     assert types[-2:] == ["busy", "turn_end"]
     assert ev[types.index("assistant") - 1]["type"] == "busy"
+
+
+# ---- commands the Bash timeout moved to the background -------------------------
+
+from claude_agent_sdk import ToolResultBlock, ToolUseBlock  # noqa: E402
+
+LIMIT = 'Background command "grep -r x ." was stopped after reaching its background time limit'
+
+
+def moved(tid, prefix=""):
+    text = (f"{prefix}Command did not complete within its 120s timeout and was moved to the "
+            f"background (ID: {tid}). Output is being written to: /tmp/x.output.")
+    return UserMessage(content=[ToolResultBlock(tool_use_id="t", content=text)])
+
+
+def stopped(tid, status="stopped", summary=LIMIT):
+    return TaskNotificationMessage(subtype="task_notification", data={}, task_id=tid, status=status,
+                                   output_file="", summary=summary, uuid="n", session_id="s")
+
+
+async def _answered_turn(rt, c, *before):
+    """One user turn: ``before`` messages, the answer "fertig", its result."""
+    turn = asyncio.create_task(rt._turn("suche"))
+    await _until(lambda: c.sent)
+    for m in (*before, say("fertig"), result([c.sent[-1][1]])):
+        await c.q.put(m)
+    await asyncio.wait_for(turn, 3)
+
+
+async def _drain(c):
+    await _until(lambda: c.q.empty())
+    await asyncio.sleep(0.05)
+
+
+def test_task_notice_inside_a_turn_is_logged(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+    asyncio.run(_answered_turn(rt, c, notice()))
+    ev = chatlog.read_events("demo-chat")
+    assert any(e["type"] == "bg" and "bg task b1 stopped" in e["text"] for e in ev)
+
+
+def test_auto_moved_command_is_recorded(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+    structured = UserMessage(content=[ToolResultBlock(tool_use_id="t", content="partial output")],
+                             tool_use_result={"backgroundTaskId": "b9", "timedOutAfterMs": 120000})
+    deliberate = UserMessage(content=[ToolResultBlock(
+        tool_use_id="t", content="Command running in background with ID: b2")],
+        tool_use_result={"backgroundTaskId": "b2"})
+    at_max = UserMessage(content=[ToolResultBlock(
+        tool_use_id="t", content="Command was moved to the background (ID: b10) after running for 600s, "
+                                 "the maximum for a foreground command.")])
+    at_max_meta = UserMessage(content=[ToolResultBlock(tool_use_id="t", content="…")],
+                              tool_use_result={"backgroundTaskId": "b11", "backgroundLimitMs": 1800000})
+    asyncio.run(_answered_turn(rt, c, moved("b7"), moved("b8", prefix="x" * 5000 + "\n"), structured,
+                               deliberate, at_max, at_max_meta))
+    assert rt._auto_bg == {"b7", "b8", "b9", "b10", "b11"}
+
+
+def test_time_limit_stop_of_auto_moved_command_stays_quiet(tmp_path, monkeypatch):
+    """The incident: half an hour after the answer the CLI stops a search the
+    agent had long given up on, wakes it, and the user gets "my search was
+    stopped, nothing changes" as a new answer with a push."""
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _answered_turn(rt, c, moved("b7"))
+        for m in (stopped("b7"), say("Eine breite Suche wurde abgebrochen."),
+                  result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    ev = chatlog.read_events("demo-chat")
+    assert [e["text"] for e in ev if e["type"] == "assistant"] == ["fertig"]
+    assert [e["type"] for e in ev].count("turn_end") == 1
+    assert not rt.bg_busy
+    assert any(e["type"] == "bg" and "abgebrochen" in e["text"] for e in ev)   # still traceable
+    assert "b7" not in rt._auto_bg
+
+
+def test_time_limit_stop_of_deliberate_task_is_shown(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _answered_turn(rt, c)
+        for m in (stopped("b2"), say("Der Backtest lief ins Zeitlimit."),
+                  result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    ev = chatlog.read_events("demo-chat")
+    assert [e["text"] for e in ev if e["type"] == "assistant"] == ["fertig", "Der Backtest lief ins Zeitlimit."]
+    assert [e["type"] for e in ev].count("turn_end") == 2
+
+
+def test_auto_moved_command_that_completes_is_shown(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _answered_turn(rt, c, moved("b7"))
+        for m in (stopped("b7", status="completed", summary="exit code 0"), say("Die Suite ist grün."),
+                  result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    texts = [e["text"] for e in chatlog.read_events("demo-chat") if e["type"] == "assistant"]
+    assert texts == ["fertig", "Die Suite ist grün."]
+
+
+def test_quiet_wake_that_starts_working_is_shown(tmp_path, monkeypatch):
+    """Fail open: an agent that acts on the stop (a tool call) is doing real work."""
+    rt, c = _rt(tmp_path, monkeypatch)
+    acting = AssistantMessage(content=[ToolUseBlock(id="u1", name="Bash", input={"command": "ls"})], model="m")
+
+    async def run():
+        await _answered_turn(rt, c, moved("b7"))
+        for m in (stopped("b7"), acting, say("Gefunden."), result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    ev = chatlog.read_events("demo-chat")
+    assert [e["text"] for e in ev if e["type"] == "assistant"] == ["fertig", "Gefunden."]
+    assert any(e["type"] == "tool_use" for e in ev)
+    assert [e["type"] for e in ev].count("turn_end") == 2 and not rt.bg_busy
+
+
+def test_output_after_a_quiet_wake_is_shown_again(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _answered_turn(rt, c, moved("b7"))
+        for m in (stopped("b7"), say("Suche abgebrochen."), result(origin={"kind": "task-notification"}),
+                  say("Etwas anderes."), result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    texts = [e["text"] for e in chatlog.read_events("demo-chat") if e["type"] == "assistant"]
+    assert texts == ["fertig", "Etwas anderes."]
+
+
+def test_answer_to_another_task_is_not_muted_by_a_quiet_stop(tmp_path, monkeypatch):
+    """A deliberate task finishes, then the abandoned search hits its limit
+    before the agent replies: the reply is about the task and must be shown."""
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _answered_turn(rt, c, moved("b7"))
+        for m in (stopped("b2", status="completed", summary="exit code 0"), stopped("b7"),
+                  say("Der Backtest ist fertig."), result(origin={"kind": "task-notification"})):
+            await c.q.put(m)
+        await _drain(c)
+
+    asyncio.run(run())
+    texts = [e["text"] for e in chatlog.read_events("demo-chat") if e["type"] == "assistant"]
+    assert texts == ["fertig", "Der Backtest ist fertig."]

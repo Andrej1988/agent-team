@@ -282,8 +282,12 @@ async def _run_agent(prompt: str, model: Optional[str], cwd: str,
         cmd += ["--settings", settings]
     if mcp_config is not None:
         cmd += ["--mcp-config", str(mcp_config)]
+    # One-shot run: nothing can use a background result. Without this a command
+    # that hits its Bash timeout moves to the background, `claude -p` waits for
+    # it and takes one more turn — whose "it was stopped" text became the report.
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
     proc = await asyncio.create_subprocess_exec(
-        *cmd, cwd=cwd, stdin=asyncio.subprocess.PIPE,
+        *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(prompt.encode()), RUN_TIMEOUT_S)

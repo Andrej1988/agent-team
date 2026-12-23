@@ -438,6 +438,37 @@ def fmt_tool_result(blk: ToolResultBlock) -> str:
     return text[:2000] + "…" if len(text) > 2000 else text
 
 
+# A foreground command that outlives its Bash timeout (or the maximum for a
+# foreground command) is moved to the background by the CLI; this is the notice
+# in its tool result (it can follow output). A task the agent backgrounds on
+# purpose reads "running in background with ID" instead.
+_AUTO_BG_RE = re.compile(r"\bmoved to the background \(ID: ([\w-]+)\)")
+_BG_TIME_LIMIT = "background time limit"
+
+
+def auto_bg_id(msg: UserMessage) -> Optional[str]:
+    """Id of the background task when this tool result reports a command the
+    Bash timeout moved there; None for anything else (also for a task the
+    agent started with run_in_background on purpose)."""
+    meta = getattr(msg, "tool_use_result", None)
+    if (isinstance(meta, dict) and meta.get("backgroundTaskId")
+            and (meta.get("timedOutAfterMs") or meta.get("backgroundLimitMs"))):
+        return str(meta["backgroundTaskId"])
+    content = getattr(msg, "content", None)
+    for blk in content if isinstance(content, list) else []:
+        if not isinstance(blk, ToolResultBlock):
+            continue
+        inner = blk.content
+        if isinstance(inner, list):
+            text = " ".join(c.get("text", "") if isinstance(c, dict) else str(c) for c in inner)
+        else:
+            text = str(inner or "")
+        m = _AUTO_BG_RE.search(text)
+        if m:
+            return m.group(1)
+    return None
+
+
 _TASK_STATUS_SYM = {"completed": "✅", "failed": "❌", "stopped": "🛑"}
 
 
@@ -604,6 +635,12 @@ class ChannelRuntime:
         # The agent is answering outside a turn (output after the turn's
         # result, or a wake-up on a background task): shown, busy until its result.
         self.bg_busy = False
+        # Background tasks that are only there because a foreground command
+        # outlived its Bash timeout; and: the agent is replying to the stop of
+        # one at the background time limit (kept out of the answers).
+        self._auto_bg: set[str] = set()
+        self._quiet_wake = False
+        self._wake_loud = False     # another task's notice awaits its answer
         self._bg_auq: set[str] = set()
         # uuids of the prompts of the running turn (first + steered) that no
         # result has covered yet; the turn ends when none is left.
@@ -947,10 +984,19 @@ class ChannelRuntime:
         except Exception:  # never let bookkeeping break a turn
             log.exception("[%s] could not record usage", self.ch.id)
 
-    async def _push_bg(self, msg) -> None:
+    async def _push_bg(self, msg) -> bool:
+        """Log a background-task event. True when it is the stop, at the
+        CLI's background time limit, of a command that only got into the
+        background because its Bash timeout ran out: the agent moved on long
+        ago, so what it says about that stop is not an answer for the user."""
         text = fmt_bg(msg)
         if text:
             self.log.append("bg", text=redact(text))
+        if not isinstance(msg, TaskNotificationMessage):
+            return False
+        known = msg.task_id in self._auto_bg
+        self._auto_bg.discard(msg.task_id)
+        return known and msg.status == "stopped" and _BG_TIME_LIMIT in (msg.summary or "")
 
     async def _consume_stream(self, client: ClaudeSDKClient) -> None:
         """bot.py _consume_stream: the only reader of receive_messages();
@@ -978,6 +1024,8 @@ class ChannelRuntime:
             log.exception("[%s] stream from the agent broke", self.ch.id)
         if self.client is client:
             self.client, self.consumer, self.active_model = None, None, None
+            self._auto_bg.clear()
+            self._quiet_wake = self._wake_loud = False
             asyncio.create_task(self._close_dead(client))
         if self.lock.locked():
             await self.in_turn_q.put(_STREAM_LOST)
@@ -990,14 +1038,23 @@ class ChannelRuntime:
         be dropped here, so an answer that came after an early result never
         reached the user. Now it is shown like a turn's, busy until its result."""
         if isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
-            await self._push_bg(msg)
+            quiet = await self._push_bg(msg)
+            if isinstance(msg, TaskNotificationMessage):
+                # a notice that deserves an answer wins until the next result
+                self._wake_loud = self._wake_loud or not quiet
+                self._quiet_wake = quiet and not self._wake_loud
             return
         if isinstance(msg, ResultMessage):
             budget.record_cost(getattr(msg, "total_cost_usd", None), f"chat:{self.ch.id}")
+            self._quiet_wake = self._wake_loud = False
             if self.bg_busy:
                 self._end_bg()
             return
         if isinstance(msg, (AssistantMessage, UserMessage)):
+            if self._quiet_wake and not self.bg_busy:
+                if self._render_quiet(msg):
+                    return
+                self._quiet_wake = False        # it acts on the stop: show it
             if not self.bg_busy:
                 self.bg_busy = True
                 self._bg_auq = set()
@@ -1006,6 +1063,20 @@ class ChannelRuntime:
             return
         if isinstance(msg, SystemMessage):
             self._system(msg)
+
+    def _render_quiet(self, msg) -> bool:
+        """The agent's reply to the time-limit stop of a command it had given
+        up on: a transcript line, no answer (no busy, no turn end, no push).
+        False when the reply calls a tool — then it is real work."""
+        if not isinstance(msg, AssistantMessage):
+            return True
+        if any(isinstance(blk, ToolUseBlock) for blk in msg.content):
+            return False
+        for blk in msg.content:
+            if isinstance(blk, TextBlock) and blk.text.strip():
+                self.log.append("bg", text=redact("↳ " + blk.text.strip()))
+                self._check_auth(blk.text)
+        return True
 
     def _end_bg(self) -> None:
         self.bg_busy = False
@@ -1043,6 +1114,9 @@ class ChannelRuntime:
                     else:
                         self.log.append("tool_use", name=blk.name, text=redact(fmt_tool_use(blk)))
         elif isinstance(msg, UserMessage):
+            moved = auto_bg_id(msg)
+            if moved:
+                self._auto_bg.add(moved)
             for blk in getattr(msg, "content", []) or []:
                 if isinstance(blk, ToolResultBlock) and getattr(blk, "tool_use_id", None) not in auq_ids:
                     self.log.append("tool_result", text=redact(fmt_tool_result(blk)),
@@ -1132,6 +1206,8 @@ class ChannelRuntime:
         client, self.client = self.client, None
         self.active_model = None
         self.steers = 0
+        self._auto_bg.clear()       # the CLI's shells end with it
+        self._quiet_wake = self._wake_loud = False
         consumer, self.consumer = self.consumer, None
         if consumer is not None and not consumer.done():
             consumer.cancel()
@@ -1336,6 +1412,7 @@ class ChannelRuntime:
         self.steers = 0
         if self.bg_busy:            # the lock is ours now; the turn shows busy itself
             self.bg_busy = False
+        self._quiet_wake = self._wake_loud = False
         self._waiting = {await self._send(client, prompt)}
         auq_ids: set[str] = set()
         grace = 0.0                 # > 0: after a result, wait this long for more
@@ -1356,10 +1433,10 @@ class ChannelRuntime:
                 break
             if isinstance(msg, (AssistantMessage, UserMessage)):
                 shown = self._render(msg, auq_ids) or shown
+            elif isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
+                await self._push_bg(msg)        # before SystemMessage: they subclass it
             elif isinstance(msg, SystemMessage):
                 self._system(msg)
-            elif isinstance(msg, (TaskNotificationMessage, TaskProgressMessage, TaskStartedMessage)):
-                await self._push_bg(msg)
             elif isinstance(msg, ResultMessage):
                 budget.record_cost(getattr(msg, "total_cost_usd", None), f"chat:{self.ch.id}")
                 verdict = self._result_ends_turn(msg, shown)
