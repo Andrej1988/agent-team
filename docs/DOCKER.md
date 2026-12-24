@@ -185,3 +185,65 @@ Weitere Env-Variablen (Auswahl):
 Docker-Socket für Worker und Chat nur einbinden, wenn Stufen selbst
 Container starten sollen, z. B. für Tests mit den Abhängigkeiten des
 Projekts. Wer den Socket hat, hat Root auf dem Host.
+
+### Konnektoren und MCP-Werkzeuge
+
+Eine Sitzung, die mit deinem Konto angemeldet ist, bekommt die Konnektoren
+des Kontos (Mail, Dateien, Broker …) und die MCP-Server installierter Plugins
+als Werkzeuge. Chats laufen ohne Rückfragen, darum sind alle MCP-Werkzeuge
+(`mcp__*`) gesperrt (`mcp_guard.py`). Ausgenommen sind nur Server, die du
+selbst benennst:
+
+- der Browser eines Kanals mit `browser_mcp` (eigene Prüfung,
+  `docs/BROWSER-TAKEOVER.md`),
+- die eigenen Server eines Projekts, in `projects.yaml` beim Projekt:
+  `mcp_servers: [playwright]` (Namen wie in dessen `.mcp.json`). Für Stufen
+  und Scouts dasselbe beim Worker: `AT_MCP_SERVERS: playwright`.
+
+Konnektoren und Plugin-Server gelten nie als eigene Server.
+
+Pro Kanal (oder für alle Kanäle eines Projekts unter `defaults`) stellst du
+ein, was der Chat mit den übrigen MCP-Werkzeugen darf:
+
+```yaml
+chat:
+  defaults: {connectors: "off"}
+  channels:
+    - {id: demo, cwd: /workspaces/demo}                       # gesperrt
+    - {id: demo-post, cwd: /workspaces/demo, connectors: read}
+    - {id: demo-streng, cwd: /workspaces/demo, connectors: ask}
+```
+
+| Wert | Wirkung |
+|---|---|
+| `off` (Standard) | Jeder Aufruf wird abgelehnt; die Konnektoren werden gar nicht geladen (`ENABLE_CLAUDEAI_MCP_SERVERS=false` für die Sitzung). |
+| `read` | Lesende Aufrufe gehen durch, alles andere zeigt eine Freigabe-Karte. |
+| `ask` | Jeder Aufruf zeigt eine Freigabe-Karte. |
+
+Was „lesend“ ist, entscheidet der Werkzeugname (`get_…`, `list_…`,
+`search_…`, `read_…`, `fetch_…` …). Ein unbekannter Name gilt als schreibend.
+Die Karte zeigt Werkzeug, Empfänger und den ganzen Inhalt; eine Freigabe gilt
+für genau einen Aufruf. Zugangsdaten im Inhalt sind auf der Karte geschwärzt
+(mit Hinweis), Empfänger nie. Verweist ein Aufruf auf vorhandene Daten (einen
+Entwurf, eine Mail, eine Datei per ID), steht das als Warnung auf der Karte:
+deren Inhalt und Empfänger sind im Aufruf nicht enthalten und deshalb nicht
+sichtbar. Ohne Antwort oder bei einem Fehler der Prüfung wird abgelehnt. Task-Chats, Prüf-Chats und eigene Chats („Neuer Chat“) bleiben
+immer gesperrt. Nach einer Änderung den Chat-Dienst neu starten.
+
+Unbeaufsichtigte Läufe (Stufen, Scouts) bekommen nie Konnektoren. Ein
+`claude`, das ein Agent per Bash startet, wird abgelehnt, wenn
+`--strict-mcp-config` fehlt (damit lädt es nur Server aus `--mcp-config`).
+Ebenso abgelehnt wird ein Befehl, der `ENABLE_CLAUDEAI_MCP_SERVERS` setzt
+(außer auf `false`) oder löscht. Der Befehl wird dafür wie von der Shell
+gelesen: Text in Anführungszeichen (Suchmuster, Commit-Nachrichten) zählt
+nicht, `$(…)`, `bash -c` und Here-Dokumente an eine Shell zählen.
+
+Grenzen: Das sind Hooks, also ein Stolperdraht. Bei `read` landet fremder
+Text (Mails, Dokumente) in einer Sitzung, die ohne Rückfragen arbeitet. Und
+solange im Claude-Profil der Agenten eine volle Anmeldung liegt
+(`claude auth login`), kann ein Agent mit Shell die Anmeldedatei lesen und
+die Konnektoren am Hook vorbei ansprechen. Hart getrennt ist es erst mit
+einer Anmeldung, die keine Konnektoren kann: ein Token aus
+`claude setup-token` als `CLAUDE_CODE_OAUTH_TOKEN` (laut Claude-Code-Doku
+lädt es keine Konnektoren) und keine Anmeldedatei im Profil. Dann wirken
+`read` und `ask` nicht mehr, weil es keine Konnektoren gibt.

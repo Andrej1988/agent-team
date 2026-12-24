@@ -62,6 +62,11 @@ class Channel:
     # Persistent, logged-in browser (Playwright MCP over HTTP, e.g.
     # "http://agent-team-browser-myproject:8931/mcp"); docs/BROWSER-TAKEOVER.md.
     browser_mcp: Optional[str] = None
+    # MCP tools of the account (connectors) and of plugins: "off" (refused),
+    # "read" (reading calls pass, the rest needs an approval card) or "ask"
+    # (every call needs one); mcp_guard.py. Task, check and own chats stay
+    # "off": only a channel configured here can be opened.
+    connectors: str = "off"
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,9 @@ class Project:
     channels: tuple[Channel, ...] = ()
     # Has a tasks backend / team (tasks.db + team.yaml)?
     tasks: bool = True
+    # The project's own MCP servers (names as in its .mcp.json, e.g.
+    # "playwright"): their tools stay usable in its chats (mcp_guard.py).
+    mcp_servers: tuple[str, ...] = ()
 
     @property
     def control_dir(self) -> Path:
@@ -108,6 +116,7 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             worker=str(cfg.get("worker") or ""),
             channels=_channels(pid, cfg.get("chat") or {}),
             tasks=bool(cfg.get("tasks", True)),
+            mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
         )
     _registry.clear()
     _registry.update(out)
@@ -119,6 +128,14 @@ CHANNEL_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")
 
 def _home(path: Optional[str]) -> Optional[str]:
     return os.path.expanduser(str(path)) if path else None
+
+
+def _connectors(value, cid: str) -> str:
+    # YAML reads a bare `off` as false.
+    mode = "off" if value in (None, False) else value
+    if mode not in ("off", "read", "ask"):
+        raise ValueError(f"channel {cid!r}: connectors must be off, read or ask, not {value!r}")
+    return mode
 
 
 def _channels(pid: str, chat: dict) -> tuple[Channel, ...]:
@@ -145,6 +162,7 @@ def _channels(pid: str, chat: dict) -> tuple[Channel, ...]:
             lead=bool(merged.get("lead")),
             persona=os.path.expanduser(merged["persona"]) if merged.get("persona") else None,
             browser_mcp=str(merged["browser_mcp"]) if merged.get("browser_mcp") else None,
+            connectors=_connectors(merged.get("connectors"), cid),
         ))
     return tuple(out)
 

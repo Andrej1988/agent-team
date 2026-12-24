@@ -180,6 +180,252 @@ def worktree_violation(tool: str, tool_input: dict, cwd: Optional[str] = None) -
     return None
 
 
+# Always on, no config: a `claude` session started from Bash. It would run
+# without this session's hooks and load every MCP server of the account
+# (connectors: mail, files, broker; plugin servers) — the way around
+# mcp_guard.py. With `--strict-mcp-config` it loads only the servers passed
+# with `--mcp-config`. Management commands (`claude --version`, `claude mcp
+# list`) start no session. The command is read the way the shell reads it
+# (quotes, operators, `$(…)`, here-documents), so text that only mentions the
+# CLI — a grep pattern, a commit message — passes. A tripwire like the rest
+# of this file: a script that starts the CLI or the SDK itself is not caught.
+CONNECTORS_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"      # mcp_guard.CONNECTORS_ENV
+_CLAUDE_NAMES = {"claude", "claude.exe"}
+_CLAUDE_PKG = "@anthropic-ai/claude-code"
+# commands that run the command named in their arguments
+_CLAUDE_PREFIX = {"env", "exec", "command", "builtin", "nohup", "time", "setsid", "nice", "ionice", "stdbuf",
+                  "timeout", "sudo", "doas", "xargs", "parallel", "watch", "flock", "npx", "bunx", "npm",
+                  "pnpm", "yarn", "node", "bun"}
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{"}
+_EXEC_FLAGS = {"-exec", "-execdir", "-ok", "-okdir"}        # find
+_ENV_CMDS = {"env", "export", "unset", "declare", "typeset", "readonly", "local"}
+_CLAUDE_MANAGE = {"auth", "mcp", "plugin", "plugins", "update", "upgrade", "doctor", "install", "config",
+                  "setup-token"}
+_CLAUDE_INFO = {"--version", "-v", "--help", "-h"}
+# options without a value: `--strict-mcp-config` right after one is the flag,
+# after any other option it is that option's value
+_CLAUDE_BOOL = {"-p", "--print", "-c", "--continue", "--verbose", "--bare", "--dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions", "--no-session-persistence",
+                "--include-partial-messages", "--disable-slash-commands"}
+_SHELL_C = re.compile(r"^-[a-z]*c$")
+_ASSIGN = re.compile(r"^\w+=")
+# options, VAR=value, durations, variable names (`env -u VAR`)
+_PREFIX_ARG = re.compile(r"^(?:-.*|\w+=.*|\d+(?:\.\d+)?[smhd]?|[A-Z_][A-Z0-9_]*)$")
+_HEREDOC = re.compile(r"<<-?[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([^\s'\"<>|;&()]+))")
+_MAX_NESTING = 6
+
+
+class _Word(str):
+    subs: tuple = ()        # the `$(…)` / backtick commands inside the word
+
+
+def _lex(cmd: str) -> tuple[list[list[_Word]], list[str]]:
+    """Split a shell command the way the shell does: the words of each simple
+    command, and the commands nested in it (`$(…)`, backticks, here-documents
+    fed to a shell). Text in quotes stays one word; other here-documents and
+    redirection targets are dropped."""
+    parts: list[list[_Word]] = []
+    nested: list[str] = []
+    cur: list[_Word] = []
+    line: list[str] = []            # words of the current line (who reads a here-document?)
+    pending: list[str] = []         # here-document delimiters of the current line
+    buf: list[str] = []
+    subs: list[str] = []
+    inword = redir = False
+    quote = ""
+    i, n = 0, len(cmd)
+
+    def endword() -> None:
+        nonlocal buf, subs, inword, redir
+        if inword:
+            if not redir:
+                w = _Word("".join(buf))
+                w.subs = tuple(subs)
+                cur.append(w)
+                line.append(w)
+            redir = False
+        buf, subs, inword = [], [], False
+
+    def endpart() -> None:
+        nonlocal cur, redir
+        endword()
+        if cur:
+            parts.append(cur)
+        cur, redir = [], False
+
+    while i < n:
+        c = cmd[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            else:
+                buf.append(c)
+            i += 1
+        elif c == "\\" and i + 1 < n:
+            if cmd[i + 1] != "\n":
+                if quote and cmd[i + 1] not in '$`"\\':
+                    buf.append(c)
+                buf.append(cmd[i + 1])
+                inword = True
+            i += 2
+        elif c == "`" or cmd.startswith("$(", i):
+            if c == "`":
+                j = i + 1
+                while j < n and cmd[j] != "`":
+                    j += 2 if cmd[j] == "\\" else 1
+                inner, i = cmd[i + 1:j], j + 1
+            else:
+                depth, j, q = 1, i + 2, ""
+                while j < n and depth:
+                    d = cmd[j]
+                    if d == "\\":
+                        j += 1
+                    elif q:
+                        q = "" if d == q else q
+                    elif d in "'\"":
+                        q = d
+                    elif d in "()":
+                        depth += 1 if d == "(" else -1
+                    j += 1
+                inner, i = cmd[i + 2:j - (0 if depth else 1)], j
+            subs.append(inner)
+            nested.append(inner)
+            buf.append("$()")
+            inword = True
+        elif quote:
+            if c == '"':
+                quote = ""
+            else:
+                buf.append(c)
+            i += 1
+        elif c in "'\"":
+            quote, inword = c, True
+            i += 1
+        elif c == "\n":
+            endpart()
+            i += 1
+            feeds_shell = any(os.path.basename(w) in _SHELLS for w in line)
+            for delim in pending:
+                body = []
+                while i < n:
+                    e = cmd.find("\n", i)
+                    e = n if e < 0 else e
+                    text, i = cmd[i:e], min(e + 1, n)
+                    if text.strip("\t") == delim:
+                        break
+                    body.append(text)
+                if feeds_shell:
+                    nested.append("\n".join(body))
+            pending, line = [], []
+        elif cmd.startswith("<<", i) and not cmd.startswith("<<<", i) and _HEREDOC.match(cmd, i):
+            m = _HEREDOC.match(cmd, i)
+            endword()
+            pending.append(m.group(1) or m.group(2) or m.group(3))
+            i = m.end()
+        elif c in "<>":
+            if inword and all(ch.isdigit() for ch in buf):      # 2>file
+                buf, subs, inword = [], [], False
+            endword()
+            while i < n and cmd[i] in "<>&| \t":
+                i += 1
+            redir = True
+        elif c in ";&|()":
+            endpart()
+            i += 1
+        elif c in " \t":
+            endword()
+            i += 1
+        else:
+            buf.append(c)
+            inword = True
+            i += 1
+    endpart()
+    return parts, nested
+
+
+def _is_claude(w: str) -> bool:
+    return os.path.basename(w) in _CLAUDE_NAMES or _CLAUDE_PKG in w
+
+
+def _part_calls(words: list[_Word], depth: int) -> tuple[list[list[str]], bool]:
+    """([arguments of each `claude` this simple command starts], connectors switched back on)."""
+    i = 0
+    while i < len(words) and (words[i] in _KEYWORDS or _ASSIGN.match(words[i])):
+        i += 1
+    env_on = any(w.startswith(CONNECTORS_ENV + "=") and w != CONNECTORS_ENV + "=false" for w in words[:i]) \
+        or (any(os.path.basename(w) in _ENV_CMDS for w in words)
+            and any(CONNECTORS_ENV in w and w != CONNECTORS_ENV + "=false" for w in words))
+    wrapped = False
+    while i < len(words):
+        w, rest = words[i], words[i + 1:]
+        base = os.path.basename(w)
+        if _is_claude(w) or any(_is_claude(x) for s in w.subs for p in _lex(s)[0] for x in p):
+            return [list(rest)], env_on
+        if base in _SHELLS or base == "eval":
+            inner = " ".join(rest) if base == "eval" else \
+                next((rest[k + 1] for k in range(len(rest) - 1) if _SHELL_C.match(rest[k])), "")
+            calls, on = _scan(inner, depth + 1)
+            return calls, env_on or on
+        if base == "command" and rest[:1] in (["-v"], ["-V"]):          # only looks the name up
+            break
+        if base in _CLAUDE_PREFIX:
+            wrapped = True
+        elif not (wrapped and (_PREFIX_ARG.match(w)                     # `timeout 300`, `env A=b`
+                               or words[i - 1].startswith("-") and "=" not in words[i - 1])):   # `sudo -u user`
+            break
+        i += 1
+    for j in range(i, len(words)):
+        if words[j] in _EXEC_FLAGS:
+            calls, on = _part_calls(words[j + 1:], depth)
+            return calls, env_on or on
+    return [], env_on
+
+
+def _scan(cmd: str, depth: int = 0) -> tuple[list[list[str]], bool]:
+    calls: list[list[str]] = []
+    env_on = False
+    if depth > _MAX_NESTING:
+        return calls, env_on
+    parts, nested = _lex(cmd)
+    for found, on in [_part_calls(p, depth) for p in parts] + [_scan(s, depth + 1) for s in nested]:
+        calls += found
+        env_on = env_on or on
+    return calls, env_on
+
+
+def _claude_run_ok(args: list[str]) -> bool:
+    """No session (management, version, help), or one that loads only the
+    servers named on its command line."""
+    if args[:1] and args[0] in _CLAUDE_MANAGE or len(args) == 1 and args[0] in _CLAUDE_INFO:
+        return True
+    for i, a in enumerate(args):
+        if a == "--":
+            break
+        if a == "--strict-mcp-config":
+            prev = args[i - 1] if i else ""
+            if not prev.startswith("-") or "=" in prev or prev in _CLAUDE_BOOL:
+                return True
+    return False
+
+
+def nested_claude_violation(tool: str, tool_input: dict) -> Optional[str]:
+    """German reason why a `claude` session started from Bash is refused, or None."""
+    if tool != "Bash":
+        return None
+    calls, env_on = _scan(str((tool_input or {}).get("command") or ""))
+    if env_on:
+        return (f"der Befehl setzt oder löscht `{CONNECTORS_ENV}`. Die Variable hält die MCP-Server des "
+                "Kontos (Konnektoren wie Mail, Dateien, Broker) aus dieser Sitzung und ihren Kindprozessen "
+                "heraus; sie bleibt, wie sie ist")
+    if not all(_claude_run_ok(args) for args in calls):
+        return ("`claude` per Bash ohne `--strict-mcp-config`. Ein so gestarteter Lauf lädt die MCP-Server "
+                "des Kontos (Konnektoren wie Mail, Dateien, Broker) ohne die Sperren dieser Sitzung. "
+                "Starte ihn mit `claude --strict-mcp-config …` (als eigene Option, nicht hinter `--`); "
+                "eigene Server gibst du mit `--mcp-config <datei>` dazu")
+    return None
+
+
 # Configurable: memory limits for containers the agents start themselves.
 # 2026-11: three backtests started with a bare `docker run` took ~14 GB each
 # and pushed the host into a global OOM. Env ``AT_DOCKER_LIMITS`` = JSON
@@ -335,7 +581,7 @@ def _check(d: dict, g: Optional[Guard], lim: Optional[DockerLimits] = None) -> O
     why = g.violation(tool, inp) if g else None
     if why:
         return deny_reason(why)
-    why = worktree_violation(tool, inp, d.get("cwd"))
+    why = worktree_violation(tool, inp, d.get("cwd")) or nested_claude_violation(tool, inp)
     if why:
         return f"Blockiert: {why}."
     why = lim.violation(tool, inp) if lim else None
@@ -365,9 +611,10 @@ def cli_settings() -> Optional[str]:
     """--settings JSON for a `claude -p` run (always: the worktree check)."""
     cmd = f"{shlex.quote(sys.executable)} -m agent_team.guard"
     from . import browser_guard  # the logged-in browser: no actions in the user's name unattended
+    from . import mcp_guard      # account connectors and plugin servers: never unattended
     return json.dumps({"hooks": {"PreToolUse": [
         {"matcher": MATCHER, "hooks": [{"type": "command", "command": cmd}]},
-        browser_guard.cli_settings_hook()]}})
+        browser_guard.cli_settings_hook(), mcp_guard.cli_settings_hook()]}})
 
 
 def main() -> None:

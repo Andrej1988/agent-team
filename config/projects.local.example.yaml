@@ -4,6 +4,10 @@
 #             templates/team-webapp — outside the repo, so the company repo
 #             gets no agent files
 #   chat:     channels; the shortest cwd is the project root (= the repo)
+#             MCP tools (account connectors, plugins) are refused in every
+#             channel; `connectors: read` or `ask` on a channel opens them
+#             with approval cards, `mcp_servers: [name]` on the project names
+#             its own servers (docs/DOCKER.md, "Konnektoren und MCP-Werkzeuge")
 projects:
   webapp:
     name: My Webapp

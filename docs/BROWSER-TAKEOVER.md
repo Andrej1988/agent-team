@@ -81,6 +81,8 @@ anything behind a login.
 - Chat channel option `browser_mcp: http://<browser>:8931/mcp` gives that
   channel the tools `mcp__browser__*` plus prompt rules (takeover for
   logins/captchas, explicit approval for every outward action).
+  All other MCP tools are refused unless configured (`mcp_guard.py`,
+  docs/DOCKER.md).
 
 - Web app: `AT_BROWSER_VIEWS` (`{"<project>": "http://<browser>:6080"}`)
   enables `/browser/<project>/…` (noVNC files + WebSocket, user only — the

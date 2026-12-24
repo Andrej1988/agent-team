@@ -35,7 +35,7 @@ import tasks_api  # base/tasks_api.py, on PYTHONPATH
 import yaml
 
 from .. import log_redaction
-from .. import budget, complexity, git_identity, guard, triggers
+from .. import budget, complexity, git_identity, guard, mcp_guard, triggers
 from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
@@ -59,6 +59,9 @@ from claude_agent_sdk import (
 # The worker never calls the chat service: should its token be set here by
 # mistake, at least the agents do not inherit it.
 os.environ.pop(chat_auth.ENV, None)
+# Unattended sessions never use the account's connectors (mcp_guard.py): do
+# not even load them. Stage agents and what they start inherit this.
+os.environ.setdefault(mcp_guard.CONNECTORS_ENV, "false")
 
 # ---- Logging --------------------------------------------------------------
 
@@ -554,7 +557,9 @@ def headless_hooks() -> dict:
                                            "permissionDecisionReason": pipeline.NO_BACKGROUND_REASON}}
         return {}
 
-    return {"PreToolUse": [*guard.sdk_matchers(), HookMatcher(matcher="Bash", hooks=[no_background])]}
+    return {"PreToolUse": [*guard.sdk_matchers(), HookMatcher(matcher="Bash", hooks=[no_background]),
+                           HookMatcher(matcher=mcp_guard.MATCHER, hooks=[mcp_guard.headless_hook],
+                                       timeout=mcp_guard.HOOK_TIMEOUT_S, on_failure="block")]}
 
 
 async def _run_agent_session(

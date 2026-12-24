@@ -47,7 +47,7 @@ from typing import Any, Optional
 
 import tasks_api
 
-from .. import budget, decisions, guard, triggers, untrusted
+from .. import budget, decisions, guard, mcp_guard, triggers, untrusted
 from . import pipeline, suites, usage
 
 log = logging.getLogger("tasks-worker")
@@ -280,12 +280,16 @@ async def _run_agent(prompt: str, model: Optional[str], cwd: str,
     settings = guard.cli_settings()
     if settings:
         cmd += ["--settings", settings]
+    own: list[str] = []
     if mcp_config is not None:
         cmd += ["--mcp-config", str(mcp_config)]
+        own = list(json.loads(Path(mcp_config).read_text()).get("mcpServers") or {})
     # One-shot run: nothing can use a background result. Without this a command
     # that hits its Bash timeout moves to the background, `claude -p` waits for
     # it and takes one more turn — whose "it was stopped" text became the report.
-    env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+    # No account connectors; of the MCP tools only the run's own server (the
+    # browser above) and the project's pass the hook (mcp_guard.py).
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", **mcp_guard.headless_env(own)}
     proc = await asyncio.create_subprocess_exec(
         *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

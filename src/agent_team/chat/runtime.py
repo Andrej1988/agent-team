@@ -55,7 +55,7 @@ from claude_agent_sdk import (
 
 from .. import budget, git_identity, guard, limit_notice, memory_share, projects, untrusted
 from ..agent_notes import QUIET_NOTE
-from .. import browser_guard
+from .. import browser_guard, mcp_guard
 from ..log_redaction import redact
 from ..system import owned as system_owned
 from ..worker import docker_gc
@@ -285,6 +285,23 @@ def browser_options(ch) -> dict:
     if not getattr(ch, "browser_mcp", None):
         return {}
     return {"mcp_servers": {"browser": {"type": "http", "url": ch.browser_mcp}}}
+
+
+def own_mcp_servers(ch) -> set[str]:
+    """MCP servers whose tools are not account connectors or plugins: the
+    channel's browser and the servers the project names as its own."""
+    own = {"browser"} if getattr(ch, "browser_mcp", None) else set()
+    try:
+        own |= {mcp_guard.norm(s) for s in projects.get(ch.project).mcp_servers}
+    except projects.UnknownProject:
+        pass
+    return own
+
+
+def connector_env(ch) -> dict:
+    """A channel that keeps connectors locked does not load them at all; a
+    `claude` started from its Bash inherits that."""
+    return {} if ch.connectors in ("read", "ask") else {mcp_guard.CONNECTORS_ENV: "false"}
 
 
 LEAD_RULES = """\
@@ -915,6 +932,38 @@ class ChannelRuntime:
 
         return hook
 
+    def make_mcp_hook(self):
+        """MCP tools (account connectors, plugin servers): refused unless the
+        channel opts in; then the user approves each writing call — or every
+        call — on a card with tool, recipients and content (mcp_guard.py)."""
+        async def hook(input_data: dict, tool_use_id, context):
+            tool, inp = (input_data or {}).get("tool_name") or "", (input_data or {}).get("tool_input") or {}
+            try:
+                kind = mcp_guard.classify(tool, self.ch.connectors, own_mcp_servers(self.ch))
+                if kind is None:
+                    return {}
+                if kind == "deny":
+                    return mcp_guard.deny_output(mcp_guard.off_reason(tool))
+                detail = mcp_guard.card_detail(tool, inp, redact)
+                if detail is None:
+                    return mcp_guard.deny_output(
+                        "Blockiert: Der Aufruf ist zu groß, um ihn vollständig auf der Freigabe-Karte zu zeigen.")
+                decision = await self.ask_approval(tool, "Konnektor: Aufruf im Namen des Nutzers", detail)
+            except Exception:
+                log.exception("[%s] MCP check failed for %s", getattr(self.ch, "id", "?"), tool)
+                return mcp_guard.deny_output("Blockiert: Die Prüfung des MCP-Werkzeugs ist fehlgeschlagen.")
+            if decision == "once":
+                return {}
+            return mcp_guard.deny_output(
+                "The user did not approve this call. Don't retry it; ask them in the chat.")
+
+        return hook
+
+    def mcp_matchers(self) -> list:
+        """Every session gets the MCP check; a failing or hanging hook blocks."""
+        return [HookMatcher(matcher=mcp_guard.MATCHER, hooks=[self.make_mcp_hook()],
+                            timeout=APPROVAL_TIMEOUT + 60, on_failure="block")]
+
     def make_scope_hook(self):
         """Refuse tool calls that reach into another project's folders (scope.py)."""
         async def hook(input_data: dict, tool_use_id: Optional[str], context):
@@ -1164,6 +1213,7 @@ class ChannelRuntime:
                     *([HookMatcher(matcher=browser_guard.MATCHER, hooks=[self.make_browser_hook()],
                                    timeout=APPROVAL_TIMEOUT + 60, on_failure="block")]
                       if self.ch.browser_mcp else []),
+                    *self.mcp_matchers(),
                 ]},
                 disallowed_tools=DISALLOWED_TOOLS, model=model, resume=resume,
                 # Attached images live outside the cwd; let the agent read them
@@ -1172,6 +1222,7 @@ class ChannelRuntime:
                 system_prompt={"type": "preset", "preset": "claude_code", "append": self.handoff_append() + QUIET_NOTE + scope.prompt_note(self.ch.project)
                                + (BROWSER_NOTE if self.ch.browser_mcp else "")},
                 env={**git_identity.chat(self.ch.id), **guard.docker_env(self.ch.project),
+                     **connector_env(self.ch),
                      **docker_gc.chat_label_env(self.ch.project, self.ch.id, self.ch.task_id)},
                 max_buffer_size=SDK_MAX_BUFFER_BYTES,
                 **browser_options(self.ch),
