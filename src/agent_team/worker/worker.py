@@ -1399,6 +1399,11 @@ async def stage_one(task: dict, stage: dict) -> None:
             await asyncio.to_thread(workspace.write_state, WS, tid)
             if repos:
                 log.info("[task %s] %s committed on %s: %s", tid, kind, workspace.branch(tid), ", ".join(repos))
+            left = await asyncio.to_thread(workspace.left_out, WS, tid)
+            if left:
+                await _safe_append(tid, kind, _event("text", text=(
+                    "⚠️ Nicht committet (Name sieht nach Geheimnis aus): " + ", ".join(left[:20])
+                    + ". Keine Stufe kann das committen — bitte von Hand prüfen und committen.")))
         except Exception:  # noqa: BLE001 — never lose the stage result over this
             log.exception("[task %s] %s: commit on the task branch failed", tid, kind)
 

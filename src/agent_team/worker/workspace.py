@@ -54,6 +54,12 @@ MAX_DIFF_CHARS = 400_000
 _SECRET_RE = re.compile(r"(^|/)(\.env(\.[^/]*)?|[^/]*\.env|[^/]*\.(pem|key)|id_rsa[^/]*|[^/]*\.secret)$")
 
 
+# The one exception: a template the repo already tracks, see ``_template_ok``.
+_TEMPLATE_NAME = ".env.example"
+_TEMPLATE_LINE_RE = re.compile(r"\s*(#.*|[A-Za-z_][A-Za-z0-9_]*=)?\s*$")   # blank, comment, KEY= without a value
+_REAL_VALUE_MIN = 8   # shorter values of a real .env ("1", "true", a port) say nothing
+
+
 class GitError(RuntimeError):
     pass
 
@@ -232,17 +238,98 @@ def worktrees(lay: Layout, task_id: int) -> list[tuple[str, Path]]:
     return out
 
 
+def _live_link(lay: Layout, f: Path) -> bool:
+    return f.is_symlink() and str(os.readlink(f)).startswith(str(lay.main_root))
+
+
+def _real_env_values(p: Path) -> set[str]:
+    """Values of the real env files lying in this worktree (the copies
+    ``_copy_env_files`` made, or what a stage created): what must never show
+    up in a template."""
+    vals = set()
+    for rel in _git(p, "ls-files", "--others", "--cached", "-z", "--", "*.env", check=False).split("\0"):
+        f = p / rel
+        if not rel or f.is_symlink() or not f.is_file():
+            continue
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            _, sep, v = ln.partition("=")
+            v = v.strip().strip("'\"")
+            if sep and not ln.lstrip().startswith("#") and len(v) >= _REAL_VALUE_MIN:
+                vals.add(v)
+    return vals
+
+
+def _template_ok(p: Path, path: str) -> bool:
+    """A secret-looking name the worker commits all the same: ``.env.example``
+    that HEAD already tracks, when every added line is blank, a comment or a
+    ``KEY=`` without a value, and none repeats a value of a real env file of
+    this worktree. Anything else stays out and is reported (``left_out``)."""
+    f = p / path
+    if path.rsplit("/", 1)[-1] != _TEMPLATE_NAME or f.is_symlink() or not f.is_file():
+        return False
+    if not _ok(p, "cat-file", "-e", f"HEAD:{path}"):
+        return False
+    try:
+        added = [ln[1:] for ln in _git(p, "diff", "HEAD", "-U0", "--no-color", "--no-ext-diff", "--", path).splitlines()
+                 if ln.startswith("+") and not ln.startswith("+++")]
+    except GitError:
+        return False
+    if not all(_TEMPLATE_LINE_RE.match(ln) for ln in added):
+        return False
+    real = _real_env_values(p)
+    return not any(v in ln for ln in added for v in real)
+
+
+def _kept_out(lay: Layout, p: Path, path: str) -> bool:
+    """``commit`` never takes this path: a link to the live checkout, or a
+    name that looks like a secret (but see ``_template_ok``)."""
+    return _live_link(lay, p / path) or (bool(_SECRET_RE.search(path)) and not _template_ok(p, path))
+
+
+def left_out(lay: Layout, task_id: int) -> list[str]:
+    """Changed or new files in the task's worktrees that ``commit`` leaves out
+    because their name looks like a secret, as ``<repo>/<path>``. No stage can
+    commit them either, so the stages and the user are told (worker,
+    ``prompt_section``). Ignored files (the copied ``.env``) are nobody's
+    change and not listed."""
+    out = []
+    for name, p in worktrees(lay, task_id):
+        try:
+            entries = _git(p, "status", "--porcelain", "-z", "--untracked-files=all").split("\0")
+        except GitError:
+            continue
+        skip = False
+        for e in entries:
+            if skip or len(e) < 4:      # the second path of a rename
+                skip = False
+                continue
+            skip = e[0] in "RC"
+            path = e[3:]
+            f = p / path
+            if path.endswith("/") or _live_link(lay, f) or not _SECRET_RE.search(path) or _template_ok(p, path):
+                continue
+            out.append(f"{name}/{path}" if name else path)
+    return sorted(out)
+
+
 def commit(lay: Layout, task_id: int, message: str, env: Optional[dict] = None) -> list[str]:
     """Commit everything a stage left in the task's worktrees (without
-    secrets and the links to the live checkout). Returns the repos committed."""
+    secrets and the links to the live checkout). Returns the repos committed;
+    what the secret filter left out is logged and listed by ``left_out``."""
     done = []
     for name, p in worktrees(lay, task_id):
         _git(p, "add", "-A", env=env)
         staged = [s for s in _git(p, "diff", "--cached", "--name-only", "-z").split("\0") if s]
-        drop = [s for s in staged if _SECRET_RE.search(s) or ((p / s).is_symlink()
-                and str(os.readlink(p / s)).startswith(str(lay.main_root)))]
+        drop = [s for s in staged if _kept_out(lay, p, s)]
         if drop:
             _git(p, "reset", "-q", "--", *drop)
+            secret = [f"{name}/{s}" if name else s for s in drop if not _live_link(lay, p / s)]
+            if secret:
+                log.warning("task %s: not committed (name looks like a secret): %s", task_id, ", ".join(secret))
         if _ok(p, "diff", "--cached", "--quiet"):
             continue
         _git(p, "commit", "-q", "-m", message, env=env)
@@ -591,6 +678,13 @@ def prompt_section(lay: Layout, task_id: int) -> str:
     ws = lay.ws(task_id)
     b = branch(task_id)
     trees = [n or "(Projekt-Wurzel)" for n, _ in worktrees(lay, task_id)]
+    out = left_out(lay, task_id)
+    left = ("\n  **Changed here but left out of the commits for that reason: "
+            + ", ".join(f"`{x}`" for x in out[:20]) + ".** No stage can commit these, and a re-run does\n"
+            "  not change that: it is not a reason to fail a stage or a review. Name the\n"
+            "  file in your result as something the user must commit by hand (or keep\n"
+            "  its change to comments and empty `KEY=` lines if it is a tracked\n"
+            "  `.env.example`).") if out else ""
     return f"""### Your workspace — isolated (binding, overrides paths in your role text)
 You work in `{ws}` on branch `{b}`: a git worktree per repo of this task
 ({", ".join(trees) or "none"}), not the live checkout `{lay.main_root}`.
@@ -601,7 +695,11 @@ into them. To change another repo, first make it a worktree:
   this workspace (`$AT_TASK_WORKSPACE`); test containers mount from here,
   e.g. `docker run --rm -v {ws}/<repo>:/app …`.
 - You need not commit: the worker commits what you changed on `{b}` after
-  your stage. Never push, never merge into the live branch, never open a
+  your stage — except files whose name looks like a secret (`.env*`, `*.env`,
+  `*.pem`, `*.key`, `*.secret`, `id_rsa*`): those it never commits. The one
+  exception is an `.env.example` the repo already tracks, as long as you add
+  only comments and `KEY=` lines without a value.{left}
+- Never push, never merge into the live branch, never open a
   pull request — the user's "Übernehmen" does that. If your goal is
   to resolve a conflict with the live branch: `git -C {ws}/<repo> merge <live
   branch>` in the worktree, resolve, commit the merge (keep both sides'

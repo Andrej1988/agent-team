@@ -381,3 +381,74 @@ def test_done_cleanup_root_repo_with_sub_worktrees(tmp_path, monkeypatch):
     ws = workspace.ensure(lay, 4, ["app"])
     assert workspace.cleanup(lay, 4, force=False) is True
     assert not ws.exists()
+
+
+# ---- templates such as .env.example and what the secret filter leaves out ----
+
+def _with_template(system) -> None:
+    repo = system.main_root / "swing"
+    (repo / ".env.example").write_text("# settings\nTOKEN=\n")
+    (repo / ".env.local").write_text("MODE=dev\n")
+    git(repo, "add", "-f", ".env.example", ".env.local")
+    git(repo, "commit", "-q", "-m", "templates")
+
+
+def test_commit_takes_tracked_env_example_with_comments_and_empty_values(system):
+    _with_template(system)
+    ws = workspace.ensure(system, 20, ["swing"])
+    (ws / "swing" / ".env.example").write_text("# settings\nTOKEN=\n\n# new switch, default on\n#FEATURE=1\nFEATURE_MAX=\n")
+    assert workspace.commit(system, 20, "Task #20 Stufe 1", ENV) == ["swing"]
+    assert ".env.example" in git(ws / "swing", "show", "--name-only", "HEAD")
+    assert workspace.left_out(system, 20) == []
+    assert git(ws / "swing", "status", "--porcelain").strip() == ""
+
+
+def test_commit_leaves_env_example_with_a_value_out_and_reports_it(system, caplog):
+    _with_template(system)
+    ws = workspace.ensure(system, 21, ["swing"])
+    (ws / "swing" / "a.py").write_text("x = 2\n")
+    (ws / "swing" / ".env.example").write_text("# settings\nTOKEN=abc123\n")
+    with caplog.at_level("WARNING", logger="agent-team"):
+        assert workspace.commit(system, 21, "Task #21 Stufe 1", ENV) == ["swing"]
+    assert ".env.example" not in git(ws / "swing", "show", "--name-only", "HEAD")
+    assert workspace.left_out(system, 21) == ["swing/.env.example"]
+    assert "swing/.env.example" in caplog.text
+    # only left-out files changed: no commit, still reported
+    assert workspace.commit(system, 21, "nothing", ENV) == []
+    assert workspace.left_out(system, 21) == ["swing/.env.example"]
+    # the change is kept: a done task's worktree is not cleaned away with it
+    assert workspace.cleanup(system, 21, force=False) is False
+
+
+def test_commit_leaves_env_example_out_when_a_comment_holds_a_real_env_value(system):
+    _with_template(system)
+    ws = workspace.ensure(system, 22, ["swing"])
+    (ws / "swing" / ".env").write_text("API_KEY='sk-live-0123456789'\nSHORT=1\n")
+    (ws / "swing" / ".env.example").write_text("# settings\nTOKEN=\n# e.g. sk-live-0123456789\n")
+    assert workspace.commit(system, 22, "Task #22 Stufe 1", ENV) == []
+    assert workspace.left_out(system, 22) == ["swing/.env.example"]
+    # a short real value ("1") does not block a harmless comment
+    (ws / "swing" / ".env.example").write_text("# settings\nTOKEN=\n#FEATURE=1\n")
+    assert workspace.commit(system, 22, "Task #22 Stufe 2", ENV) == ["swing"]
+
+
+def test_commit_leaves_new_templates_and_other_env_files_out(system):
+    _with_template(system)
+    ws = workspace.ensure(system, 23, ["swing"])
+    (ws / "swing" / "sub").mkdir()
+    (ws / "swing" / "sub" / ".env.example").write_text("# new template\nTOKEN=\n")   # not in HEAD yet
+    (ws / "swing" / ".env.local").write_text("MODE=dev\n# note\n")                   # tracked, not a template
+    assert workspace.commit(system, 23, "Task #23 Stufe 1", ENV) == []
+    assert workspace.left_out(system, 23) == ["swing/.env.local", "swing/sub/.env.example"]
+    # the ignored copy of the live .env is nobody's change
+    assert (ws / "swing" / ".env").exists()
+
+
+def test_prompt_section_names_left_out_files(system):
+    _with_template(system)
+    ws = workspace.ensure(system, 24, ["swing"])
+    assert "left out" not in workspace.prompt_section(system, 24).lower().split("secrets")[-1]
+    (ws / "swing" / ".env.example").write_text("# settings\nTOKEN=abc123\n")
+    text = workspace.prompt_section(system, 24)
+    assert "`swing/.env.example`" in text
+    assert "not a reason to fail" in text
