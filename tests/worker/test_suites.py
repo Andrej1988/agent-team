@@ -643,7 +643,9 @@ def test_new_test_green_without_the_change_is_vacuous(system):
 
 def test_end_gate_runs_changed_repos_only(system):
     ws = workspace.ensure(system, 5, ["app", "lib"])
-    assert test_gate.end_gate(system, 5, CFG) is None          # nothing changed
+    ev = test_gate.end_gate(system, 5, CFG)                    # nothing changed: said, not silent
+    assert ev["ok"] and ev["ran"] == [] and ev["skipped"] == {
+        "app": "nicht geändert", "lib": "keine Test-Suite eingerichtet"}
     (ws / "app" / "a.py").write_text("x = 3\n")
     ev = test_gate.end_gate(system, 5, CFG)
     assert ev["ok"] is False and ev["repos"]["app"]["failed"] == ["t::x"]

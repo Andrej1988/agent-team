@@ -12,6 +12,9 @@ team.yaml::
         admit_min: 20               # optional: longest wait for shared memory (see "Clock")
         selects_tests: true         # the command passes $AT_PYTEST_ARGS to pytest
         counts: true                # optional: green needs a passed test in the output (see "Green")
+        slow_on_change:             # optional: slow tests a task runs when it touches their subject
+          - paths: ["src/engine/**"]
+            tests: [tests/test_engine_slow.py]
     test_suites_live:               # daily run on the live checkout
       hour: 3                       # local time, default 3
       channel: myproject-tests      # where a red suite is reported
@@ -45,6 +48,12 @@ pytest's and always for suites with ``selects_tests`` (those are pytest).
 run that selected no file (``$AT_PYTEST_ARGS`` names none of a sub-folder)
 says so with a line "keine ausgewählten Tests …" / "no selected tests …".
 
+Slow tests of a task: when the task changed a file that matches one of
+``slow_on_change``'s ``paths`` (fnmatch on the repo-relative path, ``**`` = any
+depth) or one of its ``tests``, the end gate and "Übernehmen" pass
+``AT_SLOW_FILES="<file> …"``; the command runs them after its normal run, within
+the same ``timeout_min``.
+
 Full mode: slow tests that the normal run leaves out. A suite with
 ``timeout_full_min`` gets a second run at night (and only there: tasks,
 "Übernehmen", a manual or a late catch-up run stay fast; ``live_run.py``) with
@@ -66,14 +75,19 @@ subset: a test that is not run cannot fail.
 
 Where they run:
 
-- **start of a task** (first implement stage, repos the task names): the
-  starting point must be green. Red → the stage asks the user whether the
-  task repairs it too or stops.
-- **end of the last implement stage** (repos the task changed): red turns the
-  stage's verdict into ``fail`` (backend, ``tasks/db.complete_stage``), which
-  sends the task back for a fix; the same repo red twice blocks it.
+- **start of a task** (first implement stage, repos the task names): what is
+  red already is told to the agent as "not your job"; only a starting point
+  the end gate could not tell apart later (broken imports, a suite without
+  ``selects_tests``) makes the stage ask the user.
+- **end of the last implement stage** (repos the task changed; release stages
+  do not count): red turns the stage's verdict into ``fail`` (backend,
+  ``tasks/db.complete_stage``), which sends the task back for a fix; the same
+  repo red twice blocks it.
 - **"Übernehmen"** (after the rebase onto the live branch, before the live
   checkout moves): exactly the code that lands must be green.
+
+Tests that fail on the live branch too, with the same error, do not hold a task
+up (``test_gate.compare_live``); a run without a verdict is repeated once later.
 - **daily on the live checkout** (``live_run.py``): catches commits made
   outside tasks.
 
@@ -83,6 +97,7 @@ run (``_Queue``). Every run leaves one line in ``history.jsonl``.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import posixpath
 import logging
@@ -172,6 +187,8 @@ class Suite:
     admit_s: int = DEFAULT_ADMIT_MIN * 60
     # Green needs "N passed": True / False, None = when the output is pytest's.
     counts: Optional[bool] = None
+    # slow_on_change: ((path globs, slow test files), …)
+    slow: tuple = ()
 
     @property
     def strict(self) -> bool:
@@ -200,6 +217,14 @@ class Result:
     errors: dict = field(default_factory=dict)      # failed id -> its error line, where printed
     dirty: bool = False          # daily run: the checkout had uncommitted changes …
     moved: bool = False          # … or changed its commit during the run
+    # Task gates (test_gate.py): the failed tests that are red on the live
+    # branch too, why others are not (or could not be compared), the live commit.
+    known: list[str] = field(default_factory=list)
+    compare: str = ""
+    live: str = ""
+    first_kind: str = ""         # kind of the first attempt when this is the later repeat
+    last_test: str = ""          # time limit: the last test the output names
+    other_red: str = ""          # the command names a reason besides failed tests
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -253,7 +278,7 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
         if team_dir is not None:
             cmd = cmd.replace("{team}", shlex.quote(str(team_dir)))
         out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")), full_s,
-                               admit_s, counts)
+                               admit_s, counts, _slow_rules(str(repo), spec.get("slow_on_change")))
     return out
 
 
@@ -290,6 +315,40 @@ def reload(old: dict[str, Suite], team_dir: Path) -> dict[str, Suite]:
     if new != old and not first:
         log.info("test suites reloaded from team.yaml: %s", ", ".join(sorted(new)))
     return new
+
+
+def _slow_rules(repo: str, raw) -> tuple:
+    """team.yaml ``slow_on_change`` -> ((globs, test files), …); bad entries are skipped."""
+    out = []
+    for rule in raw if isinstance(raw, list) else [raw] if raw else []:
+        paths, tests = (rule.get("paths"), rule.get("tests")) if isinstance(rule, dict) else (None, None)
+        paths, tests = ([v] if isinstance(v, str) else v for v in (paths, tests))
+        if (not isinstance(paths, list) or not isinstance(tests, list) or not tests
+                or not all(isinstance(v, str) and v.strip() for v in paths + tests)
+                or any(re.search(r"\s|^-|^/", t) for t in tests)):
+            log.warning("team.yaml test_suites.%s: slow_on_change entry %r needs paths and tests (repo-relative "
+                        "files without spaces) — skipped", repo, rule)
+            continue
+        out.append((tuple(paths), tuple(tests)))
+    return tuple(out)
+
+
+def _glob(pattern: str) -> re.Pattern:
+    """fnmatch, with ``**/`` also matching no folder at all."""
+    parts = [re.sub(r"^\(\?s:(.*)\)\\[Zz]$", r"\1", fnmatch.translate(p), flags=re.S)
+             for p in pattern.split("**/")]
+    return re.compile("(?s:" + "(?:.*/)?".join(parts) + r")\Z")
+
+
+def slow_files(suite: Suite, changed: list[str]) -> list[str]:
+    """The slow test files a task that changed these files has to run."""
+    out: list[str] = []
+    for paths, tests in suite.slow:
+        if any(_glob(p).match(f) for p in paths for f in changed):
+            out += tests
+        else:
+            out += [t for t in tests if t in changed]
+    return list(dict.fromkeys(out))
 
 
 def container_name(scope: str, repo: str) -> str:
@@ -376,6 +435,29 @@ def parse(output: str, stderr: str = "") -> tuple[str, list[str]]:
     p = analyse(output, stderr)
     return p.summary, p.failed
 
+
+_NOW_RE = (re.compile(r"^\s*File \"(?:/app/)?([^\"]*\.py)\", line \d+,? in (test\w*)"),      # faulthandler
+           re.compile(r"^(?:\[gw\d+\].*?\s)?(\S+\.py::\S+)(?:\s|$)"),                         # pytest -v
+           re.compile(r"^(\S+\.py)\s+[.FEsxX]*\s*(?:\[\s*\d+%\])?$"))                          # pytest
+
+
+def last_test(text: str) -> str:
+    """The test a cut-off run was at, as far as its output names one: a stack
+    dump first, else the last test or test file mentioned ("" = none)."""
+    lines = _ANSI_RE.sub("", text or "").splitlines()
+    for m in map(_NOW_RE[0].match, reversed(lines)):
+        if m:
+            return f"{m.group(1)}::{m.group(2)}"
+    for ln in reversed(lines):
+        m = _NOW_RE[1].match(ln) or _NOW_RE[2].match(ln)
+        if m:
+            return m.group(1)
+    return ""
+
+
+# A command may count more than failed tests as red (e.g. tests skipped because
+# their environment is missing); it says so in a line with these words.
+_OTHER_RED_RE = re.compile(r"^.*\b(?:counts as red|zählt als rot|zählen als rot)\b.*$", re.M | re.I)
 
 LOST, CRASHED = "lost", "crashed"
 
@@ -517,6 +599,17 @@ def caller(gate: str, task: Optional[int] = None, priority: int = PRIO_TASK,
         yield
     finally:
         _CALLER.reset(token)
+
+
+def note_wait(ahead: str) -> None:
+    """Tell the current caller's chat what it waits for."""
+    on_wait = _CALLER.get().on_wait
+    if on_wait is None:
+        return
+    try:
+        on_wait(ahead)
+    except Exception as e:  # noqa: BLE001 — a note, never a reason not to test
+        log.warning("queue note failed: %s", e)
 
 
 def abnormal(res: "Result") -> bool:
@@ -913,6 +1006,10 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
         summary = f"kein Speicher frei (nach {admit / 60:.0f} min Warten)"
     res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, [] if ok else failed, tail, head,
                  cov, results, kind, round(end.waited, 1), 0.0, part.counts, {} if ok else parsed.errors)
+    if end.stop == "timeout":
+        res.last_test = last_test(text)[:300]
+    other = _OTHER_RED_RE.search(text)
+    res.other_red = other.group(0).strip()[:300] if other and not ok else ""
     log.info("suite %s (%s): %s in %.0fs — %s%s", suite.repo, path, "green" if res.ok else f"RED ({kind})",
              res.seconds, summary, f" · {full_text(results)}" if results is not None else "")
     return res, again
@@ -1141,7 +1238,7 @@ def _took(r: Result) -> str:
 
 def short(results: list[Result]) -> str:
     """One line per repo for the chat."""
-    return "\n".join(f"{'✅' if r.ok else '❌'} {r.repo}: {r.summary or ('grün' if r.ok else 'rot')}"
+    return "\n".join(f"{('⚠️' if r.known else '✅') if r.ok else '❌'} {r.repo}: {r.summary or ('grün' if r.ok else 'rot')}"
                      f" ({_took(r)})" + (f" · {full_text(r.full)}" if r.full is not None
                                          and full_text(r.full) not in r.summary else "")
                      for r in results)
@@ -1158,7 +1255,9 @@ KIND_TEXT = {
 
 def failed_lines(r: Result, limit: int = MAX_FAILED) -> list[str]:
     """The failed tests with their error line, cut for display."""
-    out = [t + (f" — {r.errors[t][:160]}" if r.errors.get(t) else "") for t in r.failed[:limit]]
+    known = set(r.known)
+    out = [t + (f" — {r.errors[t][:160]}" if r.errors.get(t) else "")
+           + (" (schon auf dem Live-Stand rot)" if t in known and not r.ok else "") for t in r.failed[:limit]]
     if len(r.failed) > limit:
         out.append(f"… und {len(r.failed) - limit} weitere")
     return out
@@ -1168,11 +1267,20 @@ def report(results: list[Result], tail: bool = True) -> str:
     """Readable report; failing repos with their failed tests (and output tail)."""
     parts = [short(results)]
     for r in results:
+        if r.ok and r.known:
+            parts.append(f"\n**{r.repo}** — nur Tests rot, die mit demselben Fehler auch auf dem Live-Stand rot "
+                         "sind (nicht durch diesen Task):\n" + "\n".join(f"- {t}" for t in failed_lines(r)))
         if r.ok:
             continue
         block = f"\n**{r.repo}** — Exit {r.code if r.code is not None else '–'}"
         if abnormal(r):
             block += " — " + KIND_TEXT.get(r.kind, KIND_TEXT["infra"])
+            if r.first_kind:
+                block += " (auch beim zweiten Versuch)"
+            if r.last_test:
+                block += f"\nZuletzt lief: {r.last_test}"
+        if r.compare:
+            block += f"\n{r.compare}"
         if r.failed:
             block += "\n" + "\n".join(f"- {t}" for t in failed_lines(r))
         if tail and r.tail:
@@ -1185,7 +1293,9 @@ def evidence(results: list[Result]) -> dict:
     """What the backend's stage gate reads (``tasks/db.complete_stage``)."""
     return {"ok": all_green(results),
             "repos": {r.repo: {"ok": r.ok, "summary": r.summary, "failed": r.failed[:MAX_FAILED],
-                               "failed_n": len(r.failed), "head": r.head, "kind": r.kind, "waited": r.waited}
+                               "failed_n": len(r.failed), "head": r.head, "kind": r.kind, "waited": r.waited,
+                               "known": r.known[:MAX_FAILED], "known_n": len(r.known), "compare": r.compare,
+                               "first_kind": r.first_kind, "last_test": r.last_test}
                       for r in results},
             "report": report(results)[:6000]}
 
@@ -1260,7 +1370,7 @@ def live_message(results: list[Result], before: dict) -> Optional[tuple[str, str
         text = "\n".join(notes + ([""] if notes else [])) + report(results)
         if tests:
             text += ("\n\nDer Live-Stand ist rot — das muss vor jedem Task in diesen Repos "
-                     "repariert werden (Tasks prüfen ihren Ausgangsstand und fragen dann nach).")
+                     "repariert werden (Tasks laufen weiter: was hier rot ist, zählt bei ihnen nicht als ihr Fehler).")
         return title, text, "important"
     if healed:
         return "Tests wieder grün: " + ", ".join(healed), "\n".join([short(results)] + notes), "info"
