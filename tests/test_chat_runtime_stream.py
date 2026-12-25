@@ -471,3 +471,49 @@ def test_turn_cut_off_by_a_restart_is_closed_at_start(tmp_path, monkeypatch):
     assert not rt.close_interrupted_turn()                  # once only; an idle chat stays untouched
     assert not runtime.ChannelRuntime(projects.Channel(id="other-chat", project="demo", label="O", cwd="/tmp"),
                                       None).close_interrupted_turn()
+
+
+def started(tid, desc="Workflow"):
+    from claude_agent_sdk import TaskStartedMessage
+    return TaskStartedMessage(subtype="task_started", data={}, task_id=tid, description=desc, uuid="u", session_id="s")
+
+
+def finished(tid):
+    return TaskNotificationMessage(subtype="task_notification", data={}, task_id=tid, status="completed",
+                                   output_file="", summary="done", uuid="n", session_id="s")
+
+
+def test_background_work_after_the_turn_counts_as_working(tmp_path, monkeypatch):
+    """A workflow with sub-agents runs on after the agent ended its turn: the
+    chat must not look idle, and the idle reaper must not kill it."""
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        turn = asyncio.create_task(rt._turn("prüf das Rezept"))
+        await _until(lambda: c.sent)
+        for m in (started("wf1"), say("Ich melde mich, wenn die Prüfer fertig sind."), result([c.sent[0][1]])):
+            await c.q.put(m)
+        await asyncio.wait_for(turn, 3)
+        assert rt.bg_running() == 1 and rt.info()["busy"] and rt.info()["bg_tasks"] == 1
+        rt.last_active -= 3600
+        assert not await rt.close_if_idle(60)           # would kill the workflow
+        await c.q.put(started("sh2", "sleep"))
+        await c.q.put(finished("wf1"))
+        await _until(lambda: "wf1" not in rt.bg_tasks)
+        await rt.drop_client(keep_session=True)         # the CLI's tasks end with it
+
+    asyncio.run(run())
+    bg = [e for e in chatlog.read_events("demo-chat") if e["type"] == "bg" and e.get("state")]
+    assert [(e["task"], e["state"], e["running"]) for e in bg] == [
+        ("wf1", "started", 1), ("sh2", "started", 2), ("wf1", "done", 1), ("sh2", "done", 0)]
+    assert not rt.info()["busy"] and rt.bg_running() == 0
+
+
+def test_restart_closes_background_tasks_of_the_old_process(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    ch = projects.Channel(id="demo-chat", project="demo", label="Demo", cwd="/tmp")
+    old = runtime.ChannelRuntime(ch, None)
+    old.log.append("bg", text="▶ wf", task="wf1", state="started", running=1)
+    assert runtime.ChannelRuntime(ch, None).close_interrupted_turn()
+    last = chatlog.read_events("demo-chat")[-1]
+    assert last["task"] == "wf1" and last["state"] == "done" and last["running"] == 0

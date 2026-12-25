@@ -366,6 +366,7 @@ export interface ChatLive {
   active_model: string | null
   perm: string
   busy: boolean
+  bg_tasks?: number
   session: string | null
   autopilot?: ChatAutopilot
   defaults: { backend: string; claude_model: string | null; codex_model: string | null; perm: string }
@@ -432,6 +433,10 @@ export interface ChatEvent {
   source?: string | null
   busy?: boolean
   auth?: boolean
+  // bg events: the background task, its change, how many the agent still waits for
+  task?: string
+  state?: 'started' | 'done' | 'detached' | null
+  running?: number
 }
 
 // Something that waits for me: a task (or one of its stages) in a state

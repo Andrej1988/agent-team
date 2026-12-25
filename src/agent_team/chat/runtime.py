@@ -659,6 +659,10 @@ class ChannelRuntime:
         self._quiet_wake = False
         self._wake_loud = False     # another task's notice awaits its answer
         self._bg_auq: set[str] = set()
+        # Background tasks of the session (Bash in the background, sub-agents,
+        # workflows): started, no end notice yet. While one runs, the agent is
+        # still at work although its turn ended; the app shows that.
+        self.bg_tasks: dict[str, str] = {}
         # uuids of the prompts of the running turn (first + steered) that no
         # result has covered yet; the turn ends when none is left.
         self._waiting: set[str] = set()
@@ -695,7 +699,8 @@ class ChannelRuntime:
             "id": self.ch.id, "project": self.ch.project, "label": self.ch.label, "cwd": self.ch.cwd,
             "backend": self.backend, "model": self.model(),
             "model_override": self.state.models.get(self.backend), "active_model": self.active_model,
-            "perm": self.perm, "busy": self.lock.locked(),
+            "perm": self.perm, "busy": self.lock.locked() or self.bg_busy or bool(self.bg_running()),
+            "bg_tasks": self.bg_running(),
             "session": self.state.session_ids.get(self.backend),
             "autopilot": self.autopilot_info(),
             "live": {"containers_paused": self.containers_paused_info()},
@@ -1039,13 +1044,34 @@ class ChannelRuntime:
         background because its Bash timeout ran out: the agent moved on long
         ago, so what it says about that stop is not an answer for the user."""
         text = fmt_bg(msg)
+        tid = str(getattr(msg, "task_id", "") or "")
+        state = None
+        if isinstance(msg, TaskStartedMessage) and tid:
+            self.bg_tasks[tid] = (msg.description or "").strip()[:120]
+            state = "started"
+        elif isinstance(msg, TaskNotificationMessage) and tid:
+            self.bg_tasks.pop(tid, None)
+            state = "done"
         if text:
-            self.log.append("bg", text=redact(text))
+            extra = {"task": tid, "state": state, "running": self.bg_running()} if state else {}
+            self.log.append("bg", text=redact(text), **extra)
         if not isinstance(msg, TaskNotificationMessage):
             return False
         known = msg.task_id in self._auto_bg
         self._auto_bg.discard(msg.task_id)
         return known and msg.status == "stopped" and _BG_TIME_LIMIT in (msg.summary or "")
+
+    def bg_running(self) -> int:
+        """Background tasks the agent still waits for (not the commands that
+        only went to the background because their Bash timeout ran out)."""
+        return len(set(self.bg_tasks) - self._auto_bg)
+
+    def _end_bg_tasks(self, why: str) -> None:
+        """The CLI is gone, and its background tasks with it."""
+        for tid, desc in list(self.bg_tasks.items()):
+            self.bg_tasks.pop(tid, None)
+            self.log.append("bg", text=f"🛑 bg task {tid} abgebrochen ({why})" + (f" — {desc}" if desc else ""),
+                            task=tid, state="done", running=self.bg_running())
 
     async def _consume_stream(self, client: ClaudeSDKClient) -> None:
         """bot.py _consume_stream: the only reader of receive_messages();
@@ -1073,6 +1099,7 @@ class ChannelRuntime:
             log.exception("[%s] stream from the agent broke", self.ch.id)
         if self.client is client:
             self.client, self.consumer, self.active_model = None, None, None
+            self._end_bg_tasks("Verbindung zum Agenten abgerissen")
             self._auto_bg.clear()
             self._quiet_wake = self._wake_loud = False
             asyncio.create_task(self._close_dead(client))
@@ -1166,6 +1193,9 @@ class ChannelRuntime:
             moved = auto_bg_id(msg)
             if moved:
                 self._auto_bg.add(moved)
+                if moved in self.bg_tasks:
+                    self.log.append("bg", text=f"· bg {moved}: läuft im Hintergrund weiter, der Agent wartet nicht darauf",
+                                    task=moved, state="detached", running=self.bg_running())
             for blk in getattr(msg, "content", []) or []:
                 if isinstance(blk, ToolResultBlock) and getattr(blk, "tool_use_id", None) not in auq_ids:
                     self.log.append("tool_result", text=redact(fmt_tool_result(blk)),
@@ -1257,6 +1287,7 @@ class ChannelRuntime:
         client, self.client = self.client, None
         self.active_model = None
         self.steers = 0
+        self._end_bg_tasks("Sitzung beendet")
         self._auto_bg.clear()       # the CLI's shells end with it
         self._quiet_wake = self._wake_loud = False
         consumer, self.consumer = self.consumer, None
@@ -1401,7 +1432,7 @@ class ChannelRuntime:
         open session is a CLI plus its MCP servers (~250 MB), and dozens of
         them filled the container until the OOM killer cut running turns.
         The session id stays, so the next message resumes the conversation."""
-        if (self.client is None or self.lock.locked() or self.pending
+        if (self.client is None or self.lock.locked() or self.pending or self.bg_running() or self.bg_busy
                 or time.monotonic() - self.last_active < idle_s):
             return False
         log.info("[%s] closing idle Claude session (%d min)", self.ch.id, (time.monotonic() - self.last_active) // 60)
@@ -1773,11 +1804,22 @@ class ChannelRuntime:
         since the app takes the last busy event as the state. Called once per
         channel when this process starts, before it runs any turn itself."""
         last = None
+        open_bg: dict[str, bool] = {}
         for ev in chatlog_tail(self.ch.id):
             if ev.get("type") == "busy":
                 last = ev
-        if not last or not last.get("busy") or self.lock.locked() or self.bg_busy:
+            elif ev.get("type") == "bg" and ev.get("task") and ev.get("state"):
+                if ev["state"] == "started":
+                    open_bg[ev["task"]] = True
+                else:
+                    open_bg.pop(ev["task"], None)
+        if self.lock.locked() or self.bg_busy or self.client is not None:
             return False
+        for tid in open_bg:     # their CLI ended with the old process
+            self.log.append("bg", text=f"🛑 bg task {tid} abgebrochen (Chat-Dienst neu gestartet)",
+                            task=tid, state="done", running=0)
+        if not last or not last.get("busy"):
+            return bool(open_bg)
         self.log.append("system", text="⚠️ Der Chat-Dienst wurde neu gestartet, die laufende Antwort ist "
                                        "abgebrochen. Bitte die letzte Nachricht noch einmal senden, die Sitzung "
                                        "bleibt erhalten.")
