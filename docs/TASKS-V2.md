@@ -242,8 +242,17 @@ Titel mit `[INFO]` geht nur in den Kanal.
   die zuletzt umsetzende Rolle in einer Sitzung im Arbeitsordner, beide
   Seiten bleiben erhalten. Das ist keine neue Stufe und zählt nicht gegen
   `max_stages`. Der Task-Chat bekommt Konflikt und Lösung als Meldung; die
-  Test-Suiten laufen danach auf dem zusammengeführten Stand. Klappt es
+  Test-Suiten laufen vor dem Übernehmen auf dem zusammengeführten Stand; der
+  Reviewer erfährt, wenn das Testergebnis zu einem älteren Commit gehört. Klappt es
   nicht, scheitert die Freigabe-Stufe wie bisher mit der Dateiliste.
+- **Test-Suiten** (`TEAMS.md`, Abschnitt „Test-Suiten“): Der Worker fährt die
+  ganzen Suiten am Ende der letzten Umsetzungs-Stufe (vor Review und Release) und
+  noch einmal beim Übernehmen. Tests, die mit demselben Fehler schon auf dem
+  Live-Stand rot sind, halten einen Task nicht auf, werden aber genannt.
+- **Scheitert „Übernehmen“**, kommt immer eine Meldung mit den Knöpfen „Erneut
+  übernehmen“ und „Lead soll das klären“. Sie unterscheidet rote Tests, Tests
+  ohne Ergebnis, einen Konflikt und einen Abbruch, nach dem der Stand des
+  Live-Ordners unklar ist.
 - **Stufen-Limit:** Stoppt ein Task, weil der neue Plan `max_stages`
   überschreiten würde, gibt es den Knopf „5 Stufen mehr erlauben & neu
   planen“ (`POST /plan` mit `more_stages`). Die Erhöhung gilt auch für den

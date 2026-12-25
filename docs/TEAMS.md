@@ -243,19 +243,72 @@ Ob die Tests grün sind, entscheidet Code, nicht der Agent (`worker/suites.py`,
 nicht läuft, kann nicht rot werden.
 
 1. **Start eines Tasks** (erste Umsetzungs-Stufe, nur die Repos, die der Task
-   nennt): Ist der Ausgangsstand rot, fragt die Stufe nach: mitreparieren
-   (dann muss der Task am Ende alles grün haben) oder anhalten.
+   nennt): Was schon rot ist, erfährt der Agent als „nicht deine Aufgabe“ (außer
+   der Task handelt davon), der Task läuft weiter. Kam die Suite zu keinem
+   Ergebnis (Zeitlimit, Speicher), steht dort „nicht gemessen“. Nachgefragt wird
+   nur, wenn das Ende alte und neue Fehler nicht trennen könnte: Import- oder
+   Sammelfehler, eine Suite ohne `selects_tests`. Dann: mitreparieren (am Ende
+   muss alles grün sein) oder anhalten.
 2. **Ende der letzten Umsetzungs-Stufe** (Repos, die der Task geändert hat;
-   Zwischenstufen dürfen rot sein, die Suiten laufen einmal am Ende): Rot
-   macht aus `pass` ein `fail` mit dem Befund `TESTS-<repo>`, der Task geht
-   zur Reparatur zurück (die Reparatur-Stufe ist dann die neue letzte);
-   dasselbe Repo zweimal hintereinander rot blockiert ihn.
+   Zwischenstufen dürfen rot sein). Freigabe-Rollen (`confirm_roles`) zählen
+   nicht als Umsetzung: die Prüfung läuft vor dem Review, auch wenn danach noch
+   ein Release kommt. Rot macht aus `pass` ein `fail` mit dem Befund
+   `TESTS-<repo>`, der Task geht zur Reparatur zurück (die Reparatur-Stufe ist
+   dann die neue letzte); dasselbe Repo zweimal hintereinander rot blockiert ihn.
 3. **„Übernehmen“** (nach dem Rebase auf den Live-Branch, bevor der
    Live-Ordner sich bewegt): genau der Stand, der übernommen würde. Rot =
-   nichts übernommen. Ein Commit, der schon grün war, läuft nicht noch einmal.
+   nichts übernommen. War derselbe Inhalt (Commit oder Dateibaum) am selben Tag
+   schon grün, läuft die Suite nicht noch einmal.
 4. **Täglich auf dem Live-Stand** (`test_suites_live`, `worker/live_run.py`):
    fängt auch Commits außerhalb von Tasks. `<control>/suites/live.run` startet
    einen schnellen Lauf sofort; der Nachtlauf kommt trotzdem.
+
+**Schon auf dem Live-Stand rot?** Ist ein Lauf bei 2 oder 3 rot, laufen genau
+die Dateien mit roten Tests noch einmal auf dem aktuellen Live-Commit (eigener
+Wegwerf-Worktree, `$AT_PYTEST_ARGS`). Ein Test gilt nur dann als alt, wenn er
+dort mit derselben Fehlerzeile scheitert (Adressen, Temp-Pfade und Uhrzeiten
+ausgenommen). Bleiben nur alte, geht es weiter: Befund `TESTS-BEKANNT-<repo>`
+(medium) und eine Meldung im Chat nennen sie. Sonst wird abgelehnt, die neuen
+stehen zuerst. Immer neu ist: ein Test in einer Datei, die der Task geändert hat,
+ein Test, den der Task-Text nennt, eine andere oder fehlende Fehlerzeile. Gar
+nicht verglichen wird ohne `selects_tests: true`, bei Import- und Sammelfehlern,
+wenn die Liste der roten Tests unvollständig ist, oder wenn der Befehl einen
+weiteren Grund für Rot nennt (eine Zeile mit „counts as red“ / „zählt als rot“).
+Verglichen wird die eine Zeile, die pytest hinter die Test-Id schreibt: hat ein
+`assert` einen eigenen Text, steht dort nur dieser, nicht die Werte.
+
+**Kein Ergebnis** (`timeout`, `admission`, `infra`) bei 2 oder 3: einmal wird
+5 Minuten später von selbst neu gemessen (nicht, wenn ohnehin schon rote Tests
+entscheiden). Danach:
+- zweimal dasselbe Zeitlimit: zurück an den Agenten, Befund
+  `TESTS-ZEITLIMIT-<repo>` mit dem zuletzt gelaufenen Test, falls die Ausgabe
+  einen nennt; bei „Übernehmen“ an den Lead;
+- alles andere: kein Testfehler, also auch kein Befund. Die Stufe wartet mit dem
+  Knopf „Tests noch einmal messen“ (nur die Prüfung läuft, kein Agent) bzw.
+  „Erneut übernehmen“. Nie gilt so ein Lauf als grün.
+
+**Langsame Tests zum Thema** (`slow_on_change`): Tests, die der normale Lauf
+auslässt, laufen bei 2 und 3 mit, wenn der Task ihren Gegenstand ändert:
+
+```yaml
+test_suites:
+  backend:
+    run: …
+    slow_on_change:
+      - paths: ["src/engine/**"]              # fnmatch, ** = beliebig tief
+        tests: [tests/test_engine_slow.py]    # Pfade ab Repo-Wurzel
+```
+
+Passt eine geänderte Datei auf `paths` oder ist sie selbst eine der `tests`,
+bekommt der Befehl `AT_SLOW_FILES="<datei> …"` und führt diese Dateien nach dem
+normalen Lauf aus (`-m "slow or golden"`), innerhalb von `timeout_min`.
+
+**Nachweis:** Zur letzten Umsetzungs-Stufe schickt der Worker immer, welche
+Suiten liefen (`ran`) und warum andere nicht (`skipped: {repo: grund}`). Fehlt
+das, zeigt die Stufe den Befund `TESTS-NACHWEIS` (medium). Beratende Stufen wie
+der Reviewer bekommen Commit, Ergebnis und Abdeckung in den Prompt, mit Warnung,
+wenn der geprüfte Commit nicht der gemessene ist. Umsetzungs- und Test-Stufen
+sollen nur die betroffenen Testdateien fahren, der Reviewer nur gezielte.
 
 **Wann ist ein Lauf grün?** Exit 0 *und* mindestens ein bestandener Test, über
 alle pytest-Läufe des Befehls zusammen. Alles übersprungen oder gar keine

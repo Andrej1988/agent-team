@@ -1,0 +1,231 @@
+"""One stage from start to callback (worker.stage_one): baseline, agent, end gate."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+pytest.importorskip("claude_agent_sdk")  # chat/worker image only
+from agent_team.tasks import stage_result  # noqa: E402
+from agent_team.worker import suites, test_gate, worker, workspace  # noqa: E402
+
+from stage_kit import GREEN, Kit, section  # noqa: E402
+from test_workspace import git  # noqa: E402
+
+IMPL, TESTS, REVIEW, RELEASE = "implementation-engineer", "test-engineer", "reviewer", "integration-ops"
+
+
+@pytest.fixture()
+def kit(tmp_path, monkeypatch):
+    return Kit(tmp_path, monkeypatch)
+
+
+def run(kit, stage):
+    asyncio.run(worker.stage_one(kit.task, stage))
+
+
+def edits(name="new.cfg", repo="app"):
+    def work(cwd):
+        with open(f"{cwd}/{repo}/{name}", "a", encoding="utf-8") as f:
+            f.write("z\n")
+    return work
+
+
+# ---- when the end gate runs -----------------------------------------------------
+
+def test_a_release_stage_still_to_come_does_not_hold_the_gate_back(kit):
+    workspace.ensure(kit.ws, 7, ["app", "lib"])
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, TESTS, REVIEW, RELEASE, running=2))
+    ev = kit.done[0].ev["suites"]
+    assert ev["ok"] and ev["ran"] == ["app"] and ev["skipped"] == {"lib": "keine Test-Suite eingerichtet"}
+
+
+def test_the_gate_waits_for_the_last_working_stage(kit):
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, TESTS, REVIEW, RELEASE, running=1))
+    assert "suites" not in kit.done[0].ev
+
+
+def test_an_unknown_role_to_come_counts_as_work(kit):
+    kit.plan(IMPL, "no-such-role", running=1)
+    assert not worker._last_implement(7, 1)
+    kit.plan(IMPL, RELEASE, running=1)
+    assert worker._last_implement(7, 1)
+
+
+def test_pull_request_mode_gates_before_the_review_and_again_only_for_changes(kit, monkeypatch):
+    monkeypatch.setattr(workspace, "APPLY_MODE", "pr")
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=1))
+    assert kit.done[0].ev["suites"]["ran"] == ["app"]
+    kit.agent = lambda cwd: None
+    before = kit.suite_runs()
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    ev = kit.done[-1].ev["suites"]
+    assert ev["ran"] == [] and "heute schon grün" in ev["skipped"]["app"] and kit.suite_runs() == before
+    kit.agent = edits("fix.cfg")
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    assert kit.done[-1].ev["suites"]["ran"] == ["app"]
+
+
+def test_unfinished_work_is_not_measured(kit):
+    kit.agent, kit.result = edits(), section("needs_input", questions=["?"])
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "noch nicht fertig" in kit.done[0].ev["suites"]["skipped"]["*"]
+
+
+def test_every_last_stage_says_why_nothing_ran(kit, monkeypatch):
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert kit.done[0].ev["suites"]["skipped"]["app"] == "nicht geändert"
+    kit.suite("")
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "keine Test-Suiten" in kit.done[1].ev["suites"]["skipped"]["*"]
+    monkeypatch.setattr(worker, "WS", None)
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "Arbeitsordner" in kit.done[2].ev["suites"]["skipped"]["*"]
+
+
+def test_a_gate_that_breaks_never_passes(kit, monkeypatch):
+    kit.agent = edits()
+    monkeypatch.setattr(test_gate, "end_gate", lambda *a, **k: 1 / 0)
+    run(kit, kit.plan(IMPL, REVIEW))
+    ev = kit.done[0].ev["suites"]
+    assert ev["ok"] is False and ev["repos"]["(worker)"]["kind"] == "infra"
+
+
+def test_a_skipped_code_only_stage_still_gates(kit, monkeypatch):
+    monkeypatch.setattr(worker, "CODE_ONLY_ROLES", {TESTS})
+    kit.agent = edits("settings.yaml")
+    run(kit, kit.plan(IMPL, TESTS, REVIEW, RELEASE, running=1))
+    run(kit, kit.plan(IMPL, TESTS, REVIEW, RELEASE, running=2))
+    assert len(kit.runs) == 1 and "Übersprungen" in kit.done[1].text
+    assert kit.done[1].ev["suites"]["ran"] == ["app"]
+
+
+# ---- the starting point -------------------------------------------------------------
+
+def test_a_starting_point_that_cannot_be_compared_asks_before_the_agent(kit):
+    kit.suite("echo 'FAILED t.py::x'; echo '1 failed in 1s'; exit 1")
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert kit.runs == [] and '"needs_input"' in kit.done[0].text
+    st = kit.plan(IMPL, REVIEW)
+    st["pending_answer"] = f"Entscheidung des Users: {test_gate.REPAIR_OPTION}"
+    run(kit, st)
+    assert "repair these failures" in kit.runs[0]
+
+
+def test_old_failures_do_not_stop_the_start(kit):
+    kit.suite("echo 'FAILED t.py::x - boom'; echo '1 failed, 2 passed in 1s'; exit 1", selects=True)
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "not your job" in kit.runs[0] and any("t.py::x" in e for e in kit.events)
+
+
+# ---- no verdict: measure again -----------------------------------------------------------
+
+def test_measuring_again_needs_no_agent(kit):
+    kit.agent = edits()
+    kit.suite(GREEN)
+    st = kit.plan(IMPL, REVIEW, RELEASE)
+    run(kit, st)
+    st.update(attempt=2, output=section(summary="erste Runde"),
+              pending_answer=f"Entscheidung des Users: {stage_result.RETEST_OPTION}")
+    run(kit, st)
+    assert len(kit.runs) == 1 and "erste Runde" in kit.done[1].text
+    assert kit.done[1].ev["suites"]["ran"] == ["app"]
+
+
+def test_another_answer_goes_to_the_agent(kit):
+    st = kit.plan(IMPL, REVIEW)
+    st.update(attempt=2, output=section(), pending_answer="Nimm die Tests raus")
+    run(kit, st)
+    assert "Nimm die Tests raus" in kit.runs[0]
+
+
+# ---- prompts -------------------------------------------------------------------------------
+
+def test_prompts_say_who_runs_which_tests(kit):
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE))
+    assert "Run only the test files your change affects" in kit.runs[0] and "`app`" in kit.runs[0]
+    kit.agent = lambda cwd: None
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=2))
+    head = suites.git_head(kit.ws.ws(7) / "app")[:12]
+    assert "Do not repeat a full suite" in kit.runs[1] and head in kit.runs[1] and "3 passed" in kit.runs[1]
+    assert "ATTENTION" not in kit.runs[1]
+    # the live branch moves on: the review gets another commit than the measured one
+    (kit.live / "app" / "other.txt").write_text("o\n")
+    git(kit.live / "app", "add", "-A")
+    git(kit.live / "app", "commit", "-qm", "other")
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=2))
+    assert "ATTENTION" in kit.runs[2]
+
+
+def test_without_suites_the_prompts_stay_as_they_were(kit):
+    kit.suite("")
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "Which tests you run" not in kit.runs[0]
+
+
+# ---- the release stage ------------------------------------------------------------------------
+
+def ready(kit):
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE))
+    kit.agent = lambda cwd: None
+
+
+def test_a_release_applies_first_and_does_not_start_on_a_refusal(kit):
+    ready(kit)
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    assert (kit.live / "app" / "new.cfg").exists() and len(kit.runs) == 2 and "suites" not in kit.done[-1].ev
+
+
+@pytest.mark.parametrize("error, word", [(workspace.GitError("Konflikt"), "nicht übernommen"),
+                                         (workspace.GitTimeout("git merge"), "unklar"), (KeyError("x"), "unklar")])
+def test_a_release_that_cannot_apply_fails_without_an_agent(kit, monkeypatch, error, word):
+    ready(kit)
+
+    def boom(*a):
+        raise error
+    monkeypatch.setattr(worker, "_apply_branch", boom)
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    assert len(kit.runs) == 1 and word in kit.failed[0]
+
+
+def test_an_unknown_role_fails_the_stage(kit):
+    run(kit, kit.plan("no-such-role"))
+    assert "cannot load role" in kit.failed[0] and kit.runs == []
+
+
+def test_the_stage_is_committed_and_left_out_files_are_named(kit):
+    kit.agent = lambda cwd: (edits()(cwd), edits("key.pem")(cwd))
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "new.cfg" in git(kit.ws.ws(7) / "app", "show", "--name-only", "HEAD")
+    assert any("key.pem" in e for e in kit.events)
+
+
+# ---- delivering the result ------------------------------------------------------------------------
+
+def post(kit, monkeypatch, *answers):
+    seen = list(answers)
+
+    def complete(*a):
+        r = seen.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    monkeypatch.setattr(kit.api, "stage_complete", complete)
+    return worker._post_complete(7, 1, 1, "x", {}), seen
+
+
+def test_a_result_survives_a_web_app_restart(kit, monkeypatch):
+    Err = worker.tasks_api.TasksApiError
+    assert post(kit, monkeypatch, Err("connection failed"), Err("502", 502), {"id": 7}) == ({"id": 7}, [])
+    # the first try arrived, only its answer was lost
+    assert post(kit, monkeypatch, TimeoutError(), Err("409 stale", 409)) == (None, [])
+    with pytest.raises(Err):                                   # a real refusal stays one
+        post(kit, monkeypatch, Err("409 stale", 409))
+    with pytest.raises(Err):
+        post(kit, monkeypatch, Err("a"), Err("b"), Err("c"))

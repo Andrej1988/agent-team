@@ -17,6 +17,13 @@ pytest.importorskip("claude_agent_sdk")  # chat/worker image only
 from agent_team.worker import worker  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_tasks_api(monkeypatch):
+    async def _noop_append(*_a, **_k):
+        return None
+    monkeypatch.setattr(worker, "_safe_append", _noop_append)   # the tasks API is not reachable in tests
+
+
 def _fake_codex(tmp_path: Path, monkeypatch, body: str) -> Path:
     """Put a `codex` stub first on PATH; it records its pid, then runs body."""
     pid_file = tmp_path / "codex.pid"
@@ -37,10 +44,6 @@ def _alive(pid: int) -> bool:
 
 
 def _run(fail_calls: list) -> "asyncio.Task":
-    async def _noop_append(*_a, **_k):
-        return None
-
-    worker._safe_append = _noop_append  # tasks API is not reachable in tests
     options = worker.ClaudeAgentOptions(model="gpt-test")
     return asyncio.ensure_future(worker._run_codex_agent_session(
         {"id": 1, "title": "t"}, kind="stage_1", prompt="p", options=options,

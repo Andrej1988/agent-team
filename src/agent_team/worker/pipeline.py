@@ -178,6 +178,28 @@ DEPLOY_SCRIPT_RULE = (
     "path, never a helper container that mounts `/var/run/docker.sock`.")
 
 
+# Who runs which tests (stages in their own worktree, projects with test_suites).
+_TEST_RULES = {
+    KIND_IMPLEMENT: """### Which tests you run (binding, overrides your role text)
+Run only the test files your change affects: the ones you wrote or changed and
+those of the code you touched, in one foreground run. Do NOT run a whole suite
+of {repos}: the worker runs the whole suites itself after the last
+implementation stage and before anything reaches the live branch, with line
+coverage, and red sends the task back. A second full run only takes memory and
+time from the other tasks. A repo without such a suite you test yourself.""",
+    KIND_ADVISE: """### Which tests you run (binding, overrides your role text)
+The worker runs the whole test suites of {repos} itself; its result, if there
+is one yet, is below. Do not repeat a full suite. Targeted runs stay your job:
+the test files that cover the change, a test you doubt, a check with changed
+input. Judge from the evidence whether it belongs to the commit you review.""",
+}
+
+
+def test_rules(kind: str, suite_repos: Iterable[str]) -> str:
+    repos = ", ".join("the project root" if r == "." else f"`{r}`" for r in suite_repos)
+    return _TEST_RULES[kind].format(repos=repos)
+
+
 # Appended to a release (confirm) stage of a task that worked in its own
 # worktree: the worker merged the branch before the stage started.
 RELEASE_APPLIED_NOTE = """### The task's branch is already in the live checkout (binding)

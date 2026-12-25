@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import http.client
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from .. import budget, complexity, git_identity, guard, mcp_guard, triggers
 from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
+from ..tasks import stage_result
 from . import docker_gc, evidence, live_run, monitor_control, pipeline, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
 
@@ -1230,10 +1232,8 @@ async def stage_one(task: dict, stage: dict) -> None:
     def _complete(t: int, section: str):
         # Gate numbers from the raw backtest files, computed here by code
         # (the backend only uses them for roles with metric_files).
-        ev = evidence.collect(Path(cwd), tid)
-        if isolated and role.kind == pipeline.KIND_IMPLEMENT and SUITES and _last_implement(t, seq):
-            ev = {**ev, **_stage_suites(tid, seq, kind, role, stage, env)}
-        return tasks_api.stage_complete(t, seq, attempt, section, ev)
+        ev = {**evidence.collect(Path(cwd), tid), **_gate_evidence(task, stage, kind, role, env, isolated, section)}
+        return _post_complete(t, seq, attempt, section, ev)
 
     def _fail(t: int, err: str):
         return tasks_api.stage_fail(t, seq, attempt, err)
@@ -1308,10 +1308,12 @@ async def stage_one(task: dict, stage: dict) -> None:
                                            "Vor der Endprüfung: der Live-Branch hat sich seit dem Task-Start geändert.")
                     if err:  # the review still runs; the release tries again
                         log.warning("[task %s] %s: %s", tid, kind, err)
-        except (workspace.GitError, OSError) as e:
-            msg = (f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if role.id in CONFIRM_ROLES
-                   else f"Arbeitsordner für den Task nicht angelegt: {e}")
-            log.warning("[task %s] %s: %s", tid, kind, msg)
+        except Exception as e:  # noqa: BLE001 — nothing may start on a state nobody knows
+            msg = (f"Arbeitsordner für den Task nicht angelegt: {e}" if role.id not in CONFIRM_ROLES
+                   else f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if _live_untouched(e)
+                   else f"Übernehmen von {workspace.branch(tid)} abgebrochen ({type(e).__name__}: {e}). Ob der "
+                        "Live-Ordner sich schon geändert hat, ist unklar — vor dem nächsten Versuch nachsehen.")
+            log.warning("[task %s] %s: %s", tid, kind, msg, exc_info=not isinstance(e, workspace.GitError))
             await asyncio.to_thread(_fail, tid, msg[:4000])
             return
         if applied:
@@ -1321,6 +1323,20 @@ async def stage_one(task: dict, stage: dict) -> None:
     env = {**env, **docker_gc.label_env(PROJECT_ID, tid, role.id)}
     if role.id in CONFIRM_ROLES:   # before the deploy: today's images are the rollback states
         await asyncio.to_thread(_gc_snapshot, tid, role.id)
+    if isolated and role.kind == pipeline.KIND_IMPLEMENT and stage.get("output") \
+            and stage_result.RETEST_OPTION in answer:
+        # The work is done, only its test run had no verdict: measure again.
+        await _safe_append(tid, kind, _event("user_reply", text=answer))
+        try:
+            await asyncio.to_thread(_complete, tid, str(stage["output"]))
+            await asyncio.to_thread(workspace.write_state, WS, tid)
+        except Exception as e:  # noqa: BLE001
+            log.exception("[task %s] %s: repeated test gate failed", tid, kind)
+            try:
+                await asyncio.to_thread(_fail, tid, f"Tests noch einmal messen ist gescheitert: {e}")
+            except Exception:  # noqa: BLE001 — already completed, or the web app is down
+                log.exception("[task %s] failed to mark %s failed", tid, kind)
+        return
     if isolated and role.id in CODE_ONLY_ROLES and not answer:
         try:
             changed = await asyncio.to_thread(test_gate.code_changed, WS, tid)
@@ -1333,17 +1349,25 @@ async def stage_one(task: dict, stage: dict) -> None:
                 "pass", f"Übersprungen: der Task hat bisher keinen Code und keine Tests geändert "
                         f"(nur Doku/Konfiguration) — für {role.label} gibt es nichts zu prüfen.")
             await _safe_append(tid, kind, _event("text", text="⏭️ Keine Codeänderung — Stufe ohne Agent bestanden."))
-            ev: dict = {}
-            if role.kind == pipeline.KIND_IMPLEMENT and SUITES and await asyncio.to_thread(_last_implement, tid, seq):
-                # still the end gate: config changes can turn a suite red (doc-only repos are skipped there)
-                ev = await asyncio.to_thread(_stage_suites, tid, seq, kind, role, stage, env)
+            # still the end gate: config changes can turn a suite red (doc-only repos are skipped there)
+            ev = await asyncio.to_thread(_gate_evidence, task, stage, kind, role, env, isolated, text)
             try:
-                await asyncio.to_thread(tasks_api.stage_complete, tid, seq, attempt, text, ev)
+                await asyncio.to_thread(_post_complete, tid, seq, attempt, text, ev)
             except Exception:  # noqa: BLE001
                 log.exception("[task %s] %s: skip result not saved", tid, kind)
             return
     if isolated:
         prompt += "\n\n" + workspace.prompt_section(WS, tid)
+        if SUITES and role.id not in CONFIRM_ROLES:
+            prompt += "\n\n" + pipeline.test_rules(role.kind, sorted(SUITES))
+        if SUITES and role.kind == pipeline.KIND_ADVISE:
+            try:
+                note = await asyncio.to_thread(test_gate.review_note, WS, tid, role.id == FINAL_ROLE)
+            except Exception:  # noqa: BLE001 — the review runs without it, but knows
+                log.exception("[task %s] %s: test evidence not readable", tid, kind)
+                note = "The worker's test evidence is not readable: do not take the test suites as green."
+            if note:
+                prompt += "\n\n" + note
         if role.kind == pipeline.KIND_IMPLEMENT and SUITES:
             await _safe_append(tid, kind, _event("text", text="🧪 Prüfe den Ausgangsstand (Test-Suiten) …"))
             live = suites.load_live_state(monitor_control.CONTROL_DIR)
@@ -1352,10 +1376,13 @@ async def stage_one(task: dict, stage: dict) -> None:
                 await _safe_append(tid, kind, _event("text", text="🧪 Ausgangsstand rot — Rückfrage an dich."
                                                      if action == "ask" else "🧪 Angehalten (Ausgangsstand rot)."))
                 try:
-                    await asyncio.to_thread(tasks_api.stage_complete, tid, seq, attempt, text, {})
+                    await asyncio.to_thread(_post_complete, tid, seq, attempt, text, {})
                 except Exception:  # noqa: BLE001
                     log.exception("[task %s] %s: baseline result not saved", tid, kind)
                 return
+            notice = await asyncio.to_thread(test_gate.baseline_notice, WS, tid)
+            if notice:
+                await _safe_append(tid, kind, _event("text", text=notice[:3000]))
             if text:
                 prompt += "\n\n" + text
     elif applied is not None:
@@ -1525,8 +1552,12 @@ def _uses_workspace(task: dict, stages: list[dict]) -> bool:
 
 def _last_implement(tid: int, seq: int) -> bool:
     """Suites only after the last implement stage (fresh stage list: a
-    re-plan may have added stages while this one ran)."""
+    re-plan may have added stages while this one ran). A release stage still
+    to come is no such work: it deploys what was tested, or (pull requests)
+    checks its own changes at its end."""
     def is_impl(role_id: str) -> bool:
+        if (role_id or "").strip().lower() in CONFIRM_ROLES:
+            return False
         try:
             return pipeline.load_role(role_id).kind == pipeline.KIND_IMPLEMENT
         except Exception:  # noqa: BLE001 — unknown role: assume it changes code
@@ -1548,35 +1579,102 @@ def _baseline(tid: int, kind: str, task: dict, answer: str, env: dict, live: dic
         return test_gate.baseline(WS, tid, task, _suites(), answer, env, live)
 
 
-def _stage_suites(tid: int, seq: int, kind: str, role, stage: dict, env: dict) -> dict:
+def _about(task: dict | None) -> str:
+    """The task's own words: a red test they name is the task's business."""
+    return "\n".join(str((task or {}).get(k) or "") for k in ("title", "details", "refined_spec"))
+
+
+def _gate_evidence(task: dict, stage: dict, kind: str, role, env: dict, isolated: bool, section: str) -> dict:
+    """``{"suites": …}`` for the last implement stage: what ran, or why nothing
+    did — never silence, so the backend can tell the two apart. {} for every
+    other stage."""
+    tid, seq = task["id"], int(stage["seq"])
+    release = role.id in CONFIRM_ROLES
+    if role.kind != pipeline.KIND_IMPLEMENT or (release and not isolated) or not _last_implement(tid, seq):
+        return {}
+    verdict = stage_result.parse_stage_result(section).verdict
+    if verdict not in ("pass", "fail"):
+        return {"suites": test_gate.skipped_evidence({"*": f"die Stufe ist noch nicht fertig ({verdict})"})}
+    if not isolated:
+        return {"suites": test_gate.skipped_evidence({"*": "der Task hat keinen eigenen Arbeitsordner"})}
+    if not _suites():
+        return {"suites": test_gate.skipped_evidence({"*": "keine Test-Suiten eingerichtet"})}
+    return _stage_suites(task, stage, kind, role, env, reuse=release)
+
+
+def _stage_suites(task: dict, stage: dict, kind: str, role, env: dict, reuse: bool = False) -> dict:
     """End of the last implement stage: commit, run the suites of the changed repos
     (evidence for the backend's gate, ``tasks/db.complete_stage``)."""
+    tid, seq = task["id"], int(stage["seq"])
     goal = (stage.get("goal") or "").strip()[:1500]
+
+    def say(text: str) -> None:
+        tasks_api.append_event(tid, kind, _event("text", text=text[:3000]))
     try:
         workspace.commit(WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), env)
-        tasks_api.append_event(tid, kind, _event("text", text="🧪 Test-Suiten der geänderten Repos laufen …"))
+        try:
+            say("🧪 Test-Suiten der geänderten Repos laufen …")
+        except Exception as e:  # noqa: BLE001 — a note, never a reason not to test
+            log.warning("[task %s] %s: note failed: %s", tid, kind, e)
         with suites.caller("end", tid, on_wait=_queue_note(tid, kind)):
-            ev = test_gate.end_gate(WS, tid, _suites(), env, diff_min=COVERAGE_DIFF_MIN)
+            ev = test_gate.end_gate(WS, tid, _suites(), env, diff_min=COVERAGE_DIFF_MIN, about=_about(task),
+                                    say=say, reuse=reuse)
     except Exception as e:  # noqa: BLE001 — a gate that cannot run must not pass
         log.exception("[task %s] %s: test suites failed to run", tid, kind)
-        ev = {"ok": False, "repos": {"(worker)": {"ok": False, "summary": f"Suiten nicht ausführbar: {e}"}},
-              "report": f"Suiten nicht ausführbar: {e}"}
-    if ev is None:
-        return {}
+        why = f"Suiten nicht ausführbar: {e}"
+        ev = {"ok": False, "ran": [], "skipped": {}, "report": why,
+              "repos": {"(worker)": {"ok": False, "kind": "infra", "summary": why[:1500]}}}
     try:
-        tasks_api.append_event(tid, kind, _event("text", text="🧪 " + ev["report"][:3000]))
+        say("🧪 " + ev["report"])
     except Exception:  # noqa: BLE001
         pass
+    known = {k: v["known"] for k, v in ev["repos"].items() if v.get("ok") and v.get("known")}
+    if known:
+        _notify_task(tid, "⚠️ Tests rot, aber nicht durch diesen Task",
+                     "Diese Tests schlagen mit demselben Fehler auch auf dem Live-Stand fehl und halten den Task "
+                     "nicht auf:\n" + "\n".join(f"- {k}: {t}" for k, ids in known.items() for t in ids[:15])
+                     + "\n\nSie gehören repariert, am besten als eigener Task.")
     return {"suites": ev}
+
+
+# Waits between the tries to deliver a stage's result: a gate can take an hour,
+# a restart of the web app must not throw that away.
+COMPLETE_RETRY_S = (5, 15, 40, 90, 150)
+
+
+def _post_complete(tid: int, seq: int, attempt: int, section: str, ev: dict) -> dict | None:
+    """``stage_complete``, repeated while the web app is away. When an earlier
+    try got no answer, "that stage no longer runs" (409) means it arrived."""
+    unclear = False
+    for wait in (*COMPLETE_RETRY_S, None):
+        try:
+            return tasks_api.stage_complete(tid, seq, attempt, section, ev)
+        except (tasks_api.TasksApiError, OSError, http.client.HTTPException, ValueError) as e:
+            status = getattr(e, "status", None)
+            if status == 409 and unclear:
+                log.info("[task %s] stage %s: result had arrived already", tid, seq)
+                return None
+            if wait is None or (status is not None and status < 500):
+                raise
+            unclear = True
+            log.warning("[task %s] stage %s: result not delivered (%s) — again in %s s", tid, seq, e, wait)
+            time.sleep(wait)
+    return None
 
 
 def _apply_branch(tid: int, identity: dict) -> list[str]:
     if not WS.ws(tid).exists():
         return []
+    try:
+        task = tasks_api.get_task(tid) or {}
+    except Exception:  # noqa: BLE001 — only its words are missing then
+        log.exception("[task %s] task not readable", tid)
+        task = {}
     check = None
     if SUITES:
         check = test_gate.apply_check(
-            WS, tid, _suites(), identity,
+            WS, tid, _suites(), identity, about=_about(task),
+            say=lambda text: _notify_task(tid, "🧪 Tests vor dem Übernehmen", text),
             on_run=lambda repos: _notify_task(tid, "🧪 Tests vor dem Übernehmen",
                                               f"Ganze Suiten nach dem Rebase: {repos} …"))
     # What the branch changes, read before the live branch moves: the ✅ card
@@ -1590,7 +1688,6 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
     caller = suites.caller("apply", tid, on_wait=lambda ahead: _notify_task(
         tid, "🧪 Test-Lauf wartet", f"Vorher läuft noch: {ahead}"))
     if workspace.APPLY_MODE == "pr":
-        task = tasks_api.get_task(tid) or {}
         title = f"{task.get('title') or f'Task #{tid}'}"
         body = (f"{(task.get('details') or '').strip()[:4000]}\n\n"
                 f"_Entwurf von agent-team (Task #{tid}), Branch `{workspace.branch(tid)}`._").strip()
@@ -1602,8 +1699,19 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
     extra = {"applied": out, "applied_at": _now_iso()} if out else None
     if extra and deploy is not None:
         extra["deploy_repos"] = deploy
-    workspace.write_state(WS, tid, extra)
+    try:
+        workspace.write_state(WS, tid, extra)
+    except Exception:  # noqa: BLE001 — it IS applied: never report that as a failure
+        log.exception("[task %s] applied, but its state is not readable", tid)
+        if extra:
+            test_gate.save(WS, tid, **extra)
     return out
+
+
+def _live_untouched(e: Exception) -> bool:
+    """The error says itself what happened; everything else (a git call cut
+    off, a disk error, a bug) can have stopped half way."""
+    return isinstance(e, workspace.GitError) and not isinstance(e, workspace.GitTimeout)
 
 
 def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -> None:
@@ -1645,24 +1753,33 @@ def _handle_apply(tid: int) -> None:
             _notify_task(tid, "Nichts zu übernehmen",
                          f"Branch {workspace.branch(tid)} hat nichts, was nicht schon im Live-Ordner ist.",
                          [[{"label": "Abschließen – Chat archivieren", "data": f"archive:{tid}"}]])
-    except (workspace.GitError, OSError) as e:
-        log.warning("[task %s] apply failed: %s", tid, e)
-        if "Test-Suite rot" in str(e):
+    except Exception as e:  # noqa: BLE001 — whatever it is, the user tapped and gets an answer
+        log.warning("[task %s] apply failed: %s", tid, e, exc_info=not isinstance(e, workspace.GitError))
+        ask = [{"label": "Lead soll das klären", "data": f"askfix:{tid}"}]
+        again = [{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]
+        if isinstance(e, test_gate.SuiteRed):
             _notify_task(tid, "✗ Nicht übernommen: Tests rot",
-                         f"{e}\n\nGeprüft wurde genau der Stand, der übernommen würde (nach dem Rebase auf den "
-                         "Live-Branch). Der Live-Ordner ist unverändert. Der Lead kann die Reparatur anstoßen; "
-                         "danach erneut übernehmen.",
-                         [[{"label": "Lead soll das klären", "data": f"askfix:{tid}"}],
-                          [{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]])
-            return
-        _notify_task(tid, "✗ Übernehmen fehlgeschlagen",
-                     f"{e}\n\nDer Live-Ordner ist unverändert (außer den oben als übernommen genannten Repos). "
-                     "Der Lead kann prüfen, woran es liegt (lokale Änderungen im Live-Ordner, Konflikt) und "
-                     "was zu tun ist. Ist das Hindernis weg: erneut übernehmen.",
-                     [[{"label": "Lead soll das klären", "data": f"askfix:{tid}"}],
-                      [{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]])
-    except Exception:  # noqa: BLE001
-        log.exception("[task %s] apply crashed", tid)
+                         f"{str(e)[:2800]}\n\nGeprüft wurde genau der Stand, der übernommen würde (nach dem Rebase auf "
+                         "den Live-Branch). Der Live-Ordner ist unverändert. Der Lead kann die Reparatur anstoßen; "
+                         "danach erneut übernehmen.", [ask, again])
+        elif isinstance(e, test_gate.NotMeasured):
+            hint = ("Zweimal dasselbe Zeitlimit: wahrscheinlich hängt ein Test oder ist viel zu langsam. Der Lead kann "
+                    "das klären." if e.hung else
+                    "Das ist kein Testfehler, sondern ein Problem der Ausführung (Speicher, Docker, überlasteter "
+                    "Rechner). Ist es behoben: erneut übernehmen, dann wird neu gemessen.")
+            _notify_task(tid, "✗ Nicht übernommen: Tests ohne Ergebnis",
+                         f"{str(e)[:2800]}\n\n{hint} Der Live-Ordner ist unverändert.",
+                         [ask, again] if e.hung else [again, ask])
+        elif _live_untouched(e):
+            _notify_task(tid, "✗ Übernehmen fehlgeschlagen",
+                         f"{str(e)[:2800]}\n\nDer Live-Ordner ist unverändert (außer den oben als übernommen genannten "
+                         "Repos). Der Lead kann prüfen, woran es liegt (lokale Änderungen im Live-Ordner, Konflikt) "
+                         "und was zu tun ist. Ist das Hindernis weg: erneut übernehmen.", [ask, again])
+        else:
+            _notify_task(tid, "✗ Übernehmen abgebrochen — Stand unklar",
+                         f"Unerwarteter Fehler ({type(e).__name__}): {str(e)[:2500]}\n\nOb schon etwas im Live-Ordner "
+                         "angekommen ist, weiß ich nicht. Bitte erst prüfen lassen, dann erneut übernehmen (was schon "
+                         "übernommen ist, wird dabei übersprungen).", [ask, again])
     finally:
         _applying.discard(tid)
 
