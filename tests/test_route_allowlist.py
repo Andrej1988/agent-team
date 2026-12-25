@@ -16,6 +16,7 @@ The lists pin what the app does today, they do not say it should stay so.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import json
 
 import pytest
@@ -325,8 +326,9 @@ def _call(client, route, state, body, headers):
 # ---- the tests ---------------------------------------------------------------
 
 def _app_routes():
+    # A fresh app: other test files add routes of their own to the one in use.
     out = []
-    for r in app_mod.app.routes:
+    for r in importlib.reload(app_mod).app.routes:
         kind = type(r).__name__
         if kind == "Mount":
             if r.path != "/assets":            # only there when the frontend is built
@@ -341,11 +343,12 @@ def _app_routes():
 def test_every_route_is_in_exactly_one_group():
     listed = [r for g in GROUPS.values() for r in g]
     assert len(listed) == len(set(listed)), "a route is in two groups"
-    unlisted = sorted(set(_app_routes()) - set(listed))
+    routes = set(_app_routes())
+    unlisted = sorted(routes - set(listed))
     assert not unlisted, (
         f"new route(s) without a group: {unlisted}. Agents reach everything under /p/<project>/api/ — decide "
         "whether they may call it, refuse them in the handler if not (_user_only), and list it in this file.")
-    assert not sorted(set(listed) - set(_app_routes())), "listed here but gone from the app"
+    assert not sorted(set(listed) - routes), "listed here but gone from the app"
 
 
 def test_only_project_routes_are_open_to_agents():
