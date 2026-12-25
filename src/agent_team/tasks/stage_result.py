@@ -36,6 +36,10 @@ WAIT_OVER_MARK = "[Automatic: the wait time you asked for is over]"
 # worker must not present it as the user's own decision.
 AGENT_ANSWER_MARK = "[Answer passed on by an agent, not typed or tapped by the user]"
 
+# Answer to "the tests could not be measured": the worker repeats only its test
+# gate on the finished stage, no agent runs (worker.stage_one).
+RETEST_OPTION = "Tests noch einmal messen (der Agent läuft nicht noch einmal)"
+
 UNPARSEABLE_QUESTION = (
     "The stage did not end with a parseable `# Stage result` JSON block. "
     "Review its log, then answer with guidance (the stage resumes with your "

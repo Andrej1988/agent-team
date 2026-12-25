@@ -1805,26 +1805,98 @@ def _finding_prefix(role: str) -> str:
     return (role or "F").upper().replace("-", "")[:4] or "F"
 
 
+# Findings the worker adds for the reviewer: they leave the verdict alone, so
+# seeing one again in the next round is no "same finding twice".
+_NOTE_FINDINGS = ("TESTS-BEKANNT-", "TESTS-LEER-", "TESTS-ABDECKUNG-", "TESTS-NACHWEIS")
+
+
 def _suite_gate(res, evidence: Optional[dict]) -> None:
     """Test suites the worker ran itself after an implement stage
-    (``worker/test_gate.py``): red turns pass into fail. Stable finding ids
-    per repo, so the same repo red twice in a row blocks the task."""
+    (``worker/test_gate.py``). Red tests turn pass into fail, with stable
+    finding ids per repo, so the same repo red twice in a row blocks the task;
+    so does the same time limit reached twice (``TESTS-ZEITLIMIT-…``). A suite
+    without a verdict for another reason (no memory, docker, a crash) is not
+    the agent's to fix: the stage waits for the user, who can measure again.
+    Never a pass. Tests that are red on the live branch too become a note."""
     ev = (evidence or {}).get("suites")
     if not isinstance(ev, dict) or res.verdict not in ("pass", "fail"):
         return
     _tests_gate(res, ev.get("tests"))
+    repos = {str(k): v for k, v in (ev.get("repos") or {}).items() if isinstance(v, dict)}
+    for repo, v in repos.items():
+        known = [str(t) for t in v.get("known") or []]
+        if v.get("ok") and known:
+            n = int(v.get("known_n") or len(known))
+            res.findings = list(res.findings) + [{
+                "id": f"TESTS-BEKANNT-{repo}", "severity": "medium", "resolved": False,
+                "text": (f"{repo}: {n} Test(s) rot, die mit demselben Fehler auch auf dem Live-Stand rot sind — "
+                         "nicht durch diesen Task, halten ihn nicht auf, sollten aber repariert werden: "
+                         + ", ".join(known[:10]) + (" …" if n > 10 else "")),
+            }]
     if ev.get("ok") is not False:
         return
-    red = [(str(k), v) for k, v in (ev.get("repos") or {}).items() if isinstance(v, dict) and not v.get("ok")]
-    res.verdict = "fail"
-    for repo, v in red:
-        failed = [str(t) for t in (v.get("failed") or [])][:10]
+    red, hung, unmeasured = [], [], []
+    for repo, v in repos.items():
+        if v.get("ok"):
+            continue
+        kind = v.get("kind") or "tests"         # older workers send none
+        (red if kind == "tests" else hung if kind == v.get("first_kind") == "timeout" else unmeasured).append(repo)
+    for repo in red:
+        v = repos[repo]
+        known = {str(t) for t in v.get("known") or []}
+        failed = [str(t) for t in (v.get("failed") or []) if str(t) not in known][:10]
         res.findings = list(res.findings) + [{
             "id": f"TESTS-{repo}", "severity": "high", "resolved": False,
             "text": (f"Test-Suite {repo} rot (vom Worker ausgeführt, ganze Suite): {v.get('summary') or 'rot'}"
-                     + (" — " + ", ".join(failed) if failed else "")),
+                     + (" — " + ", ".join(failed) if failed else "")
+                     + (f". {v['compare']}" if v.get("compare") else "")
+                     + (f". Nicht von diesem Task (auch auf dem Live-Stand rot): {', '.join(sorted(known)[:5])}"
+                        if known else "")),
         }]
-    res.summary = (res.summary + " — Test-Suite rot: " + ", ".join(r for r, _ in red)).strip(" —")
+    for repo in hung:
+        v = repos[repo]
+        res.findings = list(res.findings) + [{
+            "id": f"TESTS-ZEITLIMIT-{repo}", "severity": "high", "resolved": False,
+            "text": (f"Test-Suite {repo} zweimal nicht fertig geworden ({v.get('summary') or 'Zeitlimit'}): vermutlich "
+                     "ein hängender oder viel zu langsamer Test. "
+                     + (f"Zuletzt lief: {v['last_test']}. " if v.get("last_test")
+                        else "Welcher Test lief, stand nicht in der Ausgabe. ")
+                     + (f"{v['compare']} " if v.get("compare") else "")
+                     + "Zuerst die Tests ansehen, die dieser Task geändert hat."),
+        }]
+    missing = ", ".join(f"{r} ({repos[r].get('summary') or repos[r].get('kind')})" for r in unmeasured)
+    if red or hung or not unmeasured:
+        res.verdict = "fail"
+        text = [t for t in ("Test-Suite rot: " + ", ".join(red) if red or not hung else "",
+                            "Zeitlimit zweimal erreicht: " + ", ".join(hung) if hung else "",
+                            "nicht gemessen: " + missing if missing else "") if t]
+        res.summary = " — ".join(t for t in (res.summary, *text) if t)
+        return
+    res.summary = (res.summary + " — Tests nicht gemessen: " + missing).strip(" —")
+    if res.verdict == "pass":
+        res.verdict = "needs_input"
+        res.questions = [
+            f"Die Arbeit dieser Stufe ist fertig, aber die Test-Suite lief nicht bis zu einem Ergebnis: {missing}. "
+            "Auch die automatische Wiederholung brachte keins. Das ist ein Problem der Ausführung (Speicher, Docker, "
+            "überlasteter Rechner oder die Einrichtung der Suite), kein Testfehler, und ohne Ergebnis geht der Task "
+            "nicht weiter. Wenn die Ursache behoben ist, noch einmal messen lassen."]
+        res.options = [stage_result.RETEST_OPTION]
+
+
+def _evidence_gate(res, stage: dict, stages: list[dict], evidence: Optional[dict]) -> None:
+    """The end of the implementation work without a word about the test suites:
+    visible, but no fail (a worker older than this backend sends none when it
+    has nothing to run)."""
+    def works(s: dict) -> bool:
+        return s.get("kind") == "implement" and s["role"] not in agent_roles.CONFIRM_ROLES
+    if (res.verdict not in ("pass", "fail") or isinstance((evidence or {}).get("suites"), dict) or not works(stage)
+            or any(s["seq"] > stage["seq"] and s["status"] == "pending" and works(s) for s in stages)):
+        return
+    res.findings = list(res.findings) + [{
+        "id": "TESTS-NACHWEIS", "severity": "medium", "resolved": False,
+        "text": "Zu dieser letzten Umsetzungs-Stufe fehlt der Nachweis des Workers über die Test-Suiten: weder "
+                "Ergebnisse noch ein Grund, warum keine liefen (z. B. ein älterer Worker). Nicht als grün werten.",
+    }]
 
 
 def _tests_gate(res, cov: Optional[dict]) -> None:
@@ -2000,6 +2072,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                     for c in failed
                 ]
                 res.summary = (res.summary + " — Kennzahl-Prüfung: " + "; ".join(failed)).strip(" —")
+        _evidence_gate(res, stage, _stage_rows(cx, task_id), evidence)
         _suite_gate(res, evidence)
         if res.verdict == "wait":
             _check_wait(stage, res)
@@ -2069,7 +2142,8 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                     if isinstance(f, dict) and not f.get("resolved")
                 }
                 cur_open = {f["id"] for f in res.findings if not f.get("resolved")}
-                repeated = sorted(x for x in (prev_open & cur_open) if x)
+                repeated = sorted(x for x in (prev_open & cur_open)
+                                  if x and not x.startswith(_NOTE_FINDINGS))
                 if repeated:
                     _block(
                         f"{stage['role']} cited the same unresolved finding(s) twice: "

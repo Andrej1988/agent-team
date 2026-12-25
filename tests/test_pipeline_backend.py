@@ -916,7 +916,81 @@ def test_red_test_suite_turns_an_implement_pass_into_fail_and_twice_blocks(db):
     assert r["status"] == "planning"          # back for a fix (re-plan)
 
 
-def test_green_or_missing_suites_leave_the_verdict(db):
+def _suite_repos(ok=False, **repos):
+    return {"suites": {"ok": ok, "repos": {k.replace("_", "-"): {"ok": False, "summary": "s", **v}
+                                           for k, v in repos.items()}}}
+
+
+def _gate(db, evidence, roles=("implementation-engineer", "reviewer"), verdict="pass"):
+    t, _ = make_pipeline(db, list(roles), max_rounds=5)
+    db.request_next_stage(t["id"])
+    r = db.complete_stage(t["id"], 1, 1, stage_text(verdict, "done"), evidence)
+    return r, _stages(db, t["id"])[1]
+
+
+@pytest.mark.parametrize("kind", ["timeout", "admission", "infra"])
+def test_a_suite_without_a_verdict_asks_the_user_and_is_no_finding(db, kind):
+    from agent_team.tasks import stage_result
+    r, st = _gate(db, _suite_repos(demo_app={"kind": kind, "first_kind": "infra"}))
+    assert r["status"] == "awaiting_input" and st["options"] == [stage_result.RETEST_OPTION]
+    assert "demo-app" in st["questions"][0] and st["findings"] == []
+    r = db.answer_stage(r["id"], 1, stage_result.RETEST_OPTION)          # measured again, green: goes on
+    r = db.complete_stage(r["id"], 1, 2, st["output"], {"suites": {"ok": True, "repos": {}}})
+    assert r["status"] == "plan_ready" and _stages(db, r["id"])[1]["verdict"] == "pass"
+
+
+def test_the_same_time_limit_twice_goes_back_to_the_agent(db):
+    r, st = _gate(db, _suite_repos(demo_app={"kind": "timeout", "first_kind": "timeout", "last_test": "t.py::slow"}))
+    assert r["status"] == "planning" and st["verdict"] == "fail"
+    f = [f for f in st["findings"] if f["id"] == "TESTS-ZEITLIMIT-demo-app"]
+    assert f and "t.py::slow" in f[0]["text"]
+
+
+def test_red_tests_next_to_an_unmeasured_repo(db):
+    r, st = _gate(db, _suite_repos(demo_app={"kind": "tests", "failed": ["t::x"]}, demo_lib={"kind": "infra"}))
+    assert st["verdict"] == "fail" and [f["id"] for f in st["findings"]] == ["TESTS-demo-app"]
+    assert "nicht gemessen: demo-lib" in st["summary"]
+
+
+def test_an_unmeasured_suite_does_not_turn_a_fail_into_a_question(db):
+    r, st = _gate(db, _suite_repos(demo_app={"kind": "infra"}), verdict="fail")
+    assert st["verdict"] == "fail" and r["status"] == "planning"
+
+
+def test_failures_the_live_branch_has_too_are_a_note(db):
+    r, st = _gate(db, _suite_repos(ok=True, demo_app={"ok": True, "known": ["t::old"], "known_n": 1}))
+    f = st["findings"][0]
+    assert st["verdict"] == "pass" and f["id"] == "TESTS-BEKANNT-demo-app" and f["severity"] == "medium"
+    assert "t::old" in f["text"]
+    r, st = _gate(db, _suite_repos(demo_app={"kind": "tests", "failed": ["t::new", "t::old"], "known": ["t::old"]}))
+    text = st["findings"][0]["text"]
+    assert text.index("t::new") < text.index("Nicht von diesem Task") < text.index("t::old")
+
+
+def test_the_same_note_in_two_failed_rounds_does_not_block(db):
+    note = {"demo_app": {"ok": True, "known": ["t::old"]}}
+    t, _ = make_pipeline(db, ["implementation-engineer", "reviewer"], max_rounds=5)
+    db.request_next_stage(t["id"])
+    db.complete_stage(t["id"], 1, 1, stage_text("fail", "one"), _suite_repos(ok=True, **note))
+    db.complete_plan(t["id"], plan_text([{"role": "implementation-engineer", "goal": "g"},
+                                         {"role": "reviewer", "goal": "g"}]))
+    db.request_next_stage(t["id"])
+    st = _running(db, t["id"])[0]
+    r = db.complete_stage(t["id"], st["seq"], st["attempt"], stage_text("fail", "two"), _suite_repos(ok=True, **note))
+    assert r["status"] == "planning"
+
+
+def test_missing_suite_evidence_is_visible_for_the_last_working_stage_only(db):
+    ids = lambda st: [f["id"] for f in st["findings"]]  # noqa: E731
+    r, st = _gate(db, None, ("implementation-engineer", "reviewer", "integration-ops"))
+    assert st["verdict"] == "pass" and ids(st) == ["TESTS-NACHWEIS"]
+    assert ids(_gate(db, {}, ("implementation-engineer", "test-engineer", "reviewer"))[1]) == []
+    said = {"suites": {"ok": True, "repos": {}, "ran": [], "skipped": {"*": "keine Test-Suiten eingerichtet"}}}
+    assert ids(_gate(db, said)[1]) == []
+    assert ids(_gate(db, None, ("reviewer",))[1]) == []
+
+
+def test_green_suites_leave_the_verdict(db):
     t, _ = make_pipeline(db, ["implementation-engineer", "reviewer"])
     db.request_next_stage(t["id"])
     db.complete_stage(t["id"], 1, 1, stage_text("pass"), {"suites": {"ok": True, "repos": {}}})
