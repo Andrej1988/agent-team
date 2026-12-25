@@ -44,7 +44,8 @@ Green: exit code 0 *and* at least one passed test. The second part needs a
 runner whose output we can read: it applies when the output looks like
 pytest's and always for suites with ``selects_tests`` (those are pytest).
 ``counts: false`` = the exit code alone decides (another test runner);
-``counts: true`` = "N passed" is required whatever the output looks like. A
+``counts: true`` = "N passed" is required whatever the output looks like. Red
+tests in pytest's final line are red whatever the exit code says. A
 run that selected no file (``$AT_PYTEST_ARGS`` names none of a sub-folder)
 says so with a line "keine ausgewählten Tests …" / "no selected tests …".
 
@@ -135,6 +136,8 @@ _FINAL_RE = re.compile(rf"^=*\s*((?:{_COUNT}(?:, {_COUNT})*|no tests (?:ran|coll
 _PYTEST_RE = re.compile(r"^=+ test session starts =+$|^=+ short test summary info =+$"
                         r"|^[.FEsxX]+\s+\[\s*\d+%\]$", re.M)
 _CONFTEST_RE = re.compile(r"^ImportError while loading conftest '(?:/app/)?([^']+)'", re.M)
+# pytest stopped by the code under test (a hook in conftest.py, its ini file).
+_SETUP_RE = {3: re.compile(r"^INTERNALERROR> ", re.M), 4: re.compile(r"^ERROR: ", re.M)}
 _CRASH_RE = re.compile(r"\bworker '?gw\d+'? crashed while running\b|^\[gw\d+\] node down\b", re.M)
 _NONE_RE = re.compile(r"^(keine ausgewählten Tests|no selected tests)\b.*$", re.M | re.I)
 # Other runners: the last line with counts, "FAILED <name>", "ERROR <path>".
@@ -225,6 +228,7 @@ class Result:
     first_kind: str = ""         # kind of the first attempt when this is the later repeat
     last_test: str = ""          # time limit: the last test the output names
     other_red: str = ""          # the command names a reason besides failed tests
+    runs: int = 0                # pytest runs that reached their final line
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -283,13 +287,24 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
 
 
 _reload_seen: dict[str, tuple] = {}
+_RELOAD_LOCK = threading.Lock()
+_reloaded: dict[str, dict[str, Suite]] = {}      # what the last reading gave
 
 
 def reload(old: dict[str, Suite], team_dir: Path) -> dict[str, Suite]:
     """The suites of today's team.yaml, so a changed limit or command counts
     without a worker restart. Only when the file parses and still has every
     suite: a half-saved file must not silently drop one (to remove a suite,
-    restart the worker). Otherwise ``old``, with one log line per file state."""
+    restart the worker). Otherwise the last good ones, with one log line per
+    file state. Called from several threads: one that comes while another
+    reads the file gets the new suites too, never hands back older ones."""
+    with _RELOAD_LOCK:
+        key = str(Path(team_dir) / "team.yaml")
+        _reloaded[key] = _reload(_reloaded.get(key, old), team_dir)
+        return _reloaded[key]
+
+
+def _reload(old: dict[str, Suite], team_dir: Path) -> dict[str, Suite]:
     path = Path(team_dir) / "team.yaml"
     try:
         st = path.stat()
@@ -374,7 +389,7 @@ class Parsed:
     errors: dict = field(default_factory=dict)
     counts: dict = field(default_factory=dict)     # empty = no counts found
     pytest: bool = False                           # the output is pytest's
-    final: bool = False                            # with at least one of its final lines
+    final: int = 0                                 # number of its final lines
 
 
 def _count(lines: list[str]) -> dict:
@@ -395,8 +410,8 @@ def analyse(stdout: str, stderr: str = "") -> Parsed:
     err = [ln.rstrip() for ln in _ANSI_RE.sub("", stderr or "").splitlines() if ln.strip()]
     res = Parsed()
     finals = [m.group(1) for m in map(_FINAL_RE.match, lines) if m]
-    res.final = bool(finals)
-    res.pytest = res.final or any(_PYTEST_RE.match(ln) for ln in lines)
+    res.final = len(finals)
+    res.pytest = bool(finals) or any(_PYTEST_RE.match(ln) for ln in lines)
     if finals:
         res.summary, res.counts = " | ".join(finals), _count(finals)
     else:
@@ -468,6 +483,9 @@ def judge(suite: Suite, code: int, p: Parsed, text: str, selected: bool = False)
     process, docker refusing. Red tests and broken imports stay red.
     ``selected``: the run was asked for certain test files."""
     if code == 0:
+        if suite.counts is not False and (p.final or suite.strict) and (
+                p.counts.get("failed") or p.counts.get("error")):
+            return False, "tests", "", "rote Tests trotz Exit 0"      # e.g. a pipe hides pytest's exit code
         if suite.counts is False or p.counts.get("passed"):
             return True, "tests", "", ""
         if selected and _NONE_RE.search(text) and not p.final:
@@ -488,6 +506,9 @@ def judge(suite: Suite, code: int, p: Parsed, text: str, selected: bool = False)
         return False, "tests", "", "Sammeln/Import fehlgeschlagen"
     if code == 4 and _CONFTEST_RE.search(text):
         return False, "tests", "", "Sammeln/Import fehlgeschlagen"
+    if code in _SETUP_RE and _SETUP_RE[code].search(text):
+        # Usually the change itself; once more all the same, then it is a verdict.
+        return False, "infra", CRASHED, "pytest startet nicht (conftest/Konfiguration)"
     if code == 5 and p.final:
         return False, "tests", "", "kein Test gelaufen"
     return False, "infra", LOST, ""
@@ -655,7 +676,7 @@ def _run_tries(suite: Suite, path: Path, name: str, env: Optional[dict], coverag
     res.seconds = round(res.seconds + first.seconds, 1)
     res.waited = round(res.waited + first.waited, 1)
     if again == CRASHED:
-        res.kind = "tests"               # crashes with all its memory too: a test that kills its process
+        res.kind = "tests"               # again, with all its memory: the code does it
     elif abnormal(res):
         res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
                     + res.tail)
@@ -1006,6 +1027,7 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
         summary = f"kein Speicher frei (nach {admit / 60:.0f} min Warten)"
     res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, [] if ok else failed, tail, head,
                  cov, results, kind, round(end.waited, 1), 0.0, part.counts, {} if ok else parsed.errors)
+    res.runs = parsed.final
     if end.stop == "timeout":
         res.last_test = last_test(text)[:300]
     other = _OTHER_RED_RE.search(text)

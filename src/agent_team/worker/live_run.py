@@ -48,13 +48,14 @@ NOT_STORED = ("tail", "coverage", "queued")
 
 def uncommitted(path: Path) -> bool:
     """The checkout differs from its commit (untracked files count, ignored
-    ones do not). Takes no lock: people and agents work there."""
+    ones do not). Unknown counts as changed: no other gate may build on it.
+    Takes no lock: people and agents work there."""
     try:
         r = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain"], cwd=str(path),
                            capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0 and bool(r.stdout.strip())
+        return True
+    return r.returncode != 0 or bool(r.stdout.strip())
 
 
 class LiveRun:

@@ -328,6 +328,25 @@ def test_green_needs_a_passed_test(tmp_path):
     assert (red.ok, red.kind, n) == (False, "tests", 1)
 
 
+def test_red_tests_behind_exit_0_are_red(tmp_path):
+    """`pytest | tee log` without pipefail."""
+    res, n = counted(tmp_path, "FAILED tests/a.py::t - boom\n1 failed, 5 passed in 1s\n", 0)
+    assert (res.ok, res.kind, res.code, res.failed, n) == (False, "tests", 1, ["tests/a.py::t"], 1)
+    assert not counted(tmp_path, "5 passed, 1 error in 1s\n", 0)[0].ok
+    assert counted(tmp_path, "5 passed, 2 xfailed, 1 rerun in 1s\n", 0)[0].ok
+    assert counted(tmp_path, "1 failed, 5 passed in 1s\n", 0, counts=False)[0].ok
+
+
+def test_a_conftest_or_ini_that_stops_pytest_is_a_verdict(tmp_path):
+    """The change broke it: the agent's to fix, not "measure again"."""
+    for out, code in (("INTERNALERROR> RuntimeError: boom\n\nno tests ran in 0.02s\n", 3),
+                      ("ERROR: usage: __main__.py [options]\n__main__.py: error: unrecognized arguments: --x\n", 4)):
+        res, n = counted(tmp_path, out, code)
+        assert (res.ok, res.kind, n) == (False, "tests", 2) and "conftest" in res.summary
+    res, _ = counted(tmp_path, "2026-01-02 03:04:05 | ERROR | no test database\n", 3)
+    assert res.kind == "infra"
+
+
 def test_nothing_selected_in_a_subfolder_is_no_failure(tmp_path):
     s = suites.Suite("r", "echo 'keine ausgewählten Tests in sub'", selects=True)
     assert suites.run(s, tmp_path, "n", {"AT_PYTEST_ARGS": "tests/test_a.py"}).ok
@@ -509,6 +528,31 @@ def test_reload_takes_todays_team_yaml_only_when_it_is_whole(tmp_path):
         assert suites.reload(new, tmp_path) is new, broken
     f.unlink()
     assert suites.reload(new, tmp_path) is new
+
+
+def test_reload_from_two_threads_never_goes_back(tmp_path, monkeypatch):
+    f = tmp_path / "team.yaml"
+    f.write_text("test_suites:\n  a: {run: x, timeout_min: 1}\n")
+    old = suites.reload({}, tmp_path)
+    f.write_text("test_suites:\n  a: {run: x, timeout_min: 30}\n")
+    real, reading, go = suites.load, threading.Event(), threading.Event()
+
+    def slow_load(*a):
+        reading.set()
+        go.wait(5)
+        return real(*a)
+    monkeypatch.setattr(suites, "load", slow_load)
+    got = []
+    first = threading.Thread(target=lambda: got.append(suites.reload(old, tmp_path)))
+    first.start()
+    assert reading.wait(5)
+    second = threading.Thread(target=lambda: got.append(suites.reload(old, tmp_path)))
+    second.start()
+    second.join(0.3)
+    go.set()
+    first.join(5)
+    second.join(5)
+    assert [g["a"].timeout_s for g in got] == [1800, 1800]
 
 
 def test_broken_memory_file_does_not_stop_a_run(tmp_path, monkeypatch):

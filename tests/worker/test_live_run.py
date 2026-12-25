@@ -236,6 +236,46 @@ def test_error_in_the_run_pauses_and_counts_as_an_attempt(night, monkeypatch):
     assert len(night.sent) == 1 and "abgebrochen" in night.sent[0][0]
 
 
+def test_a_kill_at_any_write_loses_nothing(night, monkeypatch):
+    """Killed right after the n-th write of the state, for every n: each repo
+    is measured, the red one reported, the day done."""
+    night.set("a", "rc", "1")
+    real, n = suites.save_live_state, 0
+    while True:
+        n += 1
+        night.logfile.write_text("")
+        night.sent.clear()
+        suites.live_state_path(night.control).unlink(missing_ok=True)
+        night.restart()
+        left = [n]
+
+        def save(control, st):
+            real(control, st)
+            left[0] -= 1
+            if left[0] == 0:
+                raise SystemExit
+        with monkeypatch.context() as m:
+            m.setattr(suites, "save_live_state", save)
+            try:
+                night.tick(at(3))
+                killed = False
+            except SystemExit:
+                killed = True
+        night.restart()
+        while night.tick(at(3)):
+            pass
+        assert night.log == ["a", "b", "c", "b-slow"], n
+        assert night.state["day"] == DAY and night.state["notified"] is True, n
+        assert {m[0] for m in night.sent} == {"Tests rot im Live-Stand: a"}, n
+        if not killed:
+            break
+    assert n > 6
+
+
+def test_unknown_git_state_is_not_a_clean_checkout(tmp_path):
+    assert live_run.uncommitted(tmp_path) and live_run.uncommitted(tmp_path / "gone")
+
+
 def test_dirty_checkout_is_marked_and_named(night):
     night.set("a", "rc", "1", commit=False)
     night.tick(at(3))
