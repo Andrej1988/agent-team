@@ -74,6 +74,12 @@ container name prefix the worker kills on a timeout (``{name}`` and
 (e.g. ``bash {team}/run-suite.sh {repo} {name} backend:latest``). The whole suite, never a
 subset: a test that is not run cannot fail.
 
+Warnings: a line ``AT_WARN <text>`` on stdout says something worth knowing that
+is no red test (skipped for a missing service, a test close to its limit). It
+goes to ``Result.warnings`` and never changes a verdict; the daily run reports
+it when it is new or gone (``live_run.py``), so keep numbers that change every
+night out of the text.
+
 Where they run:
 
 - **start of a task** (first implement stage, repos the task names): what is
@@ -154,6 +160,10 @@ _COV_RE = re.compile(r"^AT_COVERAGE (\S+) (\S+) (.*)$", re.M)
 WAITING, STARTED = "AT_WAITING", "AT_STARTED"
 _CLOCK_RE = re.compile(rf"^(?:{WAITING}|{STARTED})[ \t]*\n?", re.M)
 
+_WARN_RE = re.compile(r"^AT_WARN(?:[ \t]+(.*))?$\n?", re.M)
+WARNINGS_KEPT = 50     # per run
+WARNING_CHARS = 300
+
 _FULL_RE = re.compile(r"^AT_FULL_RESULT (\S+) (\S+) (\S+) (.*)$", re.M)
 _DEFAULT_RC_RE = re.compile(r"^.*\bdefault run rc=(-?\d+).*$", re.M)
 _ERROR_RE = re.compile(r"^.*\| ERROR \| .*$", re.M)
@@ -229,6 +239,7 @@ class Result:
     last_test: str = ""          # time limit: the last test the output names
     other_red: str = ""          # the command names a reason besides failed tests
     runs: int = 0                # pytest runs that reached their final line
+    warnings: list[str] = field(default_factory=list)      # AT_WARN lines, never part of the verdict
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -443,6 +454,13 @@ def analyse(stdout: str, stderr: str = "") -> Parsed:
             res.failed.append(m.group(1))
             res.errors[m.group(1)] = "ImportError while loading conftest"
     return res
+
+
+def parse_warnings(output: str) -> list[str]:
+    """The texts of the AT_WARN lines, each once, in order."""
+    texts = (" ".join(_ANSI_RE.sub("", m.group(1) or "").split())[:WARNING_CHARS]
+             for m in _WARN_RE.finditer(output or ""))
+    return list(dict.fromkeys(t for t in texts if t))[:WARNINGS_KEPT]
 
 
 def parse(output: str, stderr: str = "") -> tuple[str, list[str]]:
@@ -683,7 +701,7 @@ def _run_tries(suite: Suite, path: Path, name: str, env: Optional[dict], coverag
     if first.full is not None:
         slow = Result(suite.repo, full_green(first.full), 0 if full_green(first.full) else 1, 0.0, "",
                       _full_failures(first.full), first.tail, first.head, full=first.full,
-                      kind=_full_kind(first.full))
+                      kind=_full_kind(first.full), warnings=first.warnings)
         res = merge_full(res, slow)
     return res, 2
 
@@ -695,6 +713,7 @@ def merge_full(default: Result, slow: Result) -> Result:
     res = Result(**{f.name: getattr(default, f.name) for f in fields(Result)})
     res.ok = not red
     res.full = slow.full
+    res.warnings = list(dict.fromkeys(default.warnings + slow.warnings))
     res.seconds = round(default.seconds + slow.seconds, 1)
     res.waited = round(default.waited + slow.waited, 1)
     res.dirty = default.dirty or slow.dirty
@@ -973,7 +992,8 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
         record_peaks(end.out)
         cov = parse_coverage(end.out)
     clean = lambda s: _CLOCK_RE.sub("", _COV_RE.sub("", _PEAK_RE.sub("", s)))  # noqa: E731
-    out, err = clean(end.out), clean(end.err)
+    # Warnings go before anything is read from the output: their words are no verdict.
+    out, err = _WARN_RE.sub("", clean(end.out)), clean(end.err)
     text = out + (("\n" + err) if err else "")
     if end.stop == "timeout":
         text += f"\nZeitüberschreitung nach {limit / 60:.0f} min — abgebrochen."
@@ -1028,6 +1048,7 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, [] if ok else failed, tail, head,
                  cov, results, kind, round(end.waited, 1), 0.0, part.counts, {} if ok else parsed.errors)
     res.runs = parsed.final
+    res.warnings = parse_warnings(end.out)
     if end.stop == "timeout":
         res.last_test = last_test(text)[:300]
     other = _OTHER_RED_RE.search(text)
@@ -1368,11 +1389,51 @@ def live_full(hour: int, manual: bool, now: Optional[time.struct_time] = None) -
     return not manual and (now.tm_hour - hour) % 24 < FULL_WINDOW_H
 
 
-def live_message(results: list[Result], before: dict) -> Optional[tuple[str, str, str]]:
+def warning_changes(results: list[Result], was: dict[str, list[str]],
+                    partial: set[str]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """(new, gone) warnings per repo against those reported before. Gone only
+    after a complete green run: a red, cut off or ``partial`` one (slow tests
+    not run) may not have come to the place that warns."""
+    new, gone = {}, {}
+    for r in results:
+        old = was.get(r.repo) or []
+        if fresh := [w for w in r.warnings if w not in old]:
+            new[r.repo] = fresh
+        if r.ok and r.repo not in partial and (left := [w for w in old if w not in r.warnings]):
+            gone[r.repo] = left
+    return new, gone
+
+
+WARNINGS_TEXT_CHARS = 1000      # the channel's message is limited; live.json has them all
+
+
+def warnings_text(results: list[Result], new: dict[str, list[str]], gone: dict[str, list[str]]) -> str:
+    """The message's own section, new ones first ("" = no warnings)."""
+    rows = [(w not in new.get(r.repo, []), r.repo, w) for r in results for w in r.warnings]
+    lines = [f"- {repo}: {w}" + ("" if known else " (neu)") for known, repo, w in sorted(rows, key=lambda x: x[0])]
+    lines += [f"- {repo}: erledigt: {w}" for repo, texts in sorted(gone.items()) for w in texts]
+    if not lines:
+        return ""
+    out, size = [], 0
+    for ln in lines:
+        size += len(ln) + 1
+        if size > WARNINGS_TEXT_CHARS:
+            out.append(f"… und {len(lines) - len(out)} weitere (alle in live.json)")
+            break
+        out.append(ln)
+    return "⚠️ **Warnungen** (machen keine Suite rot):\n" + "\n".join(out)
+
+
+def live_message(results: list[Result], before: dict, new: Optional[dict[str, list[str]]] = None,
+                 gone: Optional[dict[str, list[str]]] = None) -> Optional[tuple[str, str, str]]:
     """(title, text, level) for the channel, or None (all green, as before).
     Red is reported every day until it is fixed; a repo that turned green
     again gets one "wieder grün" note. A run without a verdict is named as
-    such, not as red tests."""
+    such, not as red tests. ``new`` / ``gone``: changed warnings
+    (``warning_changes``); alone they make a message at level info, unchanged
+    ones only stand in a message that is sent anyway."""
+    new, gone = new or {}, gone or {}
+    warned = warnings_text(results, new, gone)
     red = [r for r in results if not r.ok]
     was_red = {k for k, v in (before.get("repos") or {}).items() if not v.get("ok", True)}
     healed = sorted(r.repo for r in results if r.ok and r.repo in was_red)
@@ -1389,11 +1450,17 @@ def live_message(results: list[Result], before: dict) -> Optional[tuple[str, str
         title = " · ".join(([f"Tests rot im Live-Stand: {', '.join(tests)}"] if tests else [])
                            + ([f"{'ohne' if tests else 'Tests im Live-Stand ohne'} Ergebnis: {', '.join(lost)}"]
                               if lost else []))
-        text = "\n".join(notes + ([""] if notes else [])) + report(results)
+        # Before the details: those are long and the end of the message may be cut.
+        text = "\n".join(notes + ([""] if notes else [])) + (warned + "\n\n" if warned else "") + report(results)
         if tests:
             text += ("\n\nDer Live-Stand ist rot — das muss vor jedem Task in diesen Repos "
                      "repariert werden (Tasks laufen weiter: was hier rot ist, zählt bei ihnen nicht als ihr Fehler).")
         return title, text, "important"
     if healed:
-        return "Tests wieder grün: " + ", ".join(healed), "\n".join([short(results)] + notes), "info"
+        return "Tests wieder grün: " + ", ".join(healed), "\n".join(
+            [short(results)] + notes + (["", warned] if warned else [])), "info"
+    if new or gone:
+        repos = ", ".join(sorted(new or gone))
+        title = f"Neue Test-Warnungen: {repos}" if new else f"Test-Warnungen erledigt: {repos}"
+        return title, f"Alle gemessenen Suiten sind grün.\n\n{warned}", "info"
     return None

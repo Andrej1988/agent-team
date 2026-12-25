@@ -19,6 +19,8 @@ State in ``<control>/suites/live.json``, written after every repo:
 - ``red``: repos last reported red (for the "wieder grün" note);
   ``red_slow``: those whose slow files were red — a run without them does not
   make the repo green again.
+- ``warned``: repo -> warnings (``AT_WARN`` lines) last reported; the same text
+  is no reason for another message. ``repos.<repo>.warnings``: the last run's.
 - ``notice`` / ``notified``: the message; sent again on later ticks until the
   web app took it.
 
@@ -43,6 +45,7 @@ MAX_ATTEMPTS = 2
 RESUME_S = 12 * 3600        # an interrupted run older than this is not continued
 RETRY_S = 300               # after an error, before the next start
 NOTICE_RETRY_S = 60
+WARNED_KEPT = 200           # warnings remembered per repo
 NOT_STORED = ("tail", "coverage", "queued")
 
 
@@ -80,6 +83,8 @@ class LiveRun:
         st = st if isinstance(st, dict) else {}
         if not isinstance(st.get("repos"), dict):
             st["repos"] = {}
+        if not isinstance(st.get("warned"), dict):
+            st["warned"] = {}
         if "red" not in st:
             st["red"] = sorted(k for k, v in st["repos"].items() if not v.get("ok", True))
         if "red_slow" not in st:
@@ -250,11 +255,20 @@ class LiveRun:
     # ---- the message ----
 
     def _compare(self, st: dict, results: list[suites.Result]) -> Optional[tuple[str, str, str]]:
-        """The message against what was reported before; updates ``red``."""
+        """The message against what was reported before; updates ``red`` and ``warned``."""
         cfg = self.load()
         unknown = {r.repo for r in results if r.full is None and r.repo in st["red_slow"]
                    and r.repo in cfg and cfg[r.repo].timeout_full_s is not None}
-        msg = suites.live_message(results, {"repos": {r: {"ok": False} for r in st["red"] if r not in unknown}})
+        partial = {r.repo for r in results if r.full is None and r.repo in cfg
+                   and cfg[r.repo].timeout_full_s is not None}
+        new, gone = suites.warning_changes(results, st["warned"], partial)
+        for repo in {*new, *gone}:
+            st["warned"][repo] = [w for w in st["warned"].get(repo) or [] if w not in gone.get(repo, [])] \
+                + new.get(repo, [])
+            st["warned"][repo] = st["warned"][repo][-WARNED_KEPT:]
+        st["warned"] = {k: v for k, v in st["warned"].items() if v}
+        msg = suites.live_message(results, {"repos": {r: {"ok": False} for r in st["red"] if r not in unknown}},
+                                  new, gone)
         names = {r.repo for r in results}
         st["red"] = sorted((set(st["red"]) - names) | {r.repo for r in results if not r.ok} | unknown)
         st["red_slow"] = sorted((set(st["red_slow"]) - names) | unknown | {
@@ -270,6 +284,7 @@ class LiveRun:
         names = {r.repo for r in results}
         st["repos"] = {k: v for k, v in st["repos"].items() if k in names}
         st["red"] = [r for r in st["red"] if r in names]
+        st["warned"] = {k: v for k, v in st["warned"].items() if k in names}
         st["red_slow"] = [r for r in st["red_slow"] if r in names]
         st["at"] = _now_iso()
         self._announce(st, msg)

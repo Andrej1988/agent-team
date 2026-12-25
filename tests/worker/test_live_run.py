@@ -30,13 +30,13 @@ class Night:
         self.logfile.write_text("")
         self.team = {"test_suites": {}}
         for r in "abc":
-            make_repo(self.main / r, {"rc": "0", "slow": "0", "x.txt": "1\n"})
+            make_repo(self.main / r, {"rc": "0", "slow": "0", "x.txt": "1\n", "warn": "", "warn-slow": ""})
             self.team["test_suites"][r] = {"run": (
-                f"if [ -n \"$AT_FULL_ONLY\" ]; then echo {r}-slow >> {self.logfile}; "
+                f"if [ -n \"$AT_FULL_ONLY\" ]; then echo {r}-slow >> {self.logfile}; cat {{repo}}/warn-slow; "
                 "echo 'default run rc=0 (skipped, AT_FULL_ONLY)'; "
                 f"echo \"AT_FULL_RESULT {r} tests/test_s.py slow rc=$(cat {{repo}}/slow) dur=1\"; "
                 "exit $(cat {repo}/slow); fi; "
-                f"echo {r} >> {self.logfile}; echo 'AT_COVERAGE {r} . {{\"m.py\":[[1],[2]]}}'; "
+                f"echo {r} >> {self.logfile}; cat {{repo}}/warn; echo 'AT_COVERAGE {r} . {{\"m.py\":[[1],[2]]}}'; "
                 "if [ $(cat {repo}/rc) = 0 ]; then echo 3 passed in 1s; exit 0; fi; "
                 "echo 'FAILED tests/test_a.py::t - boom'; echo '1 failed in 1s'; exit 1"), "timeout_min": 1}
         self.team["test_suites"]["b"]["timeout_full_min"] = 1
@@ -136,6 +136,47 @@ def test_red_goes_to_the_channel_and_heals_once(night):
     night.set("b", "slow", "0")
     night.tick(at(3, "2026-01-03"))
     assert night.sent[-1][0] == "Tests wieder grün: b" and len(night.sent) == 3
+
+
+def test_warnings_are_told_once_and_again_when_they_change(night):
+    night.set("a", "warn", "AT_WARN 4 tests skipped: no database\n")
+    night.tick(at(3))
+    (title, text, level), = night.sent
+    assert title == "Neue Test-Warnungen: a" and level == "info" and "Warnungen" in text
+    assert "a: 4 tests skipped: no database (neu)" in text
+    assert night.state["repos"]["a"]["warnings"] == ["4 tests skipped: no database"]
+    assert night.state["repos"]["a"]["ok"] is True
+    night.restart()
+    night.tick(at(3, "2026-01-03"))
+    assert len(night.sent) == 1                                         # the same text: silent
+    night.set("a", "warn", "")
+    night.tick(at(3, "2026-01-04"))
+    assert night.sent[1][0] == "Test-Warnungen erledigt: a" and night.sent[1][2] == "info"
+    night.tick(at(3, "2026-01-05"))
+    assert len(night.sent) == 2 and night.state["warned"] == {}
+
+
+def test_warnings_stand_in_a_red_message_before_the_details(night):
+    night.set("a", "warn", "AT_WARN old\n")
+    night.tick(at(3))
+    night.set("a", "rc", "1")
+    night.set("a", "warn", "")                                          # red: it may not have come that far
+    night.set("c", "warn", "AT_WARN new\n")
+    night.tick(at(3, "2026-01-03"))
+    title, text, level = night.sent[-1]
+    assert title == "Tests rot im Live-Stand: a" and level == "important"
+    assert text.index("c: new (neu)") < text.index("tests/test_a.py::t")
+    assert "erledigt" not in text and night.state["warned"] == {"a": ["old"], "c": ["new"]}
+
+
+def test_a_warning_of_the_slow_tests_is_not_gone_by_day(night):
+    night.set("b", "warn-slow", "AT_WARN slow one\n")
+    night.tick(at(3))
+    assert night.sent[0][0] == "Neue Test-Warnungen: b"
+    (night.control / "suites" / "live.run").touch()
+    night.tick(at(12))
+    night.tick(at(3, "2026-01-03"))
+    assert len(night.sent) == 1
 
 
 def test_missing_folder_is_red(night):

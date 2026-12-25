@@ -341,6 +341,17 @@ dürfen `admit_min` dauern (Standard 20; im Vollmodus mindestens
 `timeout_full_min`, dort begrenzt `AT_FULL_ADMIT_TIMEOUT` jeden Container). Ohne
 diese Zeilen läuft die Uhr ab dem Start des Befehls.
 
+**Warnungen:** Gibt der Befehl auf stdout eine Zeile `AT_WARN <text>` aus, ist das
+ein Hinweis (z. B. übersprungene Tests, weil ein Dienst fehlt) und nie ein Urteil:
+sie macht keine Suite rot und keine grün. Der Worker nimmt die Zeilen aus dem
+Bericht heraus (höchstens 50 je Lauf, je 300 Zeichen) und legt sie in `live.json`
+unter `repos.<repo>.warnings` ab. In der Meldung des täglichen Laufs stehen sie in
+einem eigenen Abschnitt. Sind alle Suiten grün, kommt nur dann eine Meldung (Stufe
+`info`), wenn eine Warnung neu oder erledigt ist, nicht jede Nacht für denselben
+Text. Zahlen, die sich ständig ändern, gehören deshalb nicht hinein. „Erledigt“
+gilt eine Warnung erst nach einem vollständigen grünen Lauf. In Task-Meldungen
+erscheinen Warnungen nicht.
+
 **Schlange:** Es läuft immer nur eine Suite. Tasks kommen vor dem täglichen Lauf,
 sonst gilt die Reihenfolge; wer 45 min gewartet hat, ist als Nächster dran. Der
 Task-Chat zeigt, worauf ein Lauf wartet. Ein Ausgangsstand, der schon bekannt ist
@@ -367,7 +378,7 @@ jetzt“ und ein tagsüber nachgeholter Lauf bleiben schnell.
 gespeichert. Nach einem Neustart geht es mit den übrigen Repos weiter (gleicher
 Commit = Ergebnis bleibt), höchstens zwei Anläufe pro Nacht, dann eine Meldung.
 Je Repo stehen dort `ok`, `default_ok` (nur Phase 1), `kind`, alle roten Tests,
-`full` und `at`. Hatte der Live-Ordner uncommittete Änderungen (`dirty`) oder
+`full`, `warnings` und `at`. Hatte der Live-Ordner uncommittete Änderungen (`dirty`) oder
 wechselte sein Commit während des Laufs (`moved`), steht das in der Meldung und
 kein Task übernimmt das Ergebnis als Ausgangsstand. Ein fehlender Ordner ist rot.
 Kommt die Meldung nicht an, wird sie später noch einmal geschickt.

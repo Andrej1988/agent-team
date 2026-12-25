@@ -430,6 +430,37 @@ def test_a_script_that_does_not_know_full_only_still_works(tmp_path):
     assert res.ok and res.summary.startswith("1418 passed") and len(res.full) == 1
 
 
+# ---- warnings ------------------------------------------------------------------
+
+def test_warnings_are_collected_and_never_change_a_verdict(tmp_path):
+    words = "echo 'AT_WARN  3 failed, this counts as red '; echo 'AT_WARN same'; echo AT_WARN; echo 'AT_WARN same'; "
+    res = suites.run(suites.Suite("r", words + "echo 'AT_WARNING no marker'; echo '2 passed in 1s'", selects=True),
+                     tmp_path, "n")
+    assert res.ok and res.summary == "2 passed in 1s" and res.counts == {"passed": 2}
+    assert res.warnings == ["3 failed, this counts as red", "same"]
+    assert "AT_WARN " not in res.tail and "AT_WARNING no marker" in res.tail
+    # nor do they make a run count that measured nothing, or hide a red one
+    nothing = suites.run(suites.Suite("r", "echo 'AT_WARN 5 passed in 1s'", selects=True), tmp_path, "n")
+    assert not nothing.ok and nothing.kind == "infra" and nothing.warnings == ["5 passed in 1s"]
+    red = suites.run(suites.Suite("r", words + "echo 'FAILED tests/test_a.py::t - x'; echo '1 failed, 1 passed in 1s'; "
+                                               "exit 1", selects=True), tmp_path, "n")
+    assert not red.ok and red.other_red == "" and len(red.warnings) == 2
+    assert suites.Result.from_dict(red.to_dict()).warnings == red.warnings
+
+
+def test_warnings_of_both_phases_are_kept_once(tmp_path):
+    a = suites.Result("r", True, 0, 1.0, "1 passed", warnings=["x", "y"])
+    b = suites.Result("r", True, 0, 1.0, "", full=[{"rc": 0}], warnings=["y", "z"])
+    assert suites.merge_full(a, b).warnings == ["x", "y", "z"]
+
+
+def test_many_warnings_are_cut_in_the_message_new_ones_first():
+    res = suites.Result("app", True, 0, 1.0, "1 passed", warnings=[f"old {i} " + "x" * 80 for i in range(30)] + ["fresh"])
+    title, text, level = suites.live_message([res], {}, {"app": ["fresh"]}, {})
+    assert title == "Neue Test-Warnungen: app" and level == "info"
+    assert "- app: fresh (neu)\n- app: old 0" in text and "weitere (alle in live.json)" in text and len(text) < 1300
+
+
 # ---- the queue ---------------------------------------------------------------
 
 def _queued(q, order, jobs):
