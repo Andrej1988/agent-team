@@ -275,7 +275,9 @@ nicht verglichen wird ohne `selects_tests: true`, bei Import- und Sammelfehlern,
 wenn die Liste der roten Tests unvollständig ist, oder wenn der Befehl einen
 weiteren Grund für Rot nennt (eine Zeile mit „counts as red“ / „zählt als rot“).
 Verglichen wird die eine Zeile, die pytest hinter die Test-Id schreibt: hat ein
-`assert` einen eigenen Text, steht dort nur dieser, nicht die Werte.
+`assert` einen eigenen Text, steht dort nur dieser, nicht die Werte. Ohne
+Terminal schneidet pytest diese Zeile bei 80 Zeichen ab oder lässt sie weg, dann
+gilt jeder rote Test als neu: der Befehl muss `COLUMNS=250` in den Container geben.
 
 **Kein Ergebnis** (`timeout`, `admission`, `infra`) bei 2 oder 3: einmal wird
 5 Minuten später von selbst neu gemessen (nicht, wenn ohnehin schon rote Tests
@@ -301,7 +303,9 @@ test_suites:
 
 Passt eine geänderte Datei auf `paths` oder ist sie selbst eine der `tests`,
 bekommt der Befehl `AT_SLOW_FILES="<datei> …"` und führt diese Dateien nach dem
-normalen Lauf aus (`-m "slow or golden"`), innerhalb von `timeout_min`.
+normalen Lauf aus (`-m "slow or golden"`), innerhalb von `timeout_min`. Steht
+danach keine zweite pytest-Schlusszeile in der Ausgabe, kennt der Befehl die
+Variable nicht: die Prüfung sagt dann, dass die langsamen Tests NICHT liefen.
 
 **Nachweis:** Zur letzten Umsetzungs-Stufe schickt der Worker immer, welche
 Suiten liefen (`ran`) und warum andere nicht (`skipped: {repo: grund}`). Fehlt
@@ -311,7 +315,8 @@ wenn der geprüfte Commit nicht der gemessene ist. Umsetzungs- und Test-Stufen
 sollen nur die betroffenen Testdateien fahren, der Reviewer nur gezielte.
 
 **Wann ist ein Lauf grün?** Exit 0 *und* mindestens ein bestandener Test, über
-alle pytest-Läufe des Befehls zusammen. Alles übersprungen oder gar keine
+alle pytest-Läufe des Befehls zusammen, und kein roter in deren Schlusszeilen
+(eine Pipe ohne `pipefail` verschluckt den Exit-Code). Alles übersprungen oder gar keine
 Testausgabe ist nicht grün. Der zweite Teil gilt für Ausgaben, die nach pytest
 aussehen, und immer bei `selects_tests: true`. Andere Test-Programme: ohne
 Schlüssel entscheidet der Exit-Code, sobald die Ausgabe nicht nach pytest
@@ -325,7 +330,8 @@ der sich nicht importieren lässt), `timeout`, `admission` (nie Speicher bekomme
 und `infra` (kein Urteil: Docker, Absturz, keine Ausgabe). Die letzten drei sind
 nie grün, werden aber nicht als rote Tests gemeldet. Einmal wiederholt (mit dem
 festen Speicherlimit) wird nur `infra`; stirbt ein pytest-xdist-Prozess auch im
-zweiten Lauf, gilt das als roter Test.
+zweiten Lauf, oder startet pytest wieder nicht (Fehler in `conftest.py` oder der
+pytest-Konfiguration), gilt das als rot.
 
 **Uhr und Speicherbudget:** `timeout_min` misst den Lauf, nicht das Warten. Kann
 ein Container auf ein gemeinsames Speicherbudget warten müssen, gibt der Befehl

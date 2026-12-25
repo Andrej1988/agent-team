@@ -17,8 +17,9 @@ from test_workspace import ENV, git, make_repo
 pytestmark = pytest.mark.generic
 
 # The installed pytest itself, so the comparison sees real ids and error lines.
-CMD = (f"cd {{repo}} && [ -z \"$AT_SLOW_FILES\" ] || echo \"slow: $AT_SLOW_FILES\"; "
-       f"PYTHONPATH={Path(pytest.__file__).parents[1]} COLUMNS=250 {sys.executable} -m pytest -q -p no:cacheprovider $AT_PYTEST_ARGS")
+RUN = f"PYTHONPATH={Path(pytest.__file__).parents[1]} COLUMNS=250 {sys.executable} -m pytest -q -p no:cacheprovider"
+CMD = (f"(cd {{repo}}; rc=0; {RUN} $AT_PYTEST_ARGS || rc=$?; [ -z \"$AT_SLOW_FILES\" ] || {RUN} $AT_SLOW_FILES || rc=$?; "
+       "exit $rc)")
 CFG = {"app": suites.Suite("app", CMD, 300, True)}
 
 OLD_RED = "import app\ndef test_old():\n    assert app.price() == 3\n"
@@ -111,6 +112,14 @@ def test_everything_unclear_stays_strict(system, cfg, files):
     change(system, 7, files)
     rec = test_gate.end_gate(system, 7, cfg)["repos"]["app"]
     assert not rec["ok"] and rec["known"] == [] and "Kein Vergleich" in rec["compare"]
+
+
+def test_a_cut_error_line_is_named_as_the_reason(system):
+    """80 columns, a container's default: pytest drops or cuts the line."""
+    cfg = {"app": suites.Suite("app", CMD.replace("COLUMNS=250", "COLUMNS=40"), 300, True)}
+    change(system, 9, {"app.py": FILES["app.py"] + "x = 1\n"})
+    rec = test_gate.end_gate(system, 9, cfg)["repos"]["app"]
+    assert not rec["ok"] and rec["known"] == [] and "COLUMNS=250" in rec["compare"]
 
 
 def test_a_repair_waiting_on_the_live_branch_is_pointed_out(system):
@@ -288,6 +297,15 @@ def test_the_gate_and_apply_run_the_slow_tests_of_the_change(system):
     assert ran == ["app"]
 
 
+def test_a_script_that_ignores_the_slow_files_gets_no_credit_for_them(system):
+    cfg = suites.load({"test_suites": {"app": {"run": "echo 3 passed in 1s", "slow_on_change": [
+        {"paths": ["app.py"], "tests": ["tests/test_tax.py"]}]}}})
+    change(system, 31, {"app.py": FILES["app.py"] + "x = 1\n"})
+    ev = test_gate.end_gate(system, 31, cfg)
+    assert "slow" not in ev and "NICHT gelaufen (tests/test_tax.py)" in ev["repos"]["app"]["summary"]
+    assert test_gate.read_state(system, 31)["suites"]["app"]["slow"] == []
+
+
 # ---- "Übernehmen" --------------------------------------------------------------------
 
 def test_apply_goes_through_with_old_failures_and_says_so(system):
@@ -336,6 +354,19 @@ def test_apply_skips_the_same_content_only_on_the_same_day(system):
     test_gate.save(system, 43, suites=st)
     check([("app", ws)])
     assert ran == ["app", "app"]
+
+
+def test_a_commit_made_during_the_run_was_not_measured(system):
+    """Something still running in the worktree commits while the suite runs."""
+    ws = change(system, 46, {"app.py": "x = 1\n"})
+    cfg = {"app": suites.Suite("app", "cd {repo} && echo 'x = 2' > app.py && git commit -qam late; echo 1 passed in 1s",
+                               60, True)}
+    test_gate.end_gate(system, 46, cfg)
+    ran = []
+    test_gate.apply_check(system, 46, GREEN, ENV, on_run=ran.append)([("app", ws)])
+    assert ran == ["app"]
+    test_gate.end_gate(system, 46, {"app": suites.Suite("app", cfg["app"].run.replace("x = 2", "x = 3"), 60, True)})
+    assert "ATTENTION" in test_gate.review_note(system, 46)
 
 
 def test_forgiven_failures_are_checked_again_when_the_live_branch_moved(system):

@@ -72,9 +72,9 @@ def suite_paths(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite], n
             if (name or ".") in cfg and (name or ".") in names}
 
 
-def _tree(path: Path) -> str:
-    """The content of the checked-out commit: equal trees = equal files."""
-    return workspace._git(path, "rev-parse", "HEAD^{tree}", check=False).strip()
+def _tree(path: Path, commit: str = "HEAD") -> str:
+    """The content of a commit (the checked-out one): equal trees = equal files."""
+    return workspace._git(path, "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}", check=False).strip()
 
 
 def _now_iso() -> str:
@@ -85,7 +85,9 @@ def _record(lay: workspace.Layout, tid: int, results: list[suites.Result], paths
             slow: Optional[dict[str, list[str]]] = None) -> None:
     new = {}
     for r in results:
-        new[r.repo] = {"head": r.head, "tree": _tree(paths[r.repo]), "ok": r.ok, "at": _now_iso(),
+        # the tree of the measured commit: something may have been committed since
+        tree = _tree(paths[r.repo], r.head) if r.head else ""
+        new[r.repo] = {"head": r.head, "tree": tree, "ok": r.ok, "at": _now_iso(),
                        "slow": (slow or {}).get(r.repo) or []}
         if r.known:
             new[r.repo].update(known=r.known, live=r.live)
@@ -555,7 +557,12 @@ def same_error(a: str, b: str) -> bool:
             s = rx.sub(to, s)
         return " ".join(s.split())
     a, b = plain(a or ""), plain(b or "")
-    return bool(a) and a == b and not (a.endswith(("...", "…")) and len(a) < CUT_LINE_MIN)
+    return a == b and not _useless(a)
+
+
+def _useless(line: str) -> bool:
+    """No error line, or one pytest cut off too early to compare."""
+    return not line or line.endswith(("...", "…")) and len(line) < CUT_LINE_MIN
 
 
 def _live_commit(lay: workspace.Layout, key: str) -> tuple[str, str]:
@@ -609,6 +616,10 @@ def compare_live(lay: workspace.Layout, tid: int, key: str, path: Path, suite: s
         tracked = workspace._git(path, "ls-files").splitlines()
         touched = set(touched_files(lay, tid, key, path))
         cand: dict[str, str] = {}
+        blind = [t for t in res.failed if _useless(res.errors.get(t, ""))]
+        if blind:
+            res.compare = (f"Bei {len(blind)} roten Tests fehlt die Fehlerzeile oder ist abgeschnitten, sie zählen als "
+                           "neu, auch wenn sie es nicht sind: der Suite-Befehl braucht COLUMNS=250 im Container.")
         for t in res.failed:
             f = _repo_file(tracked, t.split("::", 1)[0])
             if f and f in there and f not in touched and res.errors.get(t) and not _named_in(t, about):
@@ -634,15 +645,15 @@ def compare_live(lay: workspace.Layout, tid: int, key: str, path: Path, suite: s
     new = [t for t in res.failed if t not in set(res.known)]
     res.failed = new + res.known
     if not new:
-        res.ok = True
+        res.ok, res.compare = True, ""
         res.summary += f" — alle {len(res.known)} roten auch auf dem Live-Stand rot"
         log.info("[task %s] %s: %d failed test(s), all of them red on %s too", tid, key, len(res.known), name)
         return res
     fixed = [t for t in new if t in cand and t not in base.failed]
     if fixed and behind:
-        res.compare = (f"Auf dem heutigen {name} sind {len(fixed)} der neuen roten Tests grün, und der Task-Branch "
-                       f"hat dessen neueste Commits noch nicht: zuerst `git merge {name}`, vielleicht ist es dort "
-                       "schon repariert.")
+        res.compare = (f"{res.compare} Auf dem heutigen {name} sind {len(fixed)} der neuen roten Tests grün, und der "
+                       f"Task-Branch hat dessen neueste Commits noch nicht: zuerst `git merge {name}`, vielleicht ist "
+                       "es dort schon repariert.").strip()
     return res
 
 
@@ -659,7 +670,12 @@ def _measure(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite], path
         if slow.get(key):
             e["AT_SLOW_FILES"] = " ".join(slow[key])
         res = suites.run(cfg[key], paths[key], suites.container_name(str(tid), key), e, coverage=cov)
-        return compare_live(lay, tid, key, paths[key], cfg[key], res, env, about, strict)
+        res = compare_live(lay, tid, key, paths[key], cfg[key], res, env, about, strict)
+        if res.ok and slow.get(key) and res.runs < 2 and cfg[key].counts is not False:
+            # a script that does not know AT_SLOW_FILES: do not claim they ran
+            res.summary += f" — ⚠️ langsame Tests zum Thema NICHT gelaufen ({', '.join(slow[key])})"
+            slow[key] = []
+        return res
 
     results = {k: one(k, coverage) for k in sorted(paths)}
     again = [k for k, r in results.items() if suites.abnormal(r)]
@@ -836,7 +852,8 @@ def _keep_evidence(lay: workspace.Layout, tid: int, ev: dict, trees: dict[str, P
     repos = {}
     for k, p in trees.items():
         v = (ev.get("repos") or {}).get(k)
-        repos[k] = {"head": suites.git_head(p), "tree": _tree(p)}
+        head = (v or {}).get("head") or suites.git_head(p)         # what was measured, not what is there now
+        repos[k] = {"head": head, "tree": _tree(p, head) if head else ""}
         if v is None:
             repos[k]["skipped"] = (ev.get("skipped") or {}).get(k, "")
             continue
