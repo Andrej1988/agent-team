@@ -944,6 +944,73 @@ def test_baseline_takes_another_tasks_result_on_the_same_commit(system):
     assert test_gate.baseline(system, 42, task, NORUN, "")[0] == "ask"
 
 
+class Waiting:
+    """Baselines in threads; app's suite holds until ``go`` exists."""
+
+    def __init__(self, system, tmp_path):
+        self.system, self.go, self.ran = system, tmp_path / "go", tmp_path / "ran"
+        self.ran.write_text("")
+        hold = f"echo {{name}} >> {self.ran}; while [ ! -e {self.go} ]; do sleep 0.02; done; echo '1 passed in 1s'"
+        self.cfg = {"app": suites.Suite("app", hold), "lib": suites.Suite("lib", "echo '1 passed in 1s'")}
+        self.notes, self.result, self.threads = {}, {}, []
+
+    def start(self, tid, repos):
+        workspace.ensure(self.system, tid, repos)
+
+        def work():
+            with suites.caller("baseline", tid, on_wait=self.notes.setdefault(tid, []).append):
+                self.result[tid] = test_gate.baseline(self.system, tid, {"repos": repos}, self.cfg, "")
+        self.threads.append(threading.Thread(target=work, daemon=True))
+        self.threads[-1].start()
+        return self.threads[-1]
+
+    def until(self, what):
+        end = time.monotonic() + 30
+        while not what():
+            assert time.monotonic() < end, (self.notes, self.result)
+            time.sleep(0.01)
+
+    def finish(self):
+        self.go.touch()
+        for t in self.threads:
+            t.join(30)
+
+
+@pytest.fixture()
+def waiting(system, tmp_path):
+    w = Waiting(system, tmp_path)
+    yield w
+    w.finish()
+
+
+def test_a_known_starting_point_does_not_wait_for_another_tasks_baseline(system, waiting):
+    workspace.ensure(system, 46, ["lib"])
+    assert test_gate.baseline(system, 46, {"repos": ["lib"]}, waiting.cfg, "")[0] == "go"     # lib is known now
+    waiting.start(47, ["app"])
+    waiting.until(lambda: waiting.ran.read_text())
+    waiting.start(48, ["lib"]).join(20)
+    assert waiting.result == {48: ("go", "")} and waiting.notes[48] == []
+
+
+def test_the_same_starting_point_is_waited_for_and_measured_once(system, waiting):
+    waiting.start(47, ["app", "lib"])
+    waiting.until(lambda: waiting.ran.read_text())
+    waiting.start(48, ["app"])
+    waiting.until(lambda: waiting.notes.get(48))
+    assert "app" in waiting.notes[48][0] and "anderer Task" in waiting.notes[48][0]
+    waiting.finish()
+    assert set(waiting.result) == {47, 48} and len(waiting.ran.read_text().splitlines()) == 1
+    assert len(waiting.notes[48]) == 1
+
+
+def test_an_unknown_starting_point_says_whose_run_it_waits_for(system, waiting):
+    waiting.start(47, ["app"])
+    waiting.until(lambda: waiting.ran.read_text())
+    waiting.start(48, ["lib"])
+    waiting.until(lambda: waiting.notes.get(48))
+    assert waiting.notes[48] == ["app (Task #47)"]
+
+
 def test_baseline_never_shares_a_red_result_or_one_with_own_work(system):
     task = {"repos": ["app"]}
     workspace.ensure(system, 43, ["app"])

@@ -343,7 +343,9 @@ diese Zeilen läuft die Uhr ab dem Start des Befehls.
 
 **Schlange:** Es läuft immer nur eine Suite. Tasks kommen vor dem täglichen Lauf,
 sonst gilt die Reihenfolge; wer 45 min gewartet hat, ist als Nächster dran. Der
-Task-Chat zeigt, worauf ein Lauf wartet.
+Task-Chat zeigt, worauf ein Lauf wartet. Ein Ausgangsstand, der schon bekannt ist
+(Nachtlauf oder ein anderer Task, gleicher Commit), wartet nicht; messen zwei Tasks
+denselben Commit, läuft die Suite einmal und der zweite übernimmt das Ergebnis.
 
 **Nachtlauf in zwei Phasen:** Zuerst laufen die normalen Suiten aller Repos durch
 die Schlange, danach die langsamen Tests der Suiten mit `timeout_full_min`, eine

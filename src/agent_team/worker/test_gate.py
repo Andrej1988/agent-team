@@ -152,7 +152,24 @@ def _live_reusable(live: Optional[dict], now: Optional[float] = None) -> dict:
 # run the same suite again, one after the other (suites never run side by
 # side), so the last one waited for all the others before its agent started.
 SHARED_REUSE_S = 24 * 3600
-_BASELINE_LOCK = threading.Lock()
+_SHARED_LOCK = threading.Lock()                    # the file
+_MEASURING: dict[tuple[str, str], threading.Lock] = {}     # (repo, commit) -> held while it is measured
+_MEASURING_GUARD = threading.Lock()
+
+
+@contextmanager
+def _measuring(key: str, head: str) -> Iterator[None]:
+    """One starting point of a repo is measured by one task at a time; whoever
+    waits here takes over its result. Says so in the waiting task's chat."""
+    with _MEASURING_GUARD:
+        lock = _MEASURING.setdefault((key, head), threading.Lock())
+    if not lock.acquire(blocking=False):
+        suites.note_wait(f"{key} (gleicher Ausgangsstand, ein anderer Task misst ihn gerade)")
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _shared_path(lay: workspace.Layout) -> Optional[Path]:
@@ -177,12 +194,13 @@ def _shared_save(lay: workspace.Layout, results: list[suites.Result]) -> None:
     if p is None or not green:
         return
     try:
-        data = _shared_load(lay)
-        data.update(green)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p)
+        with _SHARED_LOCK:
+            data = _shared_load(lay)
+            data.update(green)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
     except OSError as e:
         log.warning("shared baseline results not saved: %s", e)
 
@@ -191,37 +209,36 @@ def _baseline_run(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
                   env: Optional[dict], live: Optional[dict]) -> list[suites.Result]:
     """Suites of the starting point; a repo still on a commit found green
     before (the daily live run, or another task's starting point) and
-    without own work takes that result. One task at a time: the next one
-    waiting sees what this one measured."""
-    if not _BASELINE_LOCK.acquire(blocking=False):
-        suites.note_wait("den Ausgangsstand eines anderen Tasks")
-        _BASELINE_LOCK.acquire()
-    try:
-        nightly, shared = _live_reusable(live), _shared_load(lay)
-        repos = workspace.state(lay, tid)["repos"]
-        reused, todo, clean = [], {}, set()
-        for key, p in paths.items():
-            st = repos.get(key) or {}
-            if st.get("ahead") or st.get("dirty") or "error" in st:
-                todo[key] = p
-                continue
-            clean.add(key)
-            head = suites.git_head(p)
-            for rec, src in ((nightly.get(key) or {}, "Nachtlauf"), (shared.get(key) or {}, "anderer Task")):
-                if head and rec.get("ok") and rec.get("head") == head:
-                    reused.append(suites.Result(key, True, 0, 0.0,
-                                                f"{rec.get('summary') or 'grün'} ({src}, gleicher Commit)",
-                                                head=head))
-                    break
-            else:
-                todo[key] = p
-        if reused:
-            log.info("[task %s] baseline: result reused for %s", tid, ", ".join(sorted(r.repo for r in reused)))
-        ran = suites.run_many(cfg, todo, str(tid), env) if todo else []
-        _shared_save(lay, [r for r in ran if r.repo in clean])
-        return sorted(reused + ran, key=lambda r: r.repo)
-    finally:
-        _BASELINE_LOCK.release()
+    without own work takes that result. A known one is taken at once, only
+    an unknown one waits for its turn; another task that measures the very
+    same commit right now is waited for, its result counts here too."""
+    nightly = _live_reusable(live)
+    repos = workspace.state(lay, tid)["repos"]
+
+    def known(key: str, head: str) -> Optional[suites.Result]:
+        for rec, src in ((nightly.get(key) or {}, "Nachtlauf"), (_shared_load(lay).get(key) or {}, "anderer Task")):
+            if head and rec.get("ok") and rec.get("head") == head:
+                log.info("[task %s] baseline: result reused for %s (%s)", tid, key, src)
+                return suites.Result(key, True, 0, 0.0,
+                                     f"{rec.get('summary') or 'grün'} ({src}, gleicher Commit)", head=head)
+        return None
+
+    results: list[suites.Result] = []
+    for key, p in sorted(paths.items()):
+        st = repos.get(key) or {}
+        head = suites.git_head(p)
+        if st.get("ahead") or st.get("dirty") or "error" in st or not head:
+            results += suites.run_many(cfg, {key: p}, str(tid), env)
+            continue
+        res = known(key, head)
+        if res is None:
+            with _measuring(key, head):
+                res = known(key, head)
+                if res is None:
+                    res = suites.run_many(cfg, {key: p}, str(tid), env)[0]
+                    _shared_save(lay, [res])
+        results.append(res)
+    return results
 
 
 def _plain_red(r: suites.Result, suite: suites.Suite) -> str:
