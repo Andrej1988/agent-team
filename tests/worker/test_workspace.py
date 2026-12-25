@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_team.worker import workspace
+from agent_team.worker import test_gate, workspace
 
 pytestmark = pytest.mark.generic
 
@@ -170,6 +172,58 @@ def test_closed_task_drops_branch(system):
     workspace.cleanup(system, 11, drop_branch=True)
     assert "task/11" not in git(system.main_root / "swing", "branch")
     assert workspace.task_ids(system) == []
+
+
+def _registered(repo: Path) -> list[str]:
+    return [ln[9:] for ln in git(repo, "worktree", "list", "--porcelain").splitlines() if ln.startswith("worktree ")]
+
+
+def test_someone_elses_worktree_keeps_its_registration(system, tmp_path):
+    """The worker's container does not see worktrees outside its folders; for
+    git they look deleted. Creating, closing and testing tasks must not
+    unregister them (``git worktree prune`` did)."""
+    sw = system.main_root / "swing"
+    foreign, sibling = tmp_path / "elsewhere" / "swing", tmp_path / "wt" / "proj-2" / "5" / "swing"
+    for i, p in enumerate((foreign, sibling)):
+        git(sw, "worktree", "add", "-q", "-b", f"other-{i}", str(p))
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    foreign.rename(hidden / "a")                   # not mounted: the folder is not there for us
+    sibling.rename(hidden / "b")
+
+    ws = workspace.ensure(system, 14, ["swing"])
+    with test_gate._checkout(system, 14, "swing", "HEAD") as tmp:
+        assert (tmp / "a.py").is_file()
+    workspace.cleanup(system, 14, drop_branch=True)
+
+    assert not ws.exists() and _registered(sw) == [str(sw), str(foreign), str(sibling)]
+    (hidden / "a").rename(foreign)
+    assert git(foreign, "status", "--porcelain") == ""             # still a working worktree
+
+
+def test_own_worktree_whose_folder_is_gone_can_be_created_again(system):
+    sw = system.main_root / "swing"
+    for tid in (15, 16, 17):
+        workspace.ensure(system, tid, ["swing"])
+    git(sw, "worktree", "lock", str(system.ws(17) / "swing"))
+    for tid in (15, 16, 17):
+        shutil.rmtree(system.ws(tid))
+    workspace.ensure(system, 15, ["swing"])
+    # 15 is back, 16 forgotten, 17 locked: someone wants to keep it
+    assert set(_registered(sw)) == {str(sw), str(system.ws(15) / "swing"), str(system.ws(17) / "swing")}
+
+
+def test_a_relative_registration_is_understood(system):
+    """git can write the paths relative (worktree.useRelativePaths)."""
+    sw = system.main_root / "swing"
+    ws = workspace.ensure(system, 18, ["swing"])
+    reg, = (sw / ".git" / "worktrees").iterdir()
+    (reg / "gitdir").write_text(os.path.relpath(ws / "swing" / ".git", reg) + "\n")
+    workspace.forget_gone(system, sw)
+    assert reg.is_dir()
+    shutil.rmtree(ws)
+    workspace.forget_gone(system, sw)
+    assert not reg.exists()
 
 
 def test_folder_without_worktrees_is_not_a_task(system):

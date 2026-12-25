@@ -507,7 +507,7 @@ def _checkout(lay: workspace.Layout, tid: int, key: str, commit: str) -> Iterato
     finally:
         workspace._git(main, "worktree", "remove", "--force", str(tmp), check=False)
         shutil.rmtree(tmp, ignore_errors=True)
-        workspace._git(main, "worktree", "prune", check=False)
+        workspace.forget_gone(lay, main)
 
 
 def _run_files(tid: int, key: str, path: Path, suite: suites.Suite, files: list[str],

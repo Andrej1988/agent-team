@@ -159,9 +159,33 @@ def _copy_env_files(repo: Path, dst: Path) -> None:
             shutil.copy2(src, dst / rel)
 
 
-def _add_worktree(repo: Path, path: Path, task_id: int) -> None:
+def forget_gone(lay: Layout, repo: Path) -> None:
+    """Drop the repo's registrations of our own worktrees (below ``wt_root``)
+    whose folder is gone. Not ``git worktree prune``: this process sees only
+    the folders mounted into its container, so git would take every worktree
+    someone else has elsewhere for deleted and drop its registration."""
+    common = _git(repo, "rev-parse", "--git-common-dir", check=False).strip()
+    if not common:
+        return
+    root = lay.wt_root.resolve()
+    for reg in sorted((repo / common / "worktrees").glob("*")):
+        try:
+            if reg.is_symlink() or (reg / "locked").exists():
+                continue
+            dotgit = Path((reg / "gitdir").read_text(encoding="utf-8").strip())
+            # absolute, or relative to the registration (worktree.useRelativePaths)
+            folder = (reg.resolve() / dotgit).parent.resolve()
+            if root not in folder.parents or (folder / ".git").exists():
+                continue
+            shutil.rmtree(reg)
+            log.info("worktree %s is gone, registration removed", folder)
+        except (OSError, UnicodeDecodeError) as e:     # unreadable = not known to be ours
+            log.warning("worktree registration %s left alone: %s", reg, e)
+
+
+def _add_worktree(lay: Layout, repo: Path, path: Path, task_id: int) -> None:
     b = branch(task_id)
-    _git(repo, "worktree", "prune", check=False)
+    forget_gone(lay, repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     if _ok(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{b}"):
         _git(repo, "worktree", "add", "--quiet", str(path), b)
@@ -184,7 +208,7 @@ def ensure(lay: Layout, task_id: int, repos: list[str], only: Optional[frozenset
         if not _is_worktree(ws):
             if ws.exists() and not any(ws.iterdir()):
                 ws.rmdir()
-            _add_worktree(lay.main_root, ws, task_id)
+            _add_worktree(lay, lay.main_root, ws, task_id)
     elif only is not None:
         ws.mkdir(parents=True, exist_ok=True)
     else:
@@ -198,7 +222,7 @@ def ensure(lay: Layout, task_id: int, repos: list[str], only: Optional[frozenset
             if target.is_symlink():
                 target.unlink()
             if not _is_worktree(target):
-                _add_worktree(lay.main_root / r, target, task_id)
+                _add_worktree(lay, lay.main_root / r, target, task_id)
         elif not target.exists() and not target.is_symlink():
             target.symlink_to(lay.main_root / r)
     return ws
@@ -713,7 +737,7 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = 
         log.warning("task %s: workspace folder kept files it could not delete (%s)", task_id, lay.ws(task_id))
     for name in [""] + sub_repos(lay.main_root):
         if _is_repo(_main_repo(lay, name)):
-            _git(_main_repo(lay, name), "worktree", "prune", check=False)
+            forget_gone(lay, _main_repo(lay, name))
     return True
 
 
