@@ -84,16 +84,20 @@ LIVE_REUSE_S = 30 * 3600
 
 def _live_reusable(live: Optional[dict], now: Optional[float] = None) -> dict:
     """repo -> record of the daily live run, when it is recent enough to
-    stand in for a baseline run (same commit = same result)."""
-    if not live:
-        return {}
-    try:
-        at = datetime.fromisoformat(str(live.get("at"))).timestamp()
-    except (TypeError, ValueError):
-        return {}
-    if (now or time.time()) - at > LIVE_REUSE_S:
-        return {}
-    return {k: v for k, v in (live.get("repos") or {}).items() if isinstance(v, dict)}
+    stand in for a baseline run (same commit = same result). Not when the
+    checkout was not exactly that commit (``dirty``, ``moved``). A repo's own
+    ``at`` counts: the run stores each result as soon as it has it."""
+    out = {}
+    for k, v in ((live or {}).get("repos") or {}).items():
+        if not isinstance(v, dict) or v.get("dirty") or v.get("moved"):
+            continue
+        try:
+            at = datetime.fromisoformat(str(v.get("at") or live.get("at"))).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if (now or time.time()) - at <= LIVE_REUSE_S:
+            out[k] = v
+    return out
 
 
 # Starting points measured for other tasks: repo -> {head, ok, summary, at}.

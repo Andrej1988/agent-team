@@ -9,7 +9,9 @@ team.yaml::
           backend:latest python -m pytest -q -p no:cacheprovider
         timeout_min: 15             # default 20
         timeout_full_min: 90        # optional: the command has a full mode (see below)
+        admit_min: 20               # optional: longest wait for shared memory (see "Clock")
         selects_tests: true         # the command passes $AT_PYTEST_ARGS to pytest
+        counts: true                # optional: green needs a passed test in the output (see "Green")
     test_suites_live:               # daily run on the live checkout
       hour: 3                       # local time, default 3
       channel: myproject-tests      # where a red suite is reported
@@ -23,12 +25,34 @@ limit. Containers in a shared memory budget then reserve what they need, not
 a generous guess. A run that ends abnormally is repeated with the configured
 limit (``run``).
 
+Clock: ``timeout_min`` measures the run, not the queue in front of it. A
+command that may have to wait for a shared memory budget prints the line
+``AT_WAITING`` before it starts such a container and ``AT_STARTED`` as the
+container's first output (any number of times). In between the clock stands
+still; all waits together may take ``admit_min``. Without these lines the
+clock runs from the start of the command.
+
+Kinds of a result: ``tests`` (a verdict: green, red tests, code that cannot be
+imported), ``timeout``, ``admission`` (never got its memory) and ``infra`` (no
+verdict: docker, a crash, no output). Only the first says something about the
+code; the others are never green and never "a test failed".
+
+Green: exit code 0 *and* at least one passed test. The second part needs a
+runner whose output we can read: it applies when the output looks like
+pytest's and always for suites with ``selects_tests`` (those are pytest).
+``counts: false`` = the exit code alone decides (another test runner);
+``counts: true`` = "N passed" is required whatever the output looks like. A
+run that selected no file (``$AT_PYTEST_ARGS`` names none of a sub-folder)
+says so with a line "keine ausgewählten Tests …" / "no selected tests …".
+
 Full mode: slow tests that the normal run leaves out. A suite with
-``timeout_full_min`` gets ``AT_FULL=1`` in the nightly run (and only there:
-tasks, "Übernehmen", a manual or a late catch-up run stay fast) with that time
-limit, and ``AT_FULL_ADMIT_TIMEOUT`` (seconds one container may wait for the
-shared memory budget). After the normal run the command prints
-``… default run rc=<n> …`` and per slow file one line
+``timeout_full_min`` gets a second run at night (and only there: tasks,
+"Übernehmen", a manual or a late catch-up run stay fast; ``live_run.py``) with
+``AT_FULL=1 AT_FULL_ONLY=1``, that time limit and ``AT_FULL_ADMIT_TIMEOUT``
+(seconds one container may wait for the shared memory budget). With
+``AT_FULL`` alone the command runs its normal suite first. It prints
+``… default run rc=<n> …`` (``rc=0 (skipped, AT_FULL_ONLY)`` when it left the
+normal run out) and per slow file one line
 ``AT_FULL_RESULT <key> <file> <marker> rc=<n> dur=<s> … [error=<why>]``; its
 exit code is red when either part is. No such line at all counts as red: a
 full run that ran nothing must not look green. On a time limit the command
@@ -50,7 +74,11 @@ Where they run:
   sends the task back for a fix; the same repo red twice blocks it.
 - **"Übernehmen"** (after the rebase onto the live branch, before the live
   checkout moves): exactly the code that lands must be green.
-- **daily on the live checkout**: catches commits made outside tasks.
+- **daily on the live checkout** (``live_run.py``): catches commits made
+  outside tasks.
+
+One suite at a time, through a queue: tasks first, in order, then the daily
+run (``_Queue``). Every run leaves one line in ``history.jsonl``.
 """
 
 from __future__ import annotations
@@ -65,22 +93,48 @@ import signal
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Iterator, Optional
 
 log = logging.getLogger("agent-team")
 
 DEFAULT_TIMEOUT_MIN = 20
+DEFAULT_ADMIT_MIN = 20
 TAIL_LINES = 40
-MAX_FAILED = 30
-_FAILED_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)")
+MAX_FAILED = 30        # shown in a report; Result.failed keeps all
+KINDS = ("tests", "timeout", "admission", "infra")
+
+# pytest's lines. Ids may contain spaces and brackets inside [...]; a log line
+# ("ERROR some.module: …") is not an id.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ID_RE = re.compile(r"^(?:SUBFAILED(?:\[.*?\]|\(.*?\))*|FAILED|ERROR)\s+"
+                    r"([^\s:]+\.py(?:::[^\[\s]*(?:\[.*?\])?)?)(?:\s+-\s(.*))?$")
+_INFO_RE = re.compile(r"^=+ short test summary info =+$")
+_COUNT = (r"\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|rerun"
+          r"|subtests passed|subtests failed)")
+_FINAL_RE = re.compile(rf"^=*\s*((?:{_COUNT}(?:, {_COUNT})*|no tests (?:ran|collected)(?:, {_COUNT})*)"
+                       r" in [\d.]+s(?: \(.*\))?)\s*=*$")
+_PYTEST_RE = re.compile(r"^=+ test session starts =+$|^=+ short test summary info =+$"
+                        r"|^[.FEsxX]+\s+\[\s*\d+%\]$", re.M)
+_CONFTEST_RE = re.compile(r"^ImportError while loading conftest '(?:/app/)?([^']+)'", re.M)
+_CRASH_RE = re.compile(r"\bworker '?gw\d+'? crashed while running\b|^\[gw\d+\] node down\b", re.M)
+_NONE_RE = re.compile(r"^(keine ausgewählten Tests|no selected tests)\b.*$", re.M | re.I)
+# Other runners: the last line with counts, "FAILED <name>", "ERROR <path>".
 _SUMMARY_RE = re.compile(r"\b\d+ (passed|failed|errors?|error)\b")
+_OTHER_ID_RE = re.compile(r"^(?:FAILED\s+(\S*[^\s:])|ERROR\s+(\S*(?:::|/)\S*[^\s:]))(?:\s|$)")
+_N_RE = re.compile(r"(\d+) (passed|failed|error|skipped)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _PEAK_RE = re.compile(r"^AT_MEMORY_PEAK (\S+) (\d+)\s*$", re.M)
 # Line coverage the run reported (``AT_COVERAGE=1``): "AT_COVERAGE <key> <subdir>
 # <json>", json = {file relative to the subdir: [executed ranges, missing ranges]}.
 _COV_RE = re.compile(r"^AT_COVERAGE (\S+) (\S+) (.*)$", re.M)
+
+# The command waits for the shared memory budget / got it (see "Clock").
+WAITING, STARTED = "AT_WAITING", "AT_STARTED"
+_CLOCK_RE = re.compile(rf"^(?:{WAITING}|{STARTED})[ \t]*\n?", re.M)
 
 _FULL_RE = re.compile(r"^AT_FULL_RESULT (\S+) (\S+) (\S+) (.*)$", re.M)
 _DEFAULT_RC_RE = re.compile(r"^.*\bdefault run rc=(-?\d+).*$", re.M)
@@ -88,7 +142,12 @@ _ERROR_RE = re.compile(r"^.*\| ERROR \| .*$", re.M)
 FULL_ADMIT_TIMEOUT_S = 900
 STOP_GRACE_S = 5
 STOP_GRACE_FULL_S = 30
-FULL_WINDOW_H = 3      # a nightly run starting later than this after its hour stays fast
+FULL_WINDOW_H = 3      # slow tests start at most this long after the nightly run's hour
+
+# One line per suite run (see ``record_history``). Set by the worker.
+HISTORY_FILE: Optional[Path] = None
+HISTORY_MAX_BYTES = 2 << 20
+HISTORY_FAILED = 50
 
 # Adaptive memory limits (see the module doc). Set by the worker.
 MEMORY_FILE: Optional[Path] = None
@@ -109,6 +168,14 @@ class Suite:
     selects: bool = False
     # Time limit of the nightly full mode (AT_FULL=1); None = no full mode.
     timeout_full_s: Optional[int] = None
+    # Longest wait for the shared memory budget, all waits of a run together.
+    admit_s: int = DEFAULT_ADMIT_MIN * 60
+    # Green needs "N passed": True / False, None = when the output is pytest's.
+    counts: Optional[bool] = None
+
+    @property
+    def strict(self) -> bool:
+        return self.selects if self.counts is None else self.counts
 
 
 @dataclass
@@ -125,9 +192,23 @@ class Result:
     coverage: dict = field(default_factory=dict)
     # full mode: one record per slow file; None = not a full run
     full: Optional[list[dict]] = None
+    kind: str = "tests"          # see KINDS
+    waited: float = 0.0          # seconds waited for the shared memory budget
+    queued: float = 0.0          # seconds waited for other suite runs
+    # {"passed": n, "failed": n, "error": n, "skipped": n} over all summaries
+    counts: dict = field(default_factory=dict)
+    errors: dict = field(default_factory=dict)      # failed id -> its error line, where printed
+    dirty: bool = False          # daily run: the checkout had uncommitted changes …
+    moved: bool = False          # … or changed its commit during the run
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Result":
+        names = {f.name for f in fields(cls)}
+        base = {"repo": "", "ok": False, "code": None, "seconds": 0.0, "summary": ""}
+        return cls(**{**base, **{k: v for k, v in d.items() if k in names}})
 
 
 def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
@@ -154,11 +235,61 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
                 full_s = None
                 log.warning("team.yaml test_suites.%s: timeout_full_min %r is not a number of minutes — no full mode",
                             repo, spec["timeout_full_min"])
+        admit_s = DEFAULT_ADMIT_MIN * 60
+        if spec.get("admit_min") is not None:
+            try:
+                admit_s = int(float(spec["admit_min"]) * 60)
+                if admit_s <= 0:
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                admit_s = DEFAULT_ADMIT_MIN * 60
+                log.warning("team.yaml test_suites.%s: admit_min %r is not a number of minutes — %d",
+                            repo, spec["admit_min"], DEFAULT_ADMIT_MIN)
+        counts = spec.get("counts")
+        if counts is not None and not isinstance(counts, bool):
+            log.warning("team.yaml test_suites.%s: counts %r is not true/false — ignored", repo, counts)
+            counts = None
         cmd = " ".join(str(spec["run"]).split())
         if team_dir is not None:
             cmd = cmd.replace("{team}", shlex.quote(str(team_dir)))
-        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")), full_s)
+        out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")), full_s,
+                               admit_s, counts)
     return out
+
+
+_reload_seen: dict[str, tuple] = {}
+
+
+def reload(old: dict[str, Suite], team_dir: Path) -> dict[str, Suite]:
+    """The suites of today's team.yaml, so a changed limit or command counts
+    without a worker restart. Only when the file parses and still has every
+    suite: a half-saved file must not silently drop one (to remove a suite,
+    restart the worker). Otherwise ``old``, with one log line per file state."""
+    path = Path(team_dir) / "team.yaml"
+    try:
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError as e:
+        stamp = (str(e),)
+    if _reload_seen.get(str(path)) == stamp:
+        return old
+    first = str(path) not in _reload_seen
+    _reload_seen[str(path)] = stamp
+    try:
+        import yaml
+        team = yaml.safe_load(path.read_text(encoding="utf-8"))
+        new = load(team, team_dir) if isinstance(team, dict) else {}
+    except Exception as e:  # noqa: BLE001 — unreadable, half-written, wrong shape
+        log.warning("team.yaml not readable, test suites stay as they are: %s", e)
+        return old
+    gone = sorted(set(old) - set(new))
+    if gone:
+        log.warning("team.yaml no longer has test_suites %s — the old suites stay until the worker restarts",
+                    ", ".join(gone))
+        return old
+    if new != old and not first:
+        log.info("test suites reloaded from team.yaml: %s", ", ".join(sorted(new)))
+    return new
 
 
 def container_name(scope: str, repo: str) -> str:
@@ -176,18 +307,108 @@ def git_head(path: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def parse(output: str) -> tuple[str, list[str]]:
-    """(pytest's final line or the last output line, failed test ids)."""
-    lines = [ln.rstrip() for ln in (output or "").splitlines() if ln.strip()]
-    failed = []
+@dataclass
+class Parsed:
+    """What a run's output says."""
+    summary: str = ""
+    failed: list[str] = field(default_factory=list)
+    errors: dict = field(default_factory=dict)
+    counts: dict = field(default_factory=dict)     # empty = no counts found
+    pytest: bool = False                           # the output is pytest's
+    final: bool = False                            # with at least one of its final lines
+
+
+def _count(lines: list[str]) -> dict:
+    out: dict[str, int] = {}
     for ln in lines:
-        m = _FAILED_RE.match(ln)
-        if m and m.group(2) not in failed:
-            failed.append(m.group(2))
-    summary = next((ln.strip("= ").strip() for ln in reversed(lines) if _SUMMARY_RE.search(ln)), "")
-    if not summary and lines:
-        summary = lines[-1][:300]
-    return summary, failed[:MAX_FAILED]
+        for n, what in _N_RE.findall(ln):
+            out[what] = out.get(what, 0) + int(n)
+    return out
+
+
+def analyse(stdout: str, stderr: str = "") -> Parsed:
+    """Read a run's output. pytest's own final lines count ("N passed in
+    1.2s"; a command that runs pytest several times has several, all are
+    kept); only without one the last line with counts, stdout before stderr
+    (another runner). Failed ids come from pytest's "short test summary
+    info" when there is one."""
+    lines = [ln.rstrip() for ln in _ANSI_RE.sub("", stdout or "").splitlines() if ln.strip()]
+    err = [ln.rstrip() for ln in _ANSI_RE.sub("", stderr or "").splitlines() if ln.strip()]
+    res = Parsed()
+    finals = [m.group(1) for m in map(_FINAL_RE.match, lines) if m]
+    res.final = bool(finals)
+    res.pytest = res.final or any(_PYTEST_RE.match(ln) for ln in lines)
+    if finals:
+        res.summary, res.counts = " | ".join(finals), _count(finals)
+    else:
+        line = next((ln for part in (lines, err) for ln in reversed(part) if _SUMMARY_RE.search(ln)), "")
+        res.summary, res.counts = line.strip("= ").strip()[:300], _count([line])
+        if not line and (lines or err):
+            res.summary = (lines or err)[-1][:300]
+    sections = any(_INFO_RE.match(ln) for ln in lines)
+    inside = False
+    for ln in lines:
+        if _INFO_RE.match(ln):
+            inside = True
+        elif _FINAL_RE.match(ln):
+            inside = False
+        elif inside or not sections:
+            m = _ID_RE.match(ln)
+            if m:
+                name, why = m.group(1), (m.group(2) or "").strip()
+            elif not res.pytest and (m := _OTHER_ID_RE.match(ln)):
+                name, why = m.group(1) or m.group(2), ""
+            else:
+                continue
+            if name not in res.failed:
+                res.failed.append(name)
+            if why:
+                res.errors.setdefault(name, why[:300])
+    for m in _CONFTEST_RE.finditer(_ANSI_RE.sub("", f"{stdout or ''}\n{stderr or ''}")):
+        if m.group(1) not in res.failed:
+            res.failed.append(m.group(1))
+            res.errors[m.group(1)] = "ImportError while loading conftest"
+    return res
+
+
+def parse(output: str, stderr: str = "") -> tuple[str, list[str]]:
+    """(pytest's final line(s) or the last output line, failed test ids)."""
+    p = analyse(output, stderr)
+    return p.summary, p.failed
+
+
+LOST, CRASHED = "lost", "crashed"
+
+
+def judge(suite: Suite, code: int, p: Parsed, text: str, selected: bool = False) -> tuple[bool, str, str, str]:
+    """(green, kind, why a second try, note) of a run that ended by itself.
+    A second try ("" = none) is for runs without a verdict only: a killed
+    process, docker refusing. Red tests and broken imports stay red.
+    ``selected``: the run was asked for certain test files."""
+    if code == 0:
+        if suite.counts is False or p.counts.get("passed"):
+            return True, "tests", "", ""
+        if selected and _NONE_RE.search(text) and not p.final:
+            return True, "tests", "", ""         # nothing of this repo was selected
+        if p.final or (suite.strict and p.counts):
+            return False, "tests", "", "kein Test bestanden"
+        if p.pytest or suite.strict:
+            return False, "infra", LOST, "kein Testergebnis in der Ausgabe"
+        return True, "tests", "", ""             # another runner: its exit code decides
+    if suite.counts is False:
+        lost = code < 0 or code >= 125
+        return False, "infra" if lost else "tests", LOST if lost else "", ""
+    if code == 1 and _CRASH_RE.search(text):
+        return False, "infra", CRASHED, "Testprozess abgestürzt"
+    if code == 1 and (p.failed or p.counts):
+        return False, "tests", "", ""
+    if code == 2 and p.counts.get("error"):
+        return False, "tests", "", "Sammeln/Import fehlgeschlagen"
+    if code == 4 and _CONFTEST_RE.search(text):
+        return False, "tests", "", "Sammeln/Import fehlgeschlagen"
+    if code == 5 and p.final:
+        return False, "tests", "", "kein Test gelaufen"
+    return False, "infra", LOST, ""
 
 
 def _kill(name: str) -> None:
@@ -208,42 +429,171 @@ def _kill(name: str) -> None:
 # parallel runs — several tasks checking their starting point at once, each
 # with a big ML suite — filled the shared memory slice, the kernel killed test
 # processes and healthy suites came back red (2026-11-27).
-_RUN_LOCK = threading.Lock()
+PRIO_TASK, PRIO_LIVE = 0, 1
+QUEUE_MAX_WAIT_S = 45 * 60
+
+
+class _Queue:
+    """Whose turn it is to run a suite: task gates before the daily run, in
+    order of arrival; whoever waited ``max_wait_s`` goes first, so a busy
+    night cannot starve the daily run."""
+
+    def __init__(self, max_wait_s: Optional[float] = None):
+        self._cond = threading.Condition()
+        self._waiting: list[tuple] = []        # (priority, number, since, what)
+        self._n = 0
+        self._running: Optional[str] = None
+        self._max_wait_s = max_wait_s
+
+    def _next(self) -> tuple:
+        limit = QUEUE_MAX_WAIT_S if self._max_wait_s is None else self._max_wait_s
+        now = time.monotonic()
+        late = [t for t in self._waiting if now - t[2] >= limit]
+        return min(late, key=lambda t: t[1]) if late else min(self._waiting, key=lambda t: t[:2])
+
+    @contextmanager
+    def turn(self, what: str, priority: int = PRIO_TASK,
+             on_wait: Optional[Callable[[str], None]] = None) -> Iterator[float]:
+        """Wait for the turn, yield the seconds waited. ``on_wait`` is called
+        once, with what is ahead, when it is not our turn right away."""
+        since = time.monotonic()
+        with self._cond:
+            self._n += 1
+            me = (priority, self._n, since, what)
+            self._waiting.append(me)
+            free = self._running is None and self._next() is me
+            ahead = [] if free else ([self._running] if self._running else []) + [
+                t[3] for t in sorted(self._waiting, key=lambda t: t[:2]) if t[:2] < me[:2]]
+            if free:
+                self._take(me)
+        if not free:
+            try:
+                if on_wait and ahead:
+                    on_wait(", ".join(ahead))
+            except Exception as e:  # noqa: BLE001 — a note, never a reason not to test
+                log.warning("queue note failed: %s", e)
+            with self._cond:
+                try:
+                    while self._running is not None or self._next() is not me:
+                        self._cond.wait(5)
+                except BaseException:
+                    self._waiting.remove(me)
+                    self._cond.notify_all()
+                    raise
+                self._take(me)
+        try:
+            yield time.monotonic() - since
+        finally:
+            with self._cond:
+                self._running = None
+                self._cond.notify_all()
+
+    def _take(self, me: tuple) -> None:
+        self._waiting.remove(me)
+        self._running = me[3]
+
+
+_QUEUE = _Queue()
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who runs suites right now: for the queue and the history."""
+    gate: str = ""                       # baseline | end | apply | live
+    task: Optional[int] = None
+    priority: int = PRIO_TASK
+    on_wait: Optional[Callable[[str], None]] = None
+
+
+_CALLER: ContextVar[Caller] = ContextVar("suite_caller", default=Caller())
+
+
+@contextmanager
+def caller(gate: str, task: Optional[int] = None, priority: int = PRIO_TASK,
+           on_wait: Optional[Callable[[str], None]] = None) -> Iterator[None]:
+    """Every ``run`` inside belongs to this gate / task."""
+    token = _CALLER.set(Caller(gate, task, priority, on_wait))
+    try:
+        yield
+    finally:
+        _CALLER.reset(token)
 
 
 def abnormal(res: "Result") -> bool:
-    """Ended without pytest's final line (killed, OOM, crashed runner) or
-    not with a test verdict (exit 0 = green, 1 = tests failed)."""
-    return not res.ok and (res.code not in (1,) or not _SUMMARY_RE.search(res.summary or ""))
+    """Ended without a test verdict (killed, time limit, crashed runner)."""
+    return not res.ok and res.kind != "tests"
 
 
 def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
-        coverage: bool = False, full: bool = False) -> Result:
-    """Run one suite (serialized per worker); never raises. A run that ended
-    abnormally (``abnormal``) is repeated once, with the configured memory
-    limit instead of the measured one and without coverage — only a test
-    verdict counts. ``coverage``: ask the command for line coverage
-    (``AT_COVERAGE=1``; a command that ignores it just reports none). ``full``:
-    full mode, if the suite has one; the repeat then covers the normal run
-    only, the slow files keep their first result."""
-    with _RUN_LOCK:
-        res = _run_once(suite, path, name, env, coverage=coverage, full=full and suite.timeout_full_s is not None)
-        if abnormal(res) and res.code is not None:   # not after a timeout: that would double it
-            log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
-                        suite.repo, res.code, res.summary[:120])
-            first = res
-            res = _run_once(suite, path, name, env, adaptive=False)   # configured limit: maybe it was memory
-            if abnormal(res):
-                res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
-                            + res.tail)
-            if first.full is not None:
-                res.full = first.full
-                res.ok = res.ok and full_green(first.full)
-                if not res.ok and res.code == 0:
-                    res.code = 1
-                    res.tail = first.tail
-                res.failed = (res.failed + [f for f in first.failed if f not in res.failed])[:MAX_FAILED]
-        return res
+        coverage: bool = False, full: bool = False, full_only: bool = False) -> Result:
+    """Run one suite (queued per worker); never raises. A run without a
+    verdict (``judge``) is repeated once, with the configured memory limit
+    instead of the measured one and without coverage; time limits are not
+    repeated, that would double them. ``coverage``: ask the command for line
+    coverage (``AT_COVERAGE=1``; a command that ignores it just reports none).
+    ``full``: full mode, if the suite has one; the repeat then covers the
+    normal run only, the slow files keep their first result. ``full_only``:
+    only the slow files — not queued, tasks go on meanwhile (each container
+    waits for its own memory), and never repeated."""
+    me = _CALLER.get()
+    full = (full or full_only) and suite.timeout_full_s is not None
+    full_only = full_only and full
+    if full_only:
+        res, tries = _run_tries(suite, path, name, env, coverage, True, True)
+    else:
+        what = suite.repo + (f" (Task #{me.task})" if me.task is not None else
+                             " (täglicher Lauf)" if me.gate == "live" else "")
+        with _QUEUE.turn(what, me.priority, me.on_wait) as queued:
+            res, tries = _run_tries(suite, path, name, env, coverage, full, False)
+        res.queued = round(queued, 1)
+    record_history(res, me, "full" if full_only else "default+full" if full else
+                   "selected" if (env or {}).get("AT_PYTEST_ARGS") else "default", tries)
+    return res
+
+
+def _run_tries(suite: Suite, path: Path, name: str, env: Optional[dict], coverage: bool,
+               full: bool, full_only: bool) -> tuple[Result, int]:
+    first, again = _run_once(suite, path, name, env, coverage=coverage, full=full, full_only=full_only)
+    if not again or full_only:
+        return first, 1
+    log.warning("suite %s ended abnormally (exit %s, %r) — running it once more",
+                suite.repo, first.code, first.summary[:120])
+    res, again = _run_once(suite, path, name, env, adaptive=False)   # configured limit: maybe it was memory
+    res.seconds = round(res.seconds + first.seconds, 1)
+    res.waited = round(res.waited + first.waited, 1)
+    if again == CRASHED:
+        res.kind = "tests"               # crashes with all its memory too: a test that kills its process
+    elif abnormal(res):
+        res.tail = (f"(zweiter Versuch; der erste endete ebenfalls ohne Ergebnis, Exit {first.code})\n"
+                    + res.tail)
+    if first.full is not None:
+        slow = Result(suite.repo, full_green(first.full), 0 if full_green(first.full) else 1, 0.0, "",
+                      _full_failures(first.full), first.tail, first.head, full=first.full,
+                      kind=_full_kind(first.full))
+        res = merge_full(res, slow)
+    return res, 2
+
+
+def merge_full(default: Result, slow: Result) -> Result:
+    """One result from the normal run and the slow files' own run: green only
+    when both are. A red test in either part makes it a test verdict."""
+    red = [r for r in (default, slow) if not r.ok]
+    res = Result(**{f.name: getattr(default, f.name) for f in fields(Result)})
+    res.ok = not red
+    res.full = slow.full
+    res.seconds = round(default.seconds + slow.seconds, 1)
+    res.waited = round(default.waited + slow.waited, 1)
+    res.dirty = default.dirty or slow.dirty
+    res.moved = default.moved or slow.moved or bool(default.head and slow.head and default.head != slow.head)
+    if red:
+        res.code = red[0].code
+        res.kind = "tests" if any(r.kind == "tests" for r in red) else red[0].kind
+        res.failed = list(dict.fromkeys(slow.failed + default.failed))
+        res.errors = {**slow.errors, **default.errors}
+        res.tail = "\n".join(r.tail for r in red if r.tail)
+        if not slow.ok and slow.summary and slow.summary != default.summary:
+            res.summary = " · ".join(s for s in (default.summary, slow.summary) if s)
+    return res
 
 
 def parse_full(output: str) -> list[dict]:
@@ -286,11 +636,26 @@ def _full_failures(full: list[dict]) -> list[str]:
     return out
 
 
+def _full_kind(full: list[dict]) -> str:
+    """Why the slow files are not green: nothing reported, no file failed on
+    its tests but some never got their memory, or a real failure."""
+    red = [f for f in full if f.get("rc") != 0]
+    if not full:
+        return "infra"
+    return "admission" if red and all(f.get("error") == "admit-timeout" for f in red) else "tests"
+
+
 def _load_memory() -> dict:
     try:
-        return json.loads(MEMORY_FILE.read_text(encoding="utf-8")) if MEMORY_FILE else {}
+        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8")) if MEMORY_FILE else {}
     except (OSError, ValueError):
         return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _peaks(rec: dict) -> list[int]:
+    raw = rec.get("peaks")
+    return [int(p) for p in raw if isinstance(p, (int, float)) and p > 0] if isinstance(raw, list) else []
 
 
 def memory_for(peaks: list[int]) -> int:
@@ -305,7 +670,7 @@ def memory_plan() -> str:
     """``AT_SUITE_MEMORY`` value: "<key>=<MiB>m …" for every measured key."""
     out = []
     for key, rec in sorted(_load_memory().items()):
-        peaks = [int(p) for p in (rec.get("peaks") or []) if int(p) > 0]
+        peaks = _peaks(rec)
         if peaks:
             out.append(f"{key}={memory_for(peaks) >> 20}m")
     return " ".join(out)
@@ -318,7 +683,7 @@ def record_peaks(output: str) -> dict[str, int]:
         data = _load_memory()
         for key, peak in found.items():
             rec = data.setdefault(key, {})
-            rec["peaks"] = ([int(p) for p in rec.get("peaks") or []] + [peak])[-PEAKS_KEPT:]
+            rec["peaks"] = (_peaks(rec) + [peak])[-PEAKS_KEPT:]
             rec["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:
             MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -330,40 +695,128 @@ def record_peaks(output: str) -> dict[str, int]:
     return found
 
 
-def _execute(cmd: str, env: dict, timeout_s: float, name: str, grace_s: float) -> tuple[str, Optional[int]]:
-    """(stdout + stderr, exit code; None = time limit). On the limit the whole
+@dataclass
+class _Ended:
+    out: str
+    err: str
+    code: Optional[int]           # None = stopped by us
+    stop: str = ""                # "timeout" | "admission"
+    waited: float = 0.0
+
+
+class _Clock:
+    """The run's time without the waits for memory (see "Clock" above)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._t0 = time.monotonic()
+        self._since: Optional[float] = None
+        self._waited = 0.0
+
+    def line(self, line: str) -> None:
+        mark = line.strip()
+        if mark not in (WAITING, STARTED):
+            return
+        with self._lock:
+            now = time.monotonic()
+            if mark == WAITING and self._since is None:
+                self._since = now
+            elif mark == STARTED and self._since is not None:
+                self._waited += now - self._since
+                self._since = None
+
+    def read(self) -> tuple[float, float]:
+        """(seconds run, seconds waited)"""
+        with self._lock:
+            now = time.monotonic()
+            waited = self._waited + (now - self._since if self._since is not None else 0.0)
+            return now - self._t0 - waited, waited
+
+
+READ_GRACE_S = 10      # output still open after the command ended (a stray child)
+
+
+def _execute(cmd: str, env: dict, timeout_s: float, name: str, grace_s: float,
+             admit_s: float = DEFAULT_ADMIT_MIN * 60) -> _Ended:
+    """Run the command and read its output as it comes. On a limit the whole
     process group gets TERM — a command may clean up its own containers —
     and KILL after ``grace_s``."""
     p = subprocess.Popen(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          errors="replace", env=env, start_new_session=True)
+    clock = _Clock()
+    out: list[str] = []
+    err: list[str] = []
 
-    def stop(sig: int) -> None:
+    def read(stream, into: list[str], watch: bool) -> None:
         try:
-            os.killpg(p.pid, sig)
-        except ProcessLookupError:
+            for line in stream:
+                into.append(line)
+                if watch:
+                    clock.line(line)
+        except (OSError, ValueError):      # closed under us after a KILL
             pass
 
-    code: Optional[int] = None
-    try:
-        out, err = p.communicate(timeout=timeout_s)
-        code = p.returncode
-    except subprocess.TimeoutExpired:
-        stop(signal.SIGTERM)
+    readers = [threading.Thread(target=read, args=a, daemon=True)
+               for a in ((p.stdout, out, True), (p.stderr, err, False))]
+    for t in readers:
+        t.start()
+
+    def signal_group(sig: int) -> None:
         try:
-            out, err = p.communicate(timeout=grace_s)
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def finished(within: float) -> bool:
+        """Command ended and its output is read to the end."""
+        end = time.monotonic() + within
+        try:
+            p.wait(timeout=max(within, 0))
         except subprocess.TimeoutExpired:
-            stop(signal.SIGKILL)
-            out, err = p.communicate()
-        _kill(name)
+            return False
+        for t in readers:
+            t.join(max(end - time.monotonic(), 0))
+        return not any(t.is_alive() for t in readers)
+
+    stop = ""
+    try:
+        while True:
+            ran, waited = clock.read()
+            if waited >= admit_s:
+                stop = "admission"
+            elif ran >= timeout_s:
+                stop = "timeout"
+            if stop:
+                break
+            try:
+                p.wait(timeout=min(0.5, max(min(timeout_s - ran, admit_s - waited), 0.01)))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        waited = clock.read()[1]
+        if stop:
+            signal_group(signal.SIGTERM)
+            if not finished(grace_s):
+                signal_group(signal.SIGKILL)
+                finished(READ_GRACE_S)
+            _kill(name)
+        elif not finished(READ_GRACE_S):
+            signal_group(signal.SIGKILL)
+            finished(READ_GRACE_S)
     except BaseException:
-        stop(signal.SIGKILL)
+        signal_group(signal.SIGKILL)
         p.wait()
         raise
-    return (out or "") + (("\n" + err) if err else ""), code
+    for t, stream in zip(readers, (p.stdout, p.stderr)):
+        if not t.is_alive():
+            stream.close()
+    return _Ended("".join(out), "".join(err), None if stop else p.returncode, stop, waited)
 
 
 def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
-              adaptive: bool = True, coverage: bool = False, full: bool = False) -> Result:
+              adaptive: bool = True, coverage: bool = False, full: bool = False,
+              full_only: bool = False) -> tuple[Result, str]:
+    """(result, why a second try makes sense or "" — see ``judge``)"""
     head = ""
     try:
         head = git_head(path)
@@ -376,61 +829,132 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     t0 = time.monotonic()
     cmd = command(suite, path, name)
     limit = suite.timeout_full_s if full and suite.timeout_full_s else suite.timeout_s
-    run_env = {**os.environ, **(env or {})}
-    for k in ("AT_SUITE_MEMORY", "AT_COVERAGE", "AT_FULL"):
+    # The slow files' containers each have their own limit (AT_FULL_ADMIT_TIMEOUT).
+    admit = max(suite.admit_s, limit) if full else suite.admit_s
+    # What the worker decides per run never leaks in from its own environment.
+    run_env = {k: v for k, v in os.environ.items() if k not in ("AT_PYTEST_ARGS", "AT_SLOW_FILES")}
+    run_env.update(env or {})
+    for k in ("AT_SUITE_MEMORY", "AT_COVERAGE", "AT_FULL", "AT_FULL_ONLY"):
         run_env.pop(k, None)
     if coverage:
         run_env["AT_COVERAGE"] = "1"
     if full:
         run_env["AT_FULL"] = "1"
         run_env.setdefault("AT_FULL_ADMIT_TIMEOUT", str(FULL_ADMIT_TIMEOUT_S))
+    if full_only:
+        run_env["AT_FULL_ONLY"] = "1"
     plan = memory_plan() if adaptive else ""
     if plan:
         run_env["AT_SUITE_MEMORY"] = plan
-    cov: dict = {}
     try:
-        out, code = _execute(cmd, run_env, limit, name, STOP_GRACE_FULL_S if full else STOP_GRACE_S)
-        if code is None:
-            out += f"\nZeitüberschreitung nach {limit // 60} min — abgebrochen."
-        else:
-            record_peaks(out)
-            cov = parse_coverage(out)
-        out = _COV_RE.sub("", _PEAK_RE.sub("", out))
-    except OSError as e:
-        out, code = f"Suite nicht startbar: {e}", None
-    summary, failed = parse(out)
-    tail = "\n".join(out.strip().splitlines()[-TAIL_LINES:])
-    ok = code == 0
-    results: Optional[list[dict]] = None
+        end = _execute(cmd, run_env, limit, name, STOP_GRACE_FULL_S if full else STOP_GRACE_S, admit)
+    except Exception as e:  # noqa: BLE001 — not startable: no verdict, never an exception
+        log.exception("suite %s not startable", suite.repo)
+        text = f"Suite nicht startbar: {e}"
+        return Result(suite.repo, False, None, round(time.monotonic() - t0, 1), text, tail=text, head=head,
+                      full=[] if full else None, kind="infra"), ""
+
+    cov: dict = {}
+    if end.code is not None:
+        record_peaks(end.out)
+        cov = parse_coverage(end.out)
+    clean = lambda s: _CLOCK_RE.sub("", _COV_RE.sub("", _PEAK_RE.sub("", s)))  # noqa: E731
+    out, err = clean(end.out), clean(end.err)
+    text = out + (("\n" + err) if err else "")
+    if end.stop == "timeout":
+        text += f"\nZeitüberschreitung nach {limit / 60:.0f} min — abgebrochen."
+    elif end.stop:
+        text += f"\nNach {admit / 60:.0f} min Warten kein Speicher frei — abgebrochen."
+    tail = "\n".join(text.strip().splitlines()[-TAIL_LINES:])
+
+    code = end.code
+    mark = _DEFAULT_RC_RE.search(out) if full else None
+    skipped = bool(mark and "AT_FULL_ONLY" in mark.group(0))
+    parsed = analyse(out, err)
+    # In full mode the suite's verdict is the normal run's, not the last slow file's.
+    part = analyse(out[:mark.start()]) if mark else parsed
+    note, again, results = "", "", None
+    if code is None:
+        ok, kind = False, end.stop
+    elif skipped:
+        ok, kind = True, "tests"
+    else:
+        rc = int(mark.group(1)) if mark else code
+        ok, kind, again, note = judge(suite, rc, part, out[:mark.start()] if mark else text,
+                                      bool(run_env.get("AT_PYTEST_ARGS")))
+    summary = "" if skipped else part.summary
+    failed = parsed.failed
     if full:
         results = parse_full(out)
-        ok = ok and full_green(results)
-        m = _DEFAULT_RC_RE.search(out)
-        if m:            # the suite's verdict line is the normal run's, not the last slow file's
-            summary = parse(out[:m.start()])[0]
-            if code == 0 and not ok:
-                code = 1
-            elif code == 1 and int(m.group(1)) not in (0, 1):
-                code = int(m.group(1))      # a crashed normal run stays recognisable
-        elif code == 0 and not ok:
-            code = 1
+        slow_ok = full_green(results)
         if code is None:
-            summary += f" — Zeitlimit {limit // 60} min erreicht"
-        if not results:
-            failed = ["Vollmodus: keine Datei gemeldet"] + failed
-        failed = (_full_failures(results) + failed)[:MAX_FAILED]
+            if any(f.get("rc") != 0 and f.get("error") != "admit-timeout" for f in results):
+                kind = "tests"              # red before the time was up
+        elif ok and not slow_ok:
+            kind = _full_kind(results)
+        elif ok and code not in (0, 1):
+            kind = "infra"
+        ok = ok and slow_ok and code == 0
+        if code is not None and mark and not skipped and code in (0, 1) and int(mark.group(1)) not in (0, 1):
+            code = int(mark.group(1))       # a crashed normal run stays recognisable
+        failed = (_full_failures(results) if results else ["Vollmodus: keine Datei gemeldet"]) + failed
         errors = [ln for ln in _ERROR_RE.findall(out) if ln not in tail]
         tail = "\n".join(errors[-10:] + [tail])
-    res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, failed, tail, head, cov, results)
-    log.info("suite %s (%s): %s in %.0fs — %s%s", suite.repo, path, "green" if res.ok else "RED",
+        if skipped:
+            summary = full_text(results)
+    if code == 0 and not ok:
+        code = 1
+    if note:
+        summary = f"{note}: {summary}" if summary else note
+    if end.stop == "timeout":
+        summary = f"{summary} — Zeitlimit {limit / 60:.0f} min erreicht".strip(" —") if summary else \
+            f"Zeitlimit {limit / 60:.0f} min erreicht"
+    elif end.stop:
+        summary = f"kein Speicher frei (nach {admit / 60:.0f} min Warten)"
+    res = Result(suite.repo, ok, code, round(time.monotonic() - t0, 1), summary, [] if ok else failed, tail, head,
+                 cov, results, kind, round(end.waited, 1), 0.0, part.counts, {} if ok else parsed.errors)
+    log.info("suite %s (%s): %s in %.0fs — %s%s", suite.repo, path, "green" if res.ok else f"RED ({kind})",
              res.seconds, summary, f" · {full_text(results)}" if results is not None else "")
-    return res
+    return res, again
+
+
+_HISTORY_LOCK = threading.Lock()
+
+
+def record_history(res: Result, who: Caller, mode: str, tries: int = 1) -> None:
+    """One line per suite run: numbers and ids only, no output (it could
+    carry data that does not belong in a long-lived file). Never raises."""
+    if HISTORY_FILE is None:
+        return
+    try:
+        line = json.dumps({
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "gate": who.gate, "task": who.task, "repo": res.repo,
+            "head": res.head, "mode": mode, "ok": res.ok, "kind": res.kind, "code": res.code, "tries": tries,
+            "seconds": res.seconds, "waited": res.waited, "queued": res.queued, "counts": res.counts,
+            "failed_n": len(res.failed), "failed": [f[:300] for f in res.failed[:HISTORY_FAILED]],
+        }, ensure_ascii=False) + "\n"
+        with _HISTORY_LOCK:
+            HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
+            if HISTORY_FILE.stat().st_size > HISTORY_MAX_BYTES:
+                keep, size = [], 0
+                for old in reversed(HISTORY_FILE.read_text(encoding="utf-8", errors="replace").splitlines(True)):
+                    size += len(old.encode())
+                    if size > HISTORY_MAX_BYTES // 2:
+                        break
+                    keep.append(old)
+                tmp = HISTORY_FILE.with_suffix(".tmp")
+                tmp.write_text("".join(reversed(keep)), encoding="utf-8")
+                tmp.replace(HISTORY_FILE)
+    except Exception as e:  # noqa: BLE001 — a record, never a reason to change a verdict
+        log.warning("suite history not written: %s", e)
 
 
 def run_many(suites: dict[str, Suite], paths: dict[str, Path], scope: str,
              env: Optional[dict] = None, coverage: bool = False, full: bool = False) -> list[Result]:
     """Run the suites of the given repos one after another (sorted; never two
-    at once in this worker, see ``_RUN_LOCK``)."""
+    at once in this worker, see ``_Queue``)."""
     return [run(suites[r], paths[r], container_name(scope, r), env, coverage, full)
             for r in sorted(paths) if r in suites]
 
@@ -609,11 +1133,35 @@ def all_green(results: list[Result]) -> bool:
     return all(r.ok for r in results)
 
 
+def _took(r: Result) -> str:
+    waits = [f"{n:.0f} s {what}" for n, what in ((r.queued, "in der Schlange"), (r.waited, "Warten auf Speicher"))
+             if n >= 60]
+    return f"{r.seconds:.0f} s" + (f"; {', '.join(waits)}" if waits else "")
+
+
 def short(results: list[Result]) -> str:
     """One line per repo for the chat."""
     return "\n".join(f"{'✅' if r.ok else '❌'} {r.repo}: {r.summary or ('grün' if r.ok else 'rot')}"
-                     f" ({r.seconds:.0f} s)" + (f" · {full_text(r.full)}" if r.full is not None else "")
+                     f" ({_took(r)})" + (f" · {full_text(r.full)}" if r.full is not None
+                                         and full_text(r.full) not in r.summary else "")
                      for r in results)
+
+
+KIND_TEXT = {
+    "timeout": "**Zeitlimit erreicht, nicht zu Ende gemessen** — kein Testfehler: zu langsam, überlastet "
+               "oder ein hängender Test",
+    "admission": "**nicht gelaufen, kein Speicher frei** — das ist kein Testfehler",
+    "infra": "**ohne Testergebnis beendet** (abgebrochen, z. B. Speicher) — "
+             "das ist kein Testfehler, sondern ein Problem der Ausführung",
+}
+
+
+def failed_lines(r: Result, limit: int = MAX_FAILED) -> list[str]:
+    """The failed tests with their error line, cut for display."""
+    out = [t + (f" — {r.errors[t][:160]}" if r.errors.get(t) else "") for t in r.failed[:limit]]
+    if len(r.failed) > limit:
+        out.append(f"… und {len(r.failed) - limit} weitere")
+    return out
 
 
 def report(results: list[Result], tail: bool = True) -> str:
@@ -624,10 +1172,9 @@ def report(results: list[Result], tail: bool = True) -> str:
             continue
         block = f"\n**{r.repo}** — Exit {r.code if r.code is not None else '–'}"
         if abnormal(r):
-            block += (" — **ohne Testergebnis beendet** (abgebrochen, z. B. Speicher/Zeit) — "
-                      "das ist kein Testfehler, sondern ein Problem der Ausführung")
+            block += " — " + KIND_TEXT.get(r.kind, KIND_TEXT["infra"])
         if r.failed:
-            block += "\n" + "\n".join(f"- {t}" for t in r.failed)
+            block += "\n" + "\n".join(f"- {t}" for t in failed_lines(r))
         if tail and r.tail:
             block += "\n```\n" + r.tail[-2500:] + "\n```"
         parts.append(block)
@@ -637,7 +1184,8 @@ def report(results: list[Result], tail: bool = True) -> str:
 def evidence(results: list[Result]) -> dict:
     """What the backend's stage gate reads (``tasks/db.complete_stage``)."""
     return {"ok": all_green(results),
-            "repos": {r.repo: {"ok": r.ok, "summary": r.summary, "failed": r.failed, "head": r.head}
+            "repos": {r.repo: {"ok": r.ok, "summary": r.summary, "failed": r.failed[:MAX_FAILED],
+                               "failed_n": len(r.failed), "head": r.head, "kind": r.kind, "waited": r.waited}
                       for r in results},
             "report": report(results)[:6000]}
 
@@ -674,16 +1222,16 @@ def save_live_state(control: Path, st: dict) -> None:
 
 def live_due(state: dict, hour: int, now: Optional[time.struct_time] = None) -> bool:
     """Once per local day, from ``hour`` on (also catches up after a restart).
-    ``<control>/suites/live.run`` (manual trigger) is handled by the caller."""
+    ``day`` = the day the last nightly run *started*; a manual run
+    (``<control>/suites/live.run``) does not set it."""
     now = now or time.localtime()
     today = time.strftime("%Y-%m-%d", now)
     return state.get("day") != today and now.tm_hour >= hour
 
 
 def live_full(hour: int, manual: bool, now: Optional[time.struct_time] = None) -> bool:
-    """Full mode only at night: not for the button, and not when the run is
-    caught up later (a restart by day) — it takes hours and holds the suites
-    of every task back."""
+    """Slow tests only at night: not for the button, and not when the run is
+    caught up later (a restart by day) — they take hours."""
     now = now or time.localtime()
     return not manual and (now.tm_hour - hour) % 24 < FULL_WINDOW_H
 
@@ -691,17 +1239,29 @@ def live_full(hour: int, manual: bool, now: Optional[time.struct_time] = None) -
 def live_message(results: list[Result], before: dict) -> Optional[tuple[str, str, str]]:
     """(title, text, level) for the channel, or None (all green, as before).
     Red is reported every day until it is fixed; a repo that turned green
-    again gets one "wieder grün" note."""
+    again gets one "wieder grün" note. A run without a verdict is named as
+    such, not as red tests."""
     red = [r for r in results if not r.ok]
     was_red = {k for k, v in (before.get("repos") or {}).items() if not v.get("ok", True)}
     healed = sorted(r.repo for r in results if r.ok and r.repo in was_red)
+    notes = []
+    if healed and red:
+        notes.append("Wieder grün: " + ", ".join(healed))
+    unclean = [f"{r.repo} ({'Stand hat sich während des Laufs geändert' if r.moved else 'uncommittete Änderungen'})"
+               for r in results if r.dirty or r.moved]
+    if unclean:
+        notes.append("Nicht genau der Commit-Stand gemessen: " + ", ".join(unclean))
     if red:
-        title = "Tests rot im Live-Stand: " + ", ".join(r.repo for r in red)
-        text = (report(results) + "\n\nDer Live-Stand ist rot — das muss vor jedem Task in diesen Repos "
-                "repariert werden (Tasks prüfen ihren Ausgangsstand und fragen dann nach).")
-        if healed:
-            text += "\n\nWieder grün: " + ", ".join(healed)
+        tests = [r.repo for r in red if not abnormal(r)]
+        lost = [r.repo for r in red if abnormal(r)]
+        title = " · ".join(([f"Tests rot im Live-Stand: {', '.join(tests)}"] if tests else [])
+                           + ([f"{'ohne' if tests else 'Tests im Live-Stand ohne'} Ergebnis: {', '.join(lost)}"]
+                              if lost else []))
+        text = "\n".join(notes + ([""] if notes else [])) + report(results)
+        if tests:
+            text += ("\n\nDer Live-Stand ist rot — das muss vor jedem Task in diesen Repos "
+                     "repariert werden (Tasks prüfen ihren Ausgangsstand und fragen dann nach).")
         return title, text, "important"
     if healed:
-        return "Tests wieder grün: " + ", ".join(healed), short(results), "info"
+        return "Tests wieder grün: " + ", ".join(healed), "\n".join([short(results)] + notes), "info"
     return None

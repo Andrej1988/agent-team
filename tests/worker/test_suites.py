@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -202,6 +205,321 @@ def test_live_message_red_every_day_green_once():
     assert suites.live_message([green], {"repos": {"app": {"ok": True}}}) is None
 
 
+# ---- the clock, the kinds, the ids ---------------------------------------------
+
+def test_waiting_for_memory_does_not_use_up_the_time_limit(tmp_path):
+    cmd = ("echo AT_WAITING; sleep 1.6; echo AT_STARTED; echo '3 passed in 0.1s'; "
+           "echo AT_WAITING; sleep 0.6; echo AT_STARTED")
+    res = suites.run(suites.Suite("r", cmd, timeout_s=1), tmp_path, "task-test-suite-none")
+    assert res.ok and res.kind == "tests" and 2 <= res.waited < 5
+    assert "AT_WAITING" not in res.tail and "AT_STARTED" not in res.tail
+    # after the start the limit counts
+    slow = suites.run(suites.Suite("r", "echo AT_WAITING; sleep 0.3; echo AT_STARTED; sleep 20", timeout_s=1),
+                      tmp_path, "task-test-suite-none")
+    assert slow.kind == "timeout" and not slow.ok and slow.code is None and slow.seconds < 10
+
+
+def test_no_memory_is_admission_not_a_test_failure(tmp_path):
+    ran = tmp_path / "ran"
+    s = suites.Suite("r", f"echo x >> {ran}; echo AT_WAITING; sleep 20", timeout_s=60, admit_s=1)
+    res = suites.run(s, tmp_path, "task-test-suite-none")
+    assert not res.ok and res.kind == "admission" and res.waited >= 1
+    assert ran.read_text() == "x\n"                                   # not repeated
+    text = suites.report([res])
+    assert "kein Speicher frei" in text and "kein Testfehler" in text
+    assert suites.evidence([res])["repos"]["r"]["kind"] == "admission"
+
+
+def test_admit_min_and_counts_from_team():
+    cfg = suites.load({"test_suites": {"a": {"run": "x", "admit_min": 5, "counts": False},
+                                       "b": {"run": "x", "admit_min": "y", "counts": "maybe", "selects_tests": True},
+                                       "c": "x"}})
+    assert cfg["a"].admit_s == 300 and cfg["a"].strict is False and cfg["a"].counts is False
+    assert cfg["b"].admit_s == cfg["c"].admit_s == suites.DEFAULT_ADMIT_MIN * 60
+    assert cfg["b"].strict is True and cfg["c"].strict is False
+
+
+def test_ids_are_exact():
+    out = """\
+ERROR src.demo.loader: file missing
+ERROR    src.demo:loader.py:12 file missing
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_x[size 1 - big] - assert x[1] - y
+FAILED tests/test_a.py::test_x[size 2 - big] - AssertionError: no
+FAILED tests/test_a.py::TestB::test_y[a[0]-[b]] - KeyError: 'k'
+FAILED tests/test_a.py::test_crash - worker 'gw4' crashed while running 'tests/test_a.py::test_crash'
+FAILED tests/test_a.py::test_crash - worker 'gw5' crashed while running 'tests/test_a.py::test_crash'
+ERROR tests/test_c.py - ImportError: no module
+ERROR tests/test_d.py
+==== 5 failed, 2 passed, 2 errors in 61.20s (0:01:01) ====
+ERROR src/late.py - logged after the end
+"""
+    p = suites.analyse(out)
+    assert p.failed == ["tests/test_a.py::test_x[size 1 - big]", "tests/test_a.py::test_x[size 2 - big]",
+                        "tests/test_a.py::TestB::test_y[a[0]-[b]]", "tests/test_a.py::test_crash",
+                        "tests/test_c.py", "tests/test_d.py"]
+    assert p.errors["tests/test_a.py::test_x[size 1 - big]"] == "assert x[1] - y"
+    assert p.errors["tests/test_c.py"] == "ImportError: no module" and "tests/test_d.py" not in p.errors
+    assert p.counts == {"failed": 5, "passed": 2, "error": 2}
+
+
+def test_summary_is_pytests_and_all_of_them():
+    three = "2 failed, 1 passed in 1.0s\nnoise: 7 errors seen\n359 passed, 43 skipped in 9s\n"
+    assert suites.parse(three)[0] == "2 failed, 1 passed in 1.0s | 359 passed, 43 skipped in 9s"
+    assert suites.parse("10 passed in 1s\n", "3 errors while sending telemetry\n")[0] == "10 passed in 1s"
+    assert suites.parse("ok\n", "Tests: 1 failed, 2 passed\n")[0] == "Tests: 1 failed, 2 passed"
+    assert suites.parse("\x1b[32m\x1b[1m3 passed\x1b[0m\x1b[32m in 0.1s\x1b[0m")[0] == "3 passed in 0.1s"
+
+
+def test_green_run_lists_no_failed_and_red_run_keeps_all(tmp_path):
+    res = suites.run(suite("r", "echo 'ERROR src/x.py - logged'; echo '3 passed in 0.1s'"), tmp_path, "n")
+    assert res.ok and res.failed == []
+    many = "".join(f"FAILED tests/test_a.py::t[{i}] - no\n" for i in range(45))
+    (tmp_path / "out").write_text(many + "45 failed in 1s\n")
+    red = suites.run(suite("r", "cat {repo}/out; exit 1"), tmp_path, "n")
+    assert len(red.failed) == 45 and "… und 15 weitere" in suites.report([red], tail=False)
+    ev = suites.evidence([red])["repos"]["r"]
+    assert len(ev["failed"]) == suites.MAX_FAILED and ev["failed_n"] == 45
+
+
+def counted(tmp_path, body, code, **kw):
+    """Run a command that prints ``body``; -> (result, number of runs)."""
+    (tmp_path / "out").write_text(body)
+    n = tmp_path / "n"
+    n.unlink(missing_ok=True)
+    s = suites.Suite("r", f"echo x >> {n}; cat {{repo}}/out; exit {code}", **kw)
+    return suites.run(s, tmp_path, "n"), len(n.read_text().split())
+
+
+def test_broken_import_is_a_test_verdict_and_not_repeated(tmp_path):
+    res, n = counted(tmp_path, "=== short test summary info ===\nERROR tests/test_a.py - ImportError: x\n"
+                               "!!! Interrupted: 1 error during collection !!!\n1 error in 0.5s\n", 2)
+    assert (res.kind, n, res.failed) == ("tests", 1, ["tests/test_a.py"]) and "Import" in res.summary
+    assert "kein Testfehler" not in suites.report([res])
+    res, n = counted(tmp_path, "ImportError while loading conftest '/app/tests/conftest.py'.\n", 4)
+    assert (res.kind, n, res.failed) == ("tests", 1, ["tests/conftest.py"])
+    res, n = counted(tmp_path, "!!! KeyboardInterrupt !!!\n3 passed in 0.5s\n", 2)
+    assert (res.kind, n) == ("infra", 2)                                # exit 2 without an error count
+
+
+def test_killed_test_process_is_repeated_once_then_red(tmp_path):
+    crash = ("FAILED tests/a.py::t - worker 'gw0' crashed while running 'tests/a.py::t'\n1 failed, 3 passed in 1s\n")
+    res, n = counted(tmp_path, crash, 1)
+    assert (res.ok, res.kind, n, res.failed) == (False, "tests", 2, ["tests/a.py::t"])
+    flag = tmp_path / "flag"
+    (tmp_path / "out").write_text(crash)
+    cmd = f"[ -e {flag} ] && {{ echo 4 passed in 1s; exit 0; }}; touch {flag}; cat {{repo}}/out; exit 1"
+    assert suites.run(suites.Suite("r", cmd), tmp_path, "n").ok         # it was the memory
+
+
+def test_green_needs_a_passed_test(tmp_path):
+    res, n = counted(tmp_path, "43 skipped in 0.5s\n", 0)
+    assert (res.ok, res.kind, res.code, n) == (False, "tests", 1, 1) and "kein Test bestanden" in res.summary
+    res, n = counted(tmp_path, "........ [ 45%]\n", 0)                    # pytest without its last line
+    assert (res.ok, res.kind, n) == (False, "infra", 2)
+    # judged over all runs of the command
+    assert counted(tmp_path, "5 skipped in 0.1s\n3 passed in 0.1s\n", 0)[0].ok
+    # another runner: its exit code decides, unless team.yaml says otherwise
+    assert counted(tmp_path, "ok  demo/pkg 0.1s\n", 0)[0].ok
+    assert not counted(tmp_path, "nothing\n", 0, selects=True)[0].ok
+    assert not counted(tmp_path, "nothing\n", 0, counts=True)[0].ok
+    assert counted(tmp_path, "5 skipped in 0.1s\n", 0, counts=False)[0].ok
+    red, n = counted(tmp_path, "FAIL demo/pkg\n", 1, counts=False)
+    assert (red.ok, red.kind, n) == (False, "tests", 1)
+
+
+def test_nothing_selected_in_a_subfolder_is_no_failure(tmp_path):
+    s = suites.Suite("r", "echo 'keine ausgewählten Tests in sub'", selects=True)
+    assert suites.run(s, tmp_path, "n", {"AT_PYTEST_ARGS": "tests/test_a.py"}).ok
+    assert not suites.run(s, tmp_path, "n").ok                         # the whole suite must run something
+
+
+REAL = """\
+import os
+import pytest
+
+@pytest.mark.parametrize("v", ["two words", "two other - words", "a[0]", "[x] y"])
+def test_ids(v):
+    print("ERROR demo.module: a log line")
+    assert v == "", "why - it failed"
+
+def test_ok():
+    pass
+"""
+
+
+def test_against_real_pytest(tmp_path):
+    """The patterns fit what the installed pytest prints, not only our samples."""
+    (tmp_path / "test_real.py").write_text(REAL)
+    cmd = f"cd {{repo}} && COLUMNS=250 {sys.executable} -m pytest -q -s -p no:cacheprovider"
+    res = suites.run(suites.Suite("r", cmd, selects=True), tmp_path, "n")
+    assert (res.ok, res.kind, res.code) == (False, "tests", 1)
+    assert res.failed == [f"test_real.py::test_ids[{v}]" for v in ("two words", "two other - words", "a[0]", "[x] y")]
+    assert all("why - it failed" in res.errors[f] for f in res.failed)
+    assert res.counts == {"failed": 4, "passed": 1}
+    (tmp_path / "test_real.py").write_text("import not_there\n")
+    res = suites.run(suites.Suite("r", cmd), tmp_path, "n")
+    assert (res.kind, res.code, res.failed) == ("tests", 2, ["test_real.py"])
+    (tmp_path / "conftest.py").write_text("import not_there\n")
+    res = suites.run(suites.Suite("r", cmd), tmp_path, "n")
+    assert (res.kind, res.code) == ("tests", 4) and res.failed[0].endswith("conftest.py")
+
+
+def test_against_a_real_killed_xdist_process(tmp_path):
+    pytest.importorskip("xdist")
+    (tmp_path / "test_kill.py").write_text(
+        "import os\ndef test_ok():\n    pass\ndef test_kill():\n    os.kill(os.getpid(), 9)\n")
+    n = tmp_path / "n"
+    cmd = f"echo x >> {n}; cd {{repo}} && {sys.executable} -m pytest -q -n 1 -p no:cacheprovider"
+    res = suites.run(suites.Suite("r", cmd), tmp_path, "n")
+    assert (res.ok, res.kind, res.failed) == (False, "tests", ["test_kill.py::test_kill"])
+    assert n.read_text().split() == ["x", "x"]
+
+
+# ---- slow files on their own ----------------------------------------------------
+
+ONLY = ("[ -n \"$AT_FULL_ONLY\" ] && [ -n \"$AT_FULL\" ] || {{ echo '9 passed in 1s'; exit 0; }}; "
+        "echo '… | run-suite: default run rc=0 (skipped, AT_FULL_ONLY); full mode'; "
+        "echo 'FAILED tests/test_s.py::t - boom'; echo '1 failed in 1s'; "
+        "echo 'AT_FULL_RESULT r tests/test_s.py slow rc={rc} dur=60 passed=1{more}'; exit {rc}")
+
+
+def only(tmp_path, rc, more=""):
+    s = suites.Suite("r", ONLY.format(rc=rc, more=more), timeout_full_s=60)
+    return suites.run(s, tmp_path, "n", full_only=True)
+
+
+def test_slow_files_alone_and_merged_with_the_normal_run(tmp_path):
+    default = suites.run(suites.Suite("r", ONLY.format(rc=0, more="")), tmp_path, "n")
+    assert default.ok and default.full is None
+    good = only(tmp_path, 0)
+    assert good.ok and good.failed == [] and good.full[0]["file"] == "tests/test_s.py"
+    both = suites.merge_full(default, good)
+    assert both.ok and both.summary == "9 passed in 1s" and len(both.full) == 1
+    assert "Vollmodus 1/1" in suites.short([both])
+    bad = suites.merge_full(default, only(tmp_path, 1))
+    assert not bad.ok and bad.kind == "tests" and bad.code == 1
+    assert bad.failed[0].startswith("tests/test_s.py [slow]") and "tests/test_s.py::t" in bad.failed
+    assert suites.report([bad]).count("Vollmodus 0/1") == 1
+    waits = suites.merge_full(default, only(tmp_path, 1, " error=admit-timeout"))
+    assert not waits.ok and waits.kind == "admission"
+
+
+def test_a_script_that_does_not_know_full_only_still_works(tmp_path):
+    (tmp_path / "rc").write_text("0")
+    res = suites.run(full_suite(tmp_path, FULL_OUT.format(rc=0)), tmp_path, "n", full_only=True)
+    assert res.ok and res.summary.startswith("1418 passed") and len(res.full) == 1
+
+
+# ---- the queue ---------------------------------------------------------------
+
+def _queued(q, order, jobs):
+    """Start the jobs (what, priority) one after another while the queue is busy."""
+    threads = []
+    with q.turn("first"):
+        for what, prio in jobs:
+            def work(what=what, prio=prio):
+                with q.turn(what, prio, order.append):
+                    order.append(what)
+            t = threading.Thread(target=work)
+            t.start()
+            threads.append(t)
+            end = time.monotonic() + 5
+            while len(q._waiting) < len(threads) and time.monotonic() < end:
+                time.sleep(0.01)
+    for t in threads:
+        t.join(10)
+
+
+def test_queue_runs_tasks_first_in_order_and_says_what_is_ahead():
+    order = []
+    _queued(suites._Queue(), order, [("night", suites.PRIO_LIVE), ("t1", 0), ("t2", 0)])
+    assert [o for o in order if o in ("night", "t1", "t2")] == ["t1", "t2", "night"]
+    assert "first, t1" in order                                          # t2 waits for both, not for the night
+
+
+def test_queue_does_not_starve_the_night():
+    order = []
+    _queued(suites._Queue(max_wait_s=0), order, [("night", suites.PRIO_LIVE), ("t1", 0), ("t2", 0)])
+    assert [o for o in order if o in ("night", "t1", "t2")] == ["night", "t1", "t2"]
+
+
+def test_slow_files_do_not_hold_the_queue(tmp_path):
+    with suites._QUEUE.turn("a task's suite"):
+        assert only(tmp_path, 0).ok
+
+
+def test_a_broken_queue_note_does_not_stop_the_run():
+    q, order = suites._Queue(), []
+
+    def bad(_ahead):
+        raise RuntimeError("web app down")
+
+    def work():
+        with q.turn("t", 0, bad):
+            order.append("ran")
+    with q.turn("first"):
+        t = threading.Thread(target=work)
+        t.start()
+        time.sleep(0.1)
+    t.join(10)
+    assert order == ["ran"]
+
+
+# ---- history and today's configuration --------------------------------------------
+
+def test_history_one_line_per_run(tmp_path, monkeypatch):
+    f = tmp_path / "c" / "history.jsonl"
+    monkeypatch.setattr(suites, "HISTORY_FILE", f)
+    (tmp_path / "out.txt").write_text(PYTEST_RED)
+    with suites.caller("end", 7):
+        suites.run(suite("r", "cat {repo}/out.txt; echo secret-output; exit 1"), tmp_path, "n")
+    suites.run(suite("r", "echo 1 passed in 1s"), tmp_path, "n")
+    red, green = [json.loads(ln) for ln in f.read_text().splitlines()]
+    assert (red["gate"], red["task"], red["repo"], red["kind"], red["ok"]) == ("end", 7, "r", "tests", False)
+    assert red["failed"] == ["tests/test_a.py::test_b", "tests/test_c.py::test_d"] and red["counts"]["passed"] == 2
+    assert {"head", "waited", "queued", "seconds", "tries", "mode"} <= set(red) and green["task"] is None
+    assert "secret-output" not in f.read_text()
+
+
+def test_history_is_limited_and_never_changes_a_verdict(tmp_path, monkeypatch):
+    f = tmp_path / "history.jsonl"
+    monkeypatch.setattr(suites, "HISTORY_FILE", f)
+    monkeypatch.setattr(suites, "HISTORY_MAX_BYTES", 2000)
+    for i in range(30):
+        suites.record_history(suites.Result(f"r{i}", True, 0, 1.0, ""), suites.Caller(), "default")
+    recs = [json.loads(ln) for ln in f.read_text().splitlines()]
+    assert f.stat().st_size <= 2000 and recs[-1]["repo"] == "r29" and len(recs) > 1
+    monkeypatch.setattr(suites, "HISTORY_FILE", tmp_path / "out" / "x")
+    (tmp_path / "out").write_text("a file, not a folder")
+    assert suites.run(suite("r", "echo 1 passed in 1s"), tmp_path, "n").ok
+
+
+def test_reload_takes_todays_team_yaml_only_when_it_is_whole(tmp_path):
+    f = tmp_path / "team.yaml"
+    f.write_text("test_suites:\n  a: {run: x, timeout_min: 1}\n  b: {run: y}\n")
+    old = suites.load({"test_suites": {"a": {"run": "x", "timeout_min": 1}, "b": {"run": "y"}}}, tmp_path)
+    assert suites.reload(old, tmp_path) == old
+    f.write_text("test_suites:\n  a: {run: x, timeout_min: 30}\n  b: {run: y}\n  c: {run: z}\n")
+    new = suites.reload(old, tmp_path)
+    assert new["a"].timeout_s == 1800 and "c" in new
+    for broken in ("test_suites:\n  a: {run: x\n", "test_suites:\n  a: {run: x}\n", "", "- 1\n",
+                   "test_suites: [1]\n"):
+        f.write_text(broken)
+        assert suites.reload(new, tmp_path) is new, broken
+    f.unlink()
+    assert suites.reload(new, tmp_path) is new
+
+
+def test_broken_memory_file_does_not_stop_a_run(tmp_path, monkeypatch):
+    f = tmp_path / "memory.json"
+    monkeypatch.setattr(suites, "MEMORY_FILE", f)
+    for bad in ('[1]', '{"a": 3}', '{"a": {"peaks": ["x", null]}}', '{"a": {"peaks": 5}}'):
+        f.write_text(bad)
+        assert suites.memory_plan() == ""
+        assert suites.run(suite("r", "echo 1 passed in 1s; echo AT_MEMORY_PEAK a 5"), tmp_path, "n").ok
+
+
 # ---- task gates --------------------------------------------------------------
 
 @pytest.fixture()
@@ -395,7 +713,6 @@ def test_abnormal_end_is_repeated_once_and_marked(tmp_path):
 
 
 def test_suites_never_run_in_parallel(tmp_path):
-    import threading
     log_file = tmp_path / "log"
     cmd = f"echo start >> {log_file}; sleep 0.3; echo end >> {log_file}; echo '1 passed in 0.3s'"
     ts = [threading.Thread(target=suites.run, args=(suites.Suite(f"r{i}", cmd), tmp_path, "n")) for i in range(3)]
@@ -527,7 +844,11 @@ def test_baseline_runs_when_the_nightly_result_does_not_fit(system):
     ws = workspace.ensure(system, 31, ["app"])
     head = suites.git_head(ws / "app")
     task = {"repos": ["app"]}
-    for live in (_live("0" * 40), _live(head, at="2020-01-01T03:00:00+01:00"), _live(head, ok=False)):
+    unclean = [_live(head), _live(head), _live(head)]
+    unclean[0]["repos"]["app"]["dirty"] = True
+    unclean[1]["repos"]["app"]["moved"] = True
+    unclean[2]["repos"]["app"]["at"] = "2020-01-01T03:00:00+01:00"      # the repo's own time counts
+    for live in (_live("0" * 40), _live(head, at="2020-01-01T03:00:00+01:00"), _live(head, ok=False), *unclean):
         test_gate.save(system, 31, suites_baseline=None)          # fresh measurement
         action, _ = test_gate.baseline(system, 31, task, NORUN, "", live=live)
         assert action == "ask"                     # the (red) suite really ran
