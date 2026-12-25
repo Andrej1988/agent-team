@@ -482,6 +482,17 @@ def _team_scouts(project: str) -> list[dict]:
     return [s for s in team.get("scouts") or [] if s.get("id")]
 
 
+SCOUT_RUN_MAX_S = 4 * 3600   # a "running" mark older than this was left by a dead worker
+
+
+def _scout_running(state: dict) -> bool:
+    try:
+        since = float(state.get("running_since") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 < time.time() - since < SCOUT_RUN_MAX_S
+
+
 @app.get("/p/{project}/api/scouts")
 def list_scouts(project: str) -> list[dict]:
     """The project's scheduled runs (scouts, lead, weekly report) and their state."""
@@ -497,7 +508,8 @@ def list_scouts(project: str) -> list[dict]:
         out.append({"id": sid, "role": s.get("role"), "lead": bool(s.get("lead")), "report": bool(s.get("report")),
                     "channel": s.get("channel"),
                     "every_hours": s.get("every_hours"), "last_run": state.get("last_run"),
-                    "last_error": state.get("last_error"), "requested": (requested / f"{sid}.run").exists()})
+                    "last_error": state.get("last_error"), "requested": (requested / f"{sid}.run").exists(),
+                    "running": _scout_running(state)})
     return out
 
 

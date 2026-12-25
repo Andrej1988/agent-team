@@ -511,6 +511,9 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
         if sid not in always and _running - always:
             continue
         state = load_state(control, sid)
+        if state.get("running_since"):      # left over by a worker that stopped mid-run
+            state.pop("running_since", None)
+            save_state(control, sid, state)
         # "Jetzt laufen lassen" in the app: scouts/<id>.run — runs
         # now, also when the pacer says wait (the user's own action); only a
         # manual pause holds it.
@@ -533,6 +536,9 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
                 continue
             log.info("[scout %s] started by hand", sid)
         state["last_attempt"] = now
+        # The app shows the run as running from here on (also after the user
+        # switched chats and came back): cleared when it ends.
+        state["running_since"] = now
         save_state(control, sid, state)
 
         _running.add(sid)
@@ -551,5 +557,11 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
                 log.exception("[scout %s] failed: %s", i, e)
             finally:
                 _running.discard(i)
+                try:
+                    st = load_state(control, i)
+                    if st.pop("running_since", None) is not None:
+                        save_state(control, i, st)
+                except OSError as e:
+                    log.warning("[scout %s] state: %s", i, e)
 
         bg.add(asyncio.create_task(_go()))
