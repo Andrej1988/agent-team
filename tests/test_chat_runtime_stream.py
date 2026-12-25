@@ -453,3 +453,21 @@ def test_answer_to_another_task_is_not_muted_by_a_quiet_stop(tmp_path, monkeypat
     asyncio.run(run())
     texts = [e["text"] for e in chatlog.read_events("demo-chat") if e["type"] == "assistant"]
     assert texts == ["fertig", "Der Backtest ist fertig."]
+
+
+def test_turn_cut_off_by_a_restart_is_closed_at_start(tmp_path, monkeypatch):
+    """The chat service restarted mid-turn: the log's last busy event stayed
+    true and the app showed "arbeitet …" for days. A new process closes it."""
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    ch = projects.Channel(id="demo-chat", project="demo", label="Demo", cwd="/tmp")
+    old = runtime.ChannelRuntime(ch, None)
+    old.log.append("busy", busy=True)
+    old.log.append("tool_use", name="Bash", text="sleep 600")
+    rt = runtime.ChannelRuntime(ch, None)
+    assert rt.close_interrupted_turn()
+    ev = chatlog.read_events("demo-chat")
+    assert [e["type"] for e in ev][-3:] == ["system", "busy", "turn_end"] and ev[-2]["busy"] is False
+    assert "neu gestartet" in ev[-3]["text"]
+    assert not rt.close_interrupted_turn()                  # once only; an idle chat stays untouched
+    assert not runtime.ChannelRuntime(projects.Channel(id="other-chat", project="demo", label="O", cwd="/tmp"),
+                                      None).close_interrupted_turn()

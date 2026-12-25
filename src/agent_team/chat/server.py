@@ -52,6 +52,7 @@ async def lifespan(_app: FastAPI):
     for ch in projects.all_channels():
         rt = ChannelRuntime(ch, BRIDGE_STATE if BRIDGE_STATE.exists() else None)
         rt.expire_stale_requests()
+        rt.close_interrupted_turn()
         runtimes[ch.id] = rt
     log.info("chat service up: %d channel(s): %s", len(runtimes), ", ".join(runtimes))
     prober = asyncio.create_task(_probe_loop())
@@ -78,6 +79,7 @@ def _rt(channel: str) -> ChannelRuntime:
         except projects.UnknownProject:
             raise HTTPException(404, f"unknown channel {channel!r}")
         rt = runtimes[channel] = ChannelRuntime(ch, None)
+        rt.close_interrupted_turn()
     return rt
 
 

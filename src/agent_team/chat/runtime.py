@@ -1766,3 +1766,21 @@ class ChannelRuntime:
         """Requests from a previous process can never be answered."""
         for ev in open_requests(self.ch.id):
             self.log.append("resolved", req_id=ev["req_id"], outcome=OUTCOME_RESTARTED)
+
+    def close_interrupted_turn(self) -> bool:
+        """A turn the previous process was running when it stopped (restart,
+        deploy) never logged its end: the chat showed "arbeitet …" for good,
+        since the app takes the last busy event as the state. Called once per
+        channel when this process starts, before it runs any turn itself."""
+        last = None
+        for ev in chatlog_tail(self.ch.id):
+            if ev.get("type") == "busy":
+                last = ev
+        if not last or not last.get("busy") or self.lock.locked() or self.bg_busy:
+            return False
+        self.log.append("system", text="⚠️ Der Chat-Dienst wurde neu gestartet, die laufende Antwort ist "
+                                       "abgebrochen. Bitte die letzte Nachricht noch einmal senden, die Sitzung "
+                                       "bleibt erhalten.")
+        self.log.append("busy", busy=False)
+        self.log.append("turn_end")
+        return True
