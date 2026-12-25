@@ -88,6 +88,8 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".bmp"}
 SDK_MAX_BUFFER_BYTES = 64 * 1024 * 1024
 # Put into the turn's queue when the agent's stream is gone.
 _STREAM_LOST = object()
+# ... and when reset() closed the session under a running turn.
+_SESSION_RESET = object()
 
 CAPABILITIES_BLURB = (
     "You are running inside the agent-team-chat container (based on the "
@@ -646,6 +648,7 @@ class ChannelRuntime:
         self.state = ChannelState.load(self.state_path)
         self.client: Optional[ClaudeSDKClient] = None
         self.codex_proc: Optional[asyncio.subprocess.Process] = None
+        self._codex_stopped = False   # stop() ended the running Codex turn
         self.lock = asyncio.Lock()
         self.in_turn_q: asyncio.Queue = asyncio.Queue()
         self.steers = 0
@@ -724,11 +727,15 @@ class ChannelRuntime:
         channel default. Refused while a turn runs."""
         if self.lock.locked():
             raise RuntimeError("busy — finish the current turn first")
+        # Check everything first: a refused request changes nothing.
+        b = (backend or "").strip().lower() or None
+        if b is not None and b not in BACKENDS:
+            raise ValueError(f"unknown backend {backend!r}")
+        p = (perm or "").strip() or None
+        if p is not None and p not in PERM_MODES:
+            raise ValueError(f"unknown permission mode {perm!r}")
         changes = []
         if backend is not None:
-            b = backend.strip().lower() or None
-            if b is not None and b not in BACKENDS:
-                raise ValueError(f"unknown backend {backend!r}")
             if (b or self.ch.backend) != self.backend:
                 await self.drop_client(keep_session=True)
             self.state.backend = b if b and b != self.ch.backend else None
@@ -742,9 +749,6 @@ class ChannelRuntime:
             await self.drop_client(keep_session=True)
             changes.append(f"Modell: {self.model() or 'CLI-Default'}")
         if perm is not None:
-            p = perm.strip() or None
-            if p is not None and p not in PERM_MODES:
-                raise ValueError(f"unknown permission mode {perm!r}")
             self.state.perm = p
             await self.drop_client(keep_session=True)
             changes.append(f"Rechte: {self.perm}")
@@ -1352,7 +1356,12 @@ class ChannelRuntime:
             return proc.returncode or 0, "\n\n".join(messages), err_text, thread_id
 
         session_id = self.state.session_ids.get("codex")
+        self._codex_stopped = False
         rc, answer, stderr, thread_id = await once(session_id)
+        if self._codex_stopped:     # by the user: no failure, and no second try
+            if thread_id and thread_id != session_id:
+                self._set_session(thread_id)
+            return ""
         if rc and session_id:
             log.warning("[%s] Codex resume failed (%s); starting fresh", self.ch.id, session_id)
             self._set_session(None)
@@ -1446,7 +1455,8 @@ class ChannelRuntime:
             try:
                 if self.backend == "codex":
                     answer = await self.run_codex_turn(prompt)
-                    self.log.append("assistant", text=redact(answer))
+                    if answer:
+                        self.log.append("assistant", text=redact(answer))
                 else:
                     await self._claude_turn(prompt)
             except Exception as e:  # noqa: BLE001
@@ -1509,6 +1519,8 @@ class ChannelRuntime:
                     grace = 0.0
             else:
                 msg = await q.get()
+            if msg is _SESSION_RESET:
+                break
             if msg is _STREAM_LOST:
                 self.log.append("error", text="Die Verbindung zum Agenten ist abgerissen — seine Antwort kam nicht "
                                               "mehr an. Bitte die Nachricht noch einmal senden; die Sitzung bleibt erhalten.")
@@ -1566,6 +1578,7 @@ class ChannelRuntime:
         if not self.lock.locked():
             return False
         if self.codex_proc is not None and self.codex_proc.returncode is None:
+            self._codex_stopped = True
             self.codex_proc.terminate()
         elif self.client is not None:
             await self.client.interrupt()
@@ -1573,7 +1586,12 @@ class ChannelRuntime:
         return True
 
     async def reset(self) -> None:
+        q = self.in_turn_q
         await self.drop_client()
+        if self.lock.locked():
+            # Nobody reads the agent's stream any more: a turn whose end (the
+            # abort after stop()) had not arrived yet would wait for it for good.
+            q.put_nowait(_SESSION_RESET)
         self.log.append("system", text="Sitzung zurückgesetzt — die nächste Nachricht startet eine neue.")
 
     # ---- own containers (pause / resume) ----------------------------------------

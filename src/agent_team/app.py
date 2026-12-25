@@ -118,6 +118,18 @@ def _budget_gate() -> tuple[bool, str]:
     return d.allowed, d.reason
 
 
+async def _resume_paused(p: projects.Project) -> None:
+    with projects.use(p):
+        paused = await asyncio.to_thread(tasks_db.budget_paused_tasks)
+        # Waits whose time has not come stay parked; try the first one that
+        # may go (one start per project/round).
+        for cand in paused:
+            t = await asyncio.to_thread(tasks_db.resume_budget_paused, cand["id"])
+            if t and t.get("status") == "running":
+                log.info("resumed %s#%s (%s)", p.id, cand["id"], cand.get("paused_reason"))
+                return
+
+
 async def resume_loop() -> None:
     """Start autopilot stages the budget gate parked, once budget is free —
     one task per project per round so a backlog does not burst."""
@@ -127,15 +139,10 @@ async def resume_loop() -> None:
                 for p in projects.all_projects():
                     if not p.tasks:
                         continue
-                    with projects.use(p):
-                        paused = await asyncio.to_thread(tasks_db.budget_paused_tasks)
-                        # Waits whose time has not come stay parked; try the
-                        # first one that may go (one start per project/round).
-                        for cand in paused:
-                            t = await asyncio.to_thread(tasks_db.resume_budget_paused, cand["id"])
-                            if t and t.get("status") == "running":
-                                log.info("resumed %s#%s (%s)", p.id, cand["id"], cand.get("paused_reason"))
-                                break
+                    try:
+                        await _resume_paused(p)
+                    except Exception as e:  # one project must not hold up the others
+                        log.warning("budget resume loop %s: %s", p.id, e)
         except Exception as e:
             log.warning("budget resume loop: %s", e)
         await asyncio.sleep(300)

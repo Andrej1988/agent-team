@@ -97,6 +97,9 @@ def send_all(title: str, body: str, url: str = "/") -> list[dict]:
                 gone.append(endpoint)
             results.append({"push_service": host, "ok": False, "status": status})
             log.warning("push to %s failed: %s", host, status)
+        except Exception as e:  # noqa: BLE001 — push service unreachable, broken key: the others still get theirs
+            results.append({"push_service": host, "ok": False, "status": None})
+            log.warning("push to %s failed: %s", host, type(e).__name__)
     if gone:
         with _lock:
             subs = _load()

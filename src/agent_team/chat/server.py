@@ -204,7 +204,9 @@ async def containers_action(channel: str, action: str) -> dict:
 
 
 @app.post("/channels/{channel}/permission/{req_id}")
-def permission(channel: str, req_id: str, body: PermissionAnswer) -> dict:
+async def permission(channel: str, req_id: str, body: PermissionAnswer) -> dict:
+    # async: a plain def runs in a worker thread, and the waiting future must
+    # be resolved in its own event loop.
     try:
         ok = _rt(channel).answer_permission(req_id, body.decision)
     except ValueError as e:
