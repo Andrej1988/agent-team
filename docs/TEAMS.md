@@ -118,6 +118,9 @@ test_suites:                    # ganze Test-Suiten, die der Worker selbst ausf�
       backend:latest python -m pytest -q -p no:cacheprovider
     timeout_min: 20
     timeout_full_min: 90        # optional: der Befehl kennt einen Vollmodus (Nachtlauf, siehe unten)
+    admit_min: 20               # optional: so lange darf der Lauf insgesamt auf Speicher warten
+    selects_tests: true         # optional: der Befehl reicht $AT_PYTEST_ARGS an pytest weiter
+    counts: false               # optional: kein pytest, nur der Exit-Code entscheidet (siehe unten)
 test_suites_live:               # täglich auf dem Live-Stand
   hour: 3
   channel: myproject-tests      # rot -> Meldung hier (jeden Tag, bis es grün ist)
@@ -250,26 +253,79 @@ nicht läuft, kann nicht rot werden.
 3. **„Übernehmen“** (nach dem Rebase auf den Live-Branch, bevor der
    Live-Ordner sich bewegt): genau der Stand, der übernommen würde. Rot =
    nichts übernommen. Ein Commit, der schon grün war, läuft nicht noch einmal.
-4. **Täglich auf dem Live-Stand** (`test_suites_live`): fängt auch Commits
-   außerhalb von Tasks. `<control>/suites/live.run` startet den Lauf sofort.
+4. **Täglich auf dem Live-Stand** (`test_suites_live`, `worker/live_run.py`):
+   fängt auch Commits außerhalb von Tasks. `<control>/suites/live.run` startet
+   einen schnellen Lauf sofort; der Nachtlauf kommt trotzdem.
 
-**Vollmodus im Nachtlauf** (`timeout_full_min`): für langsame Tests, die der
-normale Lauf auslässt. Nur Suiten mit diesem Schlüssel bekommen nachts
-`AT_FULL=1`, dieses Zeitlimit und `AT_FULL_ADMIT_TIMEOUT=900` (Sekunden, die ein
-Container auf das Speicherbudget warten darf). Tasks, „Übernehmen“, der Knopf
-„Tests jetzt“ und ein später als 3 Stunden nach `hour` nachgeholter Lauf
-bleiben schnell. Der Befehl macht zuerst den normalen Lauf, gibt
-`… default run rc=<n> …` aus und danach je Datei eine Zeile
+**Wann ist ein Lauf grün?** Exit 0 *und* mindestens ein bestandener Test, über
+alle pytest-Läufe des Befehls zusammen. Alles übersprungen oder gar keine
+Testausgabe ist nicht grün. Der zweite Teil gilt für Ausgaben, die nach pytest
+aussehen, und immer bei `selects_tests: true`. Andere Test-Programme: ohne
+Schlüssel entscheidet der Exit-Code, sobald die Ausgabe nicht nach pytest
+aussieht; `counts: false` schaltet das Zählen ganz ab, `counts: true` verlangt
+immer ein „N passed“. Ein Lauf mit `$AT_PYTEST_ARGS`, der in einem Unterordner
+nichts auszuführen hat, sagt das mit einer Zeile „keine ausgewählten Tests …“
+(oder „no selected tests …“) und Exit 0; das ist in Ordnung.
+
+**Art des Ergebnisses** (`kind`): `tests` (ein Urteil: grün, rote Tests, Code,
+der sich nicht importieren lässt), `timeout`, `admission` (nie Speicher bekommen)
+und `infra` (kein Urteil: Docker, Absturz, keine Ausgabe). Die letzten drei sind
+nie grün, werden aber nicht als rote Tests gemeldet. Einmal wiederholt (mit dem
+festen Speicherlimit) wird nur `infra`; stirbt ein pytest-xdist-Prozess auch im
+zweiten Lauf, gilt das als roter Test.
+
+**Uhr und Speicherbudget:** `timeout_min` misst den Lauf, nicht das Warten. Kann
+ein Container auf ein gemeinsames Speicherbudget warten müssen, gibt der Befehl
+direkt vor seinem Start die Zeile `AT_WAITING` aus und der Container als Erstes
+`AT_STARTED` (beliebig oft). Dazwischen steht die Uhr; alle Wartezeiten zusammen
+dürfen `admit_min` dauern (Standard 20; im Vollmodus mindestens
+`timeout_full_min`, dort begrenzt `AT_FULL_ADMIT_TIMEOUT` jeden Container). Ohne
+diese Zeilen läuft die Uhr ab dem Start des Befehls.
+
+**Schlange:** Es läuft immer nur eine Suite. Tasks kommen vor dem täglichen Lauf,
+sonst gilt die Reihenfolge; wer 45 min gewartet hat, ist als Nächster dran. Der
+Task-Chat zeigt, worauf ein Lauf wartet.
+
+**Nachtlauf in zwei Phasen:** Zuerst laufen die normalen Suiten aller Repos durch
+die Schlange, danach die langsamen Tests der Suiten mit `timeout_full_min`, eine
+nach der anderen, aber **neben** der Schlange: Tasks testen währenddessen weiter,
+der Speicher wird je Container über das gemeinsame Budget zugeteilt. Phase 2
+beginnt höchstens 3 Stunden nach `hour` (sonst entfällt sie, mit Meldung), darf
+aber länger dauern. Der Befehl bekommt dafür `AT_FULL=1 AT_FULL_ONLY=1`, das
+Zeitlimit `timeout_full_min` und `AT_FULL_ADMIT_TIMEOUT=900` (Sekunden, die ein
+Container auf Speicher warten darf). Er gibt
+`… default run rc=0 (skipped, AT_FULL_ONLY) …` aus und danach je Datei eine Zeile
 `AT_FULL_RESULT <schlüssel> <datei> <marker> rc=<n> dur=<s> … [error=<grund>]`.
-Eine rote Datei oder gar keine Zeile macht die Suite rot. Ergebnisse je Datei
-stehen in `<control>/suites/live.json` unter `full`. Beim Zeitlimit bekommt der
-Befehl TERM und 30 s zum Aufräumen seiner Container, dann KILL. Solange der
-Vollmodus läuft, warten die Test-Läufe der Tasks (nie zwei Suiten zugleich).
+Kennt er `AT_FULL_ONLY` nicht, läuft die normale Suite davor noch einmal
+(`… default run rc=<n> …`); das kostet nur Zeit. Eine rote Datei oder gar keine
+Zeile macht die Suite rot. Beim Zeitlimit bekommt der Befehl TERM und 30 s zum
+Aufräumen seiner Container, dann KILL. Tasks, „Übernehmen“, der Knopf „Tests
+jetzt“ und ein tagsüber nachgeholter Lauf bleiben schnell.
+
+**Zustand des täglichen Laufs** (`<control>/suites/live.json`): nach jedem Repo
+gespeichert. Nach einem Neustart geht es mit den übrigen Repos weiter (gleicher
+Commit = Ergebnis bleibt), höchstens zwei Anläufe pro Nacht, dann eine Meldung.
+Je Repo stehen dort `ok`, `default_ok` (nur Phase 1), `kind`, alle roten Tests,
+`full` und `at`. Hatte der Live-Ordner uncommittete Änderungen (`dirty`) oder
+wechselte sein Commit während des Laufs (`moved`), steht das in der Meldung und
+kein Task übernimmt das Ergebnis als Ausgangsstand. Ein fehlender Ordner ist rot.
+Kommt die Meldung nicht an, wird sie später noch einmal geschickt.
+
+**Verlauf:** `<control>/suites/history.jsonl` bekommt je Suite-Lauf eine Zeile
+(Anlass, Task, Repo, Commit, Art, Dauer, Wartezeiten, Zahlen, rote Tests; keine
+Ausgaben), höchstens etwa 2 MB.
+
+**Änderungen an `test_suites`** gelten ohne Neustart des Workers, wenn die Datei
+lesbar ist und noch alle bisherigen Suiten enthält (sonst bleibt der alte Stand,
+mit Hinweis im Log). Eine Suite entfernen oder `test_suites_live` ändern:
+Worker neu starten.
 
 Befehle laufen im Worker mit `bash -c`; über den Docker-Proxy brauchen
 Container ein `--memory`, Namen mit `{name}` (beginnt mit `task-`). Repo nur
 lesend einhängen (`:ro`) und Caches abschalten (`-p no:cacheprovider`,
-`PYTHONDONTWRITEBYTECODE=1`), damit der Lauf nichts im Repo hinterlässt.
+`PYTHONDONTWRITEBYTECODE=1`), damit der Lauf nichts im Repo hinterlässt. Mit
+`-e COLUMNS=250` schreibt pytest den Fehlertext vollständig hinter jede rote
+Test-Id (sonst kürzt es auf 80 Zeichen); der Worker übernimmt ihn in den Bericht.
 
 **Neuer Code braucht Tests** (Ende der letzten Umsetzungs-Stufe, je geändertem
 Repo mit Suite): Code geändert, aber keine Testdatei → `fail` mit

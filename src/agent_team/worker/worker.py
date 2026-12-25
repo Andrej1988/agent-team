@@ -39,7 +39,7 @@ from .. import budget, complexity, git_identity, guard, mcp_guard, triggers
 from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
-from . import docker_gc, evidence, monitor_control, pipeline, scouts, suites, test_gate, workspace
+from . import docker_gc, evidence, live_run, monitor_control, pipeline, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
 
 from claude_agent_sdk import (
@@ -328,6 +328,16 @@ WS = workspace.layout(monitor_control.CONTROL_DIR)
 SUITES = suites.load(TEAM, TEAM_DIR)
 if monitor_control.CONTROL_DIR:
     suites.MEMORY_FILE = monitor_control.CONTROL_DIR / "suites" / "memory.json"
+    suites.HISTORY_FILE = monitor_control.CONTROL_DIR / "suites" / "history.jsonl"
+
+
+def _suites() -> dict[str, suites.Suite]:
+    """``SUITES`` as team.yaml has them now (a changed limit needs no restart)."""
+    global SUITES
+    SUITES = suites.reload(SUITES, TEAM_DIR)
+    return SUITES
+
+
 LIVE_SUITES = suites.live_config(TEAM)
 # Docker cleanup after finished tasks (docker_gc.py); reports go to this channel.
 GC = docker_gc.config(TEAM, LIVE_SUITES["channel"] or next(
@@ -1337,7 +1347,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         if role.kind == pipeline.KIND_IMPLEMENT and SUITES:
             await _safe_append(tid, kind, _event("text", text="🧪 Prüfe den Ausgangsstand (Test-Suiten) …"))
             live = suites.load_live_state(monitor_control.CONTROL_DIR)
-            action, text = await asyncio.to_thread(test_gate.baseline, WS, tid, task, SUITES, answer, env, live)
+            action, text = await asyncio.to_thread(_baseline, tid, kind, task, answer, env, live)
             if action != "go":
                 await _safe_append(tid, kind, _event("text", text="🧪 Ausgangsstand rot — Rückfrage an dich."
                                                      if action == "ask" else "🧪 Angehalten (Ausgangsstand rot)."))
@@ -1527,6 +1537,17 @@ def _last_implement(tid: int, seq: int) -> bool:
         return True
 
 
+def _queue_note(tid: int, kind: str):
+    """Tells the stage's chat what its test run waits for."""
+    return lambda ahead: tasks_api.append_event(
+        tid, kind, _event("text", text=f"🧪 Wartet auf den Test-Lauf von {ahead} …"))
+
+
+def _baseline(tid: int, kind: str, task: dict, answer: str, env: dict, live: dict) -> tuple[str, str]:
+    with suites.caller("baseline", tid, on_wait=_queue_note(tid, kind)):
+        return test_gate.baseline(WS, tid, task, _suites(), answer, env, live)
+
+
 def _stage_suites(tid: int, seq: int, kind: str, role, stage: dict, env: dict) -> dict:
     """End of the last implement stage: commit, run the suites of the changed repos
     (evidence for the backend's gate, ``tasks/db.complete_stage``)."""
@@ -1534,7 +1555,8 @@ def _stage_suites(tid: int, seq: int, kind: str, role, stage: dict, env: dict) -
     try:
         workspace.commit(WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), env)
         tasks_api.append_event(tid, kind, _event("text", text="🧪 Test-Suiten der geänderten Repos laufen …"))
-        ev = test_gate.end_gate(WS, tid, SUITES, env, diff_min=COVERAGE_DIFF_MIN)
+        with suites.caller("end", tid, on_wait=_queue_note(tid, kind)):
+            ev = test_gate.end_gate(WS, tid, _suites(), env, diff_min=COVERAGE_DIFF_MIN)
     except Exception as e:  # noqa: BLE001 — a gate that cannot run must not pass
         log.exception("[task %s] %s: test suites failed to run", tid, kind)
         ev = {"ok": False, "repos": {"(worker)": {"ok": False, "summary": f"Suiten nicht ausführbar: {e}"}},
@@ -1554,7 +1576,7 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
     check = None
     if SUITES:
         check = test_gate.apply_check(
-            WS, tid, SUITES, identity,
+            WS, tid, _suites(), identity,
             on_run=lambda repos: _notify_task(tid, "🧪 Tests vor dem Übernehmen",
                                               f"Ganze Suiten nach dem Rebase: {repos} …"))
     # What the branch changes, read before the live branch moves: the ✅ card
@@ -1565,14 +1587,18 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         deploy = test_gate.deploy_repos(WS, tid)
     except Exception:  # noqa: BLE001 — unknown: the card keeps offering the deploy
         log.exception("[task %s] changed files not readable", tid)
+    caller = suites.caller("apply", tid, on_wait=lambda ahead: _notify_task(
+        tid, "🧪 Test-Lauf wartet", f"Vorher läuft noch: {ahead}"))
     if workspace.APPLY_MODE == "pr":
         task = tasks_api.get_task(tid) or {}
         title = f"{task.get('title') or f'Task #{tid}'}"
         body = (f"{(task.get('details') or '').strip()[:4000]}\n\n"
                 f"_Entwurf von agent-team (Task #{tid}), Branch `{workspace.branch(tid)}`._").strip()
-        out = workspace.publish_pr(WS, tid, title, body, identity, check=check)
+        with caller:
+            out = workspace.publish_pr(WS, tid, title, body, identity, check=check)
     else:
-        out = workspace.apply(WS, tid, identity, check=check)
+        with caller:
+            out = workspace.apply(WS, tid, identity, check=check)
     extra = {"applied": out, "applied_at": _now_iso()} if out else None
     if extra and deploy is not None:
         extra["deploy_repos"] = deploy
@@ -1862,49 +1888,24 @@ def _docker_gc_tick() -> None:
     threading.Thread(target=_gc_job, args=(tids, collect, daily), daemon=True, name="docker-gc").start()
 
 
-_live_suites_running = False
+def _live_root() -> Path:
+    return WS.main_root if WS is not None else Path(os.environ.get("WORKER_HOST_ROOT") or CWD)
 
 
-def _run_live_suites(before: dict, full: bool = False) -> None:
-    """Daily: the whole suites on the live checkout; red goes to the channel."""
-    global _live_suites_running
-    control = monitor_control.CONTROL_DIR
-    try:
-        root = WS.main_root if WS is not None else Path(os.environ.get("WORKER_HOST_ROOT") or CWD)
-        paths = {r: (root if r == "." else root / r) for r in SUITES}
-        paths = {r: p for r, p in paths.items() if p.is_dir()}
-        results = suites.run_many(SUITES, paths, "live", coverage=True, full=full)
-        suites.save_live_state(control, {
-            "day": time.strftime("%Y-%m-%d"), "at": _now_iso(),
-            "repos": {r.repo: {k: v for k, v in r.to_dict().items() if k not in ("tail", "coverage")}
-                      for r in results}})
-        suites.save_coverage(control, results, test_gate.is_test)
-        msg = suites.live_message(results, before)
-        if msg and LIVE_SUITES["channel"]:
-            scouts._notify(_api_url, LIVE_SUITES["channel"], msg[0], msg[1][:3500], "test-suites", msg[2])
-        elif msg:
-            log.warning("live test suites red, but test_suites_live.channel is not set: %s", msg[0])
-    except Exception:  # noqa: BLE001
-        log.exception("live test suites failed")
-    finally:
-        _live_suites_running = False
+def _live_notify(title: str, text: str, level: str) -> None:
+    scouts._notify(_api_url, LIVE_SUITES["channel"], title, text[:3500], "test-suites", level)
+
+
+LIVE = live_run.LiveRun(
+    monitor_control.CONTROL_DIR, _live_root, lambda: _suites(), LIVE_SUITES["hour"], LIVE_SUITES["channel"],
+    _live_notify, lambda: draining(), test_gate.is_test) if monitor_control.CONTROL_DIR else None
 
 
 def _live_suites_tick(bg: set) -> None:
-    global _live_suites_running
-    if not SUITES or _live_suites_running:
-        return
-    control = monitor_control.CONTROL_DIR
-    trigger = control / "suites" / "live.run"
-    before = suites.load_live_state(control)
-    manual = trigger.exists()
-    if not manual and not suites.live_due(before, LIVE_SUITES["hour"]):
-        return
-    trigger.unlink(missing_ok=True)
-    _live_suites_running = True
-    log.info("live test suites: %s", ", ".join(sorted(SUITES)))
-    bg.add(asyncio.create_task(asyncio.to_thread(_run_live_suites, before,
-                                                 suites.live_full(LIVE_SUITES["hour"], manual))))
+    """Daily: the whole suites on the live checkout; red goes to the channel (live_run.py)."""
+    job = LIVE.tick() if LIVE is not None else None
+    if job is not None:
+        bg.add(asyncio.create_task(asyncio.to_thread(job)))
 
 
 # ---- Concurrency state (module-global, accessed only from poll_loop) ------
@@ -2329,7 +2330,10 @@ async def poll_loop() -> None:
                 log.exception("workspace tick failed")
             _docker_gc_tick()
         if api_was_up:
-            _live_suites_tick(bg)
+            try:
+                _live_suites_tick(bg)
+            except Exception:  # noqa: BLE001
+                log.exception("live suites tick failed")
         if TEAM.get("scouts") and api_was_up:
             scouts.tick(TEAM, TEAM_DIR, monitor_control.CONTROL_DIR, PROJECT_LABEL, CWD,
                         os.environ.get("TASKS_API_URL", ""), bg, triggers.WORKER_DIR)
