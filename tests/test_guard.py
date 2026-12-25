@@ -6,12 +6,15 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from agent_team import guard, local
 
 pytestmark = pytest.mark.generic
+
+SRC = Path(__file__).resolve().parents[1] / "src"   # absolute: the suite may run from any folder
 
 SPEC = {"paths": ["/Volumes/deploy"], "profiles": ["deploy", "prod"],
         "patterns": [r"\bmvn\w*\b.*\sdeploy(\s|$)"]}
@@ -215,7 +218,7 @@ def test_sdk_hook_denies_unlimited_docker_run(monkeypatch):
 
 
 def test_cli_hook_denies_unlimited_docker_run(monkeypatch):
-    env = {"AT_DOCKER_LIMITS": '{"max_memory": "16g"}', "PYTHONPATH": "src"}
+    env = {"AT_DOCKER_LIMITS": '{"max_memory": "16g"}', "PYTHONPATH": str(SRC)}
     d = json.dumps({"tool_name": "Bash", "tool_input": {"command": "docker run img"}})
     import os
     r = subprocess.run([sys.executable, "-m", "agent_team.guard"], input=d, capture_output=True,
