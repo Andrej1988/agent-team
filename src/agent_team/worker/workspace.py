@@ -43,6 +43,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -62,6 +64,10 @@ _REAL_VALUE_MIN = 8   # shorter values of a real .env ("1", "true", a port) say 
 
 class GitError(RuntimeError):
     pass
+
+
+class GitTimeout(GitError):
+    """git was cut off: what it had done by then is unknown."""
 
 
 @dataclass(frozen=True)
@@ -97,16 +103,22 @@ def branch(task_id: int) -> str:
 def _git(cwd: Path, *args: str, env: Optional[dict] = None, check: bool = True) -> str:
     # errors="replace": a patch may carry bytes that are not UTF-8 (a PDF git
     # takes for text) — that must not fail the call.
-    r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
-                       encoding="utf-8", errors="replace",
-                       env={**os.environ, "GIT_EDITOR": "true", **(env or {})}, timeout=300)
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           env={**os.environ, "GIT_EDITOR": "true", **(env or {})}, timeout=300)
+    except subprocess.TimeoutExpired as e:
+        raise GitTimeout(f"git {' '.join(args)} ({cwd}): nach {e.timeout:.0f} s abgebrochen") from None
     if check and r.returncode != 0:
         raise GitError(f"git {' '.join(args)} ({cwd}): {(r.stderr or r.stdout).strip()[:1500]}")
     return r.stdout
 
 
 def _ok(cwd: Path, *args: str) -> bool:
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, timeout=120).returncode == 0
+    try:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, timeout=120).returncode == 0
+    except subprocess.TimeoutExpired as e:
+        raise GitTimeout(f"git {' '.join(args)} ({cwd}): nach {e.timeout:.0f} s abgebrochen") from None
 
 
 def _is_repo(p: Path) -> bool:
@@ -127,6 +139,8 @@ def _main_repo(lay: Layout, name: str) -> Path:
 
 
 def live_branch(repo: Path) -> str:
+    if not repo.is_dir():      # e.g. a second worktree a stage added under another name
+        raise GitError(f"{repo.name}: im Live-Ordner gibt es kein Repo dieses Namens")
     b = _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).strip()
     if not b:
         raise GitError(f"{repo}: live checkout is not on a branch (detached HEAD)")
@@ -398,23 +412,65 @@ def diff(lay: Layout, task_id: int) -> str:
     return out if len(out) <= MAX_DIFF_CHARS else out[:MAX_DIFF_CHARS] + "\n…(gekürzt)…\n"
 
 
+# The state file has several writers in this process (a stage, "Übernehmen",
+# the sweep) and a reader in the web app: one read-change-write at a time, and
+# never a half-written file.
+_STATE_LOCK = threading.RLock()
+# Written by the gates and "Übernehmen"; they survive ``write_state``.
+KEPT_KEYS = ("applied", "applied_at", "deploy_repos", "suites", "suites_baseline", "suites_evidence")
+
+
+def read_state(lay: Layout, task_id: int) -> dict:
+    p = lay.state_path(task_id)
+    try:
+        st = json.loads(p.read_text(encoding="utf-8")) if p else {}
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)       # mkstemp: 0600, but the web app reads it
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def update_state(lay: Layout, task_id: int, change: Callable[[dict], None]) -> dict:
+    """Read, let ``change`` edit it, write back, as one step."""
+    p = lay.state_path(task_id)
+    if p is None:
+        return {}
+    with _STATE_LOCK:
+        st = read_state(lay, task_id)
+        change(st)
+        _write_atomic(p, json.dumps(st, ensure_ascii=False))
+        return st
+
+
 def write_state(lay: Layout, task_id: int, extra: Optional[dict] = None) -> dict:
     st = state(lay, task_id)
     if extra:
         st.update(extra)
     path = lay.state_path(task_id)
     if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        old = {}
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-        for k in ("applied", "applied_at", "deploy_repos", "suites", "suites_baseline"):  # survive later writes
-            if k in old and k not in st:
-                st[k] = old[k]
-        path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
-        path.with_suffix(".diff").write_text(diff(lay, task_id), encoding="utf-8")
+        text = diff(lay, task_id)
+
+        def change(old: dict) -> None:
+            for k in KEPT_KEYS:
+                if k in old and k not in st:
+                    st[k] = old[k]
+            old.clear()
+            old.update(st)
+        with _STATE_LOCK:
+            update_state(lay, task_id, change)
+            _write_atomic(path.with_suffix(".diff"), text)
     return st
 
 
@@ -467,8 +523,11 @@ def _onto(p: Path, base: str, env: Optional[dict] = None) -> None:
 def conflicted_files(p: Path, base: str) -> list[str]:
     """Files that conflict between ``base`` and the branch checked out in
     ``p`` (``git merge-tree``, nothing is written to the worktree)."""
-    r = subprocess.run(["git", "-C", str(p), "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                        base, "HEAD"], capture_output=True, text=True, timeout=120)
+    try:
+        r = subprocess.run(["git", "-C", str(p), "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                            base, "HEAD"], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return []
     if r.returncode == 0:
         return []
     return [ln.strip() for ln in r.stdout.splitlines()[1:] if ln.strip()]
@@ -538,15 +597,23 @@ def apply(lay: Layout, task_id: int, env: Optional[dict] = None,
                            "bitte noch einmal versuchen.")
     out = []
     for name, main, base, _ in todo:
-        notes = _set_notes_aside(main)
+        done = f" — bereits übernommen: {', '.join(out)}" if out else ""
         try:
-            _git(main, "merge", "--ff-only", "--quiet", b, env=env)
+            notes = _set_notes_aside(main)
+            try:
+                _git(main, "merge", "--ff-only", "--quiet", b, env=env)
+            finally:
+                _put_notes_back(main, notes)
+            head = _git(main, "rev-parse", "--short", "HEAD", check=False).strip()
+        except GitTimeout as e:
+            raise GitTimeout(f"{name or '.'}: Übernehmen nach {base} abgebrochen, Stand dieses Repos unklar — "
+                             f"{e}{done}") from None
         except GitError as e:
-            raise GitError(f"{name or '.'}: Übernehmen nach {base} abgelehnt (lokale Änderungen im Live-Ordner?) — {e}"
-                           + (f" — bereits übernommen: {', '.join(out)}" if out else "")) from None
-        finally:
-            _put_notes_back(main, notes)
-        head = _git(main, "rev-parse", "--short", "HEAD").strip()
+            raise GitError(f"{name or '.'}: Übernehmen nach {base} abgelehnt (lokale Änderungen im Live-Ordner?) — "
+                           f"{e}{done}") from None
+        except OSError as e:
+            raise GitTimeout(f"{name or '.'}: Fehler beim Übernehmen nach {base}, Stand dieses Repos unklar — "
+                             f"{e}{done}") from e
         out.append(f"{name or '.'} → {base} {head}")
     return out
 
