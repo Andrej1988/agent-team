@@ -295,6 +295,31 @@ def test_manual_trigger_runs_despite_schedule_and_pacer(tmp_path, monkeypatch):
     assert started == ["po"]  # a manual pause holds even a manual run
 
 
+def test_a_run_is_marked_running_until_it_ends(tmp_path, monkeypatch):
+    """The app shows "Lead läuft …" from the worker's state file, also after
+    the user switched chats; a mark left by a stopped worker is cleared."""
+    import asyncio
+    scouts._running.clear()
+    seen = []
+
+    async def fake_run(s, *a):
+        seen.append(scouts.load_state(tmp_path, s["id"]).get("running_since"))
+    monkeypatch.setattr(scouts, "run_scout", fake_run)
+    monkeypatch.setattr(scouts, "_budget_ok", lambda base: (True, ""))
+    team = {"scouts": [{"id": "po", "every_hours": 24}]}
+
+    async def go():
+        bg = set()
+        scouts.tick(team, tmp_path, tmp_path, "x", str(tmp_path), "http://api", bg)
+        await asyncio.gather(*bg)
+    asyncio.run(go())
+    assert seen and seen[0] and "running_since" not in scouts.load_state(tmp_path, "po")
+    now = __import__("time").time()
+    scouts.save_state(tmp_path, "po", {"last_run": now, "running_since": now - 60})   # worker died mid-run
+    asyncio.run(go())                                                                   # not due: no run
+    assert "running_since" not in scouts.load_state(tmp_path, "po") and len(seen) == 1
+
+
 def test_lead_parse_close_flag():
     from agent_team.worker import lead  # noqa: E402
     out = lead.parse_lead('# Lead\n```json\n{"park": [{"id": 4, "reason": "alt", "close": true}, {"id": 5, "reason": "später"}]}\n```')

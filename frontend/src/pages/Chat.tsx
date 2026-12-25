@@ -683,18 +683,38 @@ export default function Chat() {
     setSearch({}, { replace: true })
     setTimeout(() => inputRef.current?.focus(), 0)
   }, [search, setSearch])
-  const [leadRequested, setLeadRequested] = useState(false)
-  useEffect(() => { setLeadRequested(false) }, [channel])
-  // The lead's summary ("Lead: n zur Freigabe …", source lead:<id>) ends the wait.
-  const leadSummaries = useMemo(() => events.filter((e) => e.type === 'alert' && (e.source ?? '').startsWith('lead:')).length, [events])
-  useEffect(() => { setLeadRequested(false) }, [leadSummaries])
+  // Scheduled runs (lead, duties) as the server sees them: asked for (the
+  // worker has not picked the tap up yet) or running. Fetched, not kept in the
+  // page, so switching chats and coming back still shows a running lead.
+  const [runs, setRuns] = useState<Record<string, 'requested' | 'running'>>({})
+  const [leadId, setLeadId] = useState<string | null>(null)
+  const loadRuns = useCallback(async () => {
+    if (!info?.project) return
+    try {
+      const list = await api.chat.scouts(info.project)
+      setLeadId(list.find((x) => x.lead)?.id ?? null)
+      const next: Record<string, 'requested' | 'running'> = {}
+      for (const x of list) if (x.running) next[x.id] = 'running'; else if (x.requested) next[x.id] = 'requested'
+      setRuns(next)
+    } catch { /* keep the last state */ }
+  }, [info?.project])
+  useEffect(() => { setRuns({}); setLeadId(null) }, [channel])
+  // A report of the run (lead:<id>, scout:<id>, report:<id>) ends it: look again.
+  const runReports = useMemo(() => events.filter((e) => e.type === 'alert' && /^(lead|scout|report):/.test(e.source ?? '')).length, [events])
+  useEffect(() => { loadRuns() }, [loadRuns, runReports])
+  const anyRun = Object.keys(runs).length > 0
+  useEffect(() => {
+    const iv = window.setInterval(() => { if (!document.hidden) loadRuns() }, anyRun ? 5000 : 30000)
+    return () => window.clearInterval(iv)
+  }, [loadRuns, anyRun])
+  const leadRun = leadId ? runs[leadId] : undefined
   const runLead = async () => {
     if (!info?.project) return
     try {
       const lead = (await api.chat.scouts(info.project)).find((x) => x.lead)
       if (!lead) { setError('Für dieses Projekt ist kein Lead-Lauf eingerichtet.'); return }
       await api.chat.runScout(info.project, lead.id)
-      setLeadRequested(true)
+      setRuns((r) => ({ ...r, [lead.id]: r[lead.id] ?? 'requested' }))
     } catch (e) { setError(String(e)) }
   }
   // Role chats (channel id = <project>-<role>, User 2026-11-01): one button per
@@ -703,10 +723,8 @@ export default function Chat() {
   // report in the lead chat) or belongs to this chat's role. The lead chat also
   // offers duties of the lead's role (e.g. a product owner's review).
   const [duties, setDuties] = useState<string[]>([])
-  const [requested, setRequested] = useState<Record<string, boolean>>({})
   useEffect(() => {
     setDuties([])
-    setRequested({})
     if (!info?.project || info.task_id != null || !info.id.startsWith(`${info.project}-`)) return
     const suffix = info.id.slice(info.project.length + 1)
     api.chat.scouts(info.project).then((list) => {
@@ -715,15 +733,11 @@ export default function Chat() {
         || (!x.report && (x.role === suffix || x.id === suffix || (info.lead && x.role === leadRole))))).map((x) => x.id))
     }, () => {})
   }, [info?.id, info?.project, info?.lead, info?.task_id])
-  // A duty's next report (source scout:<id>) ends its wait.
-  const dutyReports = useMemo(() => events.filter((e) => e.type === 'alert' && /^(scout|report):/.test(e.source ?? ''))
-    .map((e) => (e.source ?? '').replace(/^(scout|report):/, '')).join(','), [events])
-  useEffect(() => { setRequested({}) }, [dutyReports])
   const runDuty = async (sid: string) => {
     if (!info?.project) return
     try {
       await api.chat.runScout(info.project, sid)
-      setRequested((r) => ({ ...r, [sid]: true }))
+      setRuns((r) => ({ ...r, [sid]: r[sid] ?? 'requested' }))
     } catch (e) { setError(String(e)) }
   }
   const toggleArchive = async (on: boolean) => {
@@ -1091,15 +1105,17 @@ export default function Chat() {
           )}
           {info?.lead && info.task_id == null && (
             // Run the lead now instead of waiting for the daily run.
-            <button onClick={runLead} disabled={leadRequested}
+            <button onClick={runLead} disabled={!!leadRun}
               className="flex items-center gap-1 rounded border border-sky-700 px-2 py-1 text-xs text-sky-200 hover:text-white disabled:opacity-60">
-              <RotateCcw size={12} /> {leadRequested ? 'Lead läuft gleich …' : 'Lead jetzt'}
+              {leadRun === 'running' ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
+              {leadRun === 'running' ? 'Lead läuft …' : leadRun ? 'Lead läuft gleich …' : 'Lead jetzt'}
             </button>
           )}
           {duties.map((sid) => (
-            <button key={sid} onClick={() => runDuty(sid)} disabled={!!requested[sid]} title={`Pflicht „${sid}“ jetzt laufen lassen`}
+            <button key={sid} onClick={() => runDuty(sid)} disabled={!!runs[sid]} title={`Pflicht „${sid}“ jetzt laufen lassen`}
               className="flex items-center gap-1 whitespace-nowrap rounded border border-sky-700 px-2 py-1 text-xs text-sky-200 hover:text-white disabled:opacity-60">
-              <RotateCcw size={12} /> {requested[sid] ? `${DUTY_LABEL[sid] ?? sid} läuft gleich …` : `${DUTY_LABEL[sid] ?? sid} jetzt`}
+              {runs[sid] === 'running' ? <Loader2 size={12} className="animate-spin" /> : <RotateCcw size={12} />}
+              {runs[sid] === 'running' ? `${DUTY_LABEL[sid] ?? sid} läuft …` : runs[sid] ? `${DUTY_LABEL[sid] ?? sid} läuft gleich …` : `${DUTY_LABEL[sid] ?? sid} jetzt`}
             </button>
           ))}
           {info?.browser && (
@@ -1179,6 +1195,18 @@ export default function Chat() {
           )
         })}
         {busy && <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400"><Loader2 size={13} className="animate-spin" /> arbeitet …</div>}
+        {(() => {
+          // The chat's own scheduled runs (lead in the lead chat, duties in role chats) while they run.
+          const mine = Object.entries(runs).filter(([sid, st]) => st === 'running'
+            && ((sid === leadId && info?.lead && info.task_id == null) || duties.includes(sid)))
+          if (!mine.length) return null
+          return (
+            <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
+              <Loader2 size={13} className="animate-spin" />
+              {mine.map(([sid]) => (sid === leadId ? 'Lead-Auswertung' : (DUTY_LABEL[sid] ?? sid))).join(', ')} läuft …
+            </div>
+          )
+        })()}
         {!busy && bgRunning > 0 && (
           <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
             <Loader2 size={13} className="animate-spin" /> arbeitet im Hintergrund ({bgRunning === 1 ? '1 Aufgabe' : `${bgRunning} Aufgaben`}) …

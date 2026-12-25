@@ -86,6 +86,15 @@ def test_scout_run_goes_to_the_trigger_folder(api, demo_project, tmp_path, monke
     assert agent.post("/p/demo/api/scouts/nope/run/taken", json={"stamp": f.read_text()}).status_code == 404
     assert agent.post("/p/demo/api/scouts/lead/run/taken", json={"stamp": f.read_text()}).json() == {"taken": True}
     assert not f.exists() and requested() is False
+    # the worker marks the run while it runs; an old mark is a dead worker's
+    import json as _json
+    import time as _time
+    state = demo_project.control_dir / "scouts" / "lead.json"
+    running = lambda: {s["id"]: s["running"] for s in user.get("/p/demo/api/scouts").json()}["lead"]  # noqa: E731
+    state.write_text(_json.dumps({"running_since": _time.time() - 30}))
+    assert running() is True
+    state.write_text(_json.dumps({"running_since": _time.time() - 5 * 3600}))
+    assert running() is False
 
 
 def test_a_newer_click_survives_the_report_of_the_older_one(tmp_path, monkeypatch):
