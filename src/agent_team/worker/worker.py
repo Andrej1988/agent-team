@@ -2131,9 +2131,15 @@ def _can_acquire_execute(task: dict, isolated: bool = False) -> bool:
     return True
 
 
+def _start_readonly(task: dict, slots: set[int], run) -> asyncio.Task:
+    """Start a refine or plan run. Its slot is taken here, not in the
+    coroutine: the next candidate of the same poll pass has to see it."""
+    slots.add(task["id"])
+    return asyncio.create_task(run(task))
+
+
 async def _run_refine_slot(task: dict) -> None:
     tid = task["id"]
-    _in_flight_refines.add(tid)
     try:
         await refine_one(task)
     except Exception:
@@ -2144,7 +2150,6 @@ async def _run_refine_slot(task: dict) -> None:
 
 async def _run_plan_slot(task: dict) -> None:
     tid = task["id"]
-    _in_flight_plans.add(tid)
     try:
         await plan_one(task)
     except Exception:
@@ -2372,6 +2377,21 @@ def draining() -> bool:
         return False
 
 
+_tick_errors: dict[str, str] = {}      # job -> its last error
+
+
+def _guarded(name: str, fn, *args) -> None:
+    """Run one periodic job of the poll loop; an error in it is logged (once,
+    until it changes or goes away) and never ends the loop."""
+    try:
+        fn(*args)
+        _tick_errors.pop(name, None)
+    except Exception as e:  # noqa: BLE001
+        if _tick_errors.get(name) != repr(e):
+            _tick_errors[name] = repr(e)
+            log.exception("%s tick failed", name)
+
+
 async def poll_loop() -> None:
     """Main loop. Spawns refines, orchestrator runs and pipeline stages
     (implement stages gated per sub-repo) as background tasks."""
@@ -2439,21 +2459,17 @@ async def poll_loop() -> None:
                 await _auto_retry(loop.time())
             except Exception as e:  # noqa: BLE001 — never let this take the loop down
                 log.warning("auto-retry check failed: %r", e)
-        monitor_control.tick()
+        _guarded("monitor control", monitor_control.tick)
         if api_was_up:
             try:
                 await asyncio.to_thread(_workspace_tick)
             except Exception:  # noqa: BLE001
                 log.exception("workspace tick failed")
-            _docker_gc_tick()
-        if api_was_up:
-            try:
-                _live_suites_tick(bg)
-            except Exception:  # noqa: BLE001
-                log.exception("live suites tick failed")
+            _guarded("docker gc", _docker_gc_tick)
+            _guarded("live suites", _live_suites_tick, bg)
         if TEAM.get("scouts") and api_was_up:
-            scouts.tick(TEAM, TEAM_DIR, monitor_control.CONTROL_DIR, PROJECT_LABEL, CWD,
-                        os.environ.get("TASKS_API_URL", ""), bg, triggers.WORKER_DIR)
+            _guarded("scouts", scouts.tick, TEAM, TEAM_DIR, monitor_control.CONTROL_DIR, PROJECT_LABEL, CWD,
+                     os.environ.get("TASKS_API_URL", ""), bg, triggers.WORKER_DIR)
 
         try:
             refining = await asyncio.to_thread(tasks_api.list_tasks, "refining")
@@ -2497,7 +2513,7 @@ async def poll_loop() -> None:
         for task in plan_cands:
             if _readonly_slots_used() >= MAX_PARALLEL_REFINES:
                 break
-            bg.add(asyncio.create_task(_run_plan_slot(task)))
+            bg.add(_start_readonly(task, _in_flight_plans, _run_plan_slot))
 
         # --- Pipeline: the one running stage per task
         stage_cands = []
@@ -2544,8 +2560,7 @@ async def poll_loop() -> None:
         for task in refine_cands:
             if _readonly_slots_used() >= MAX_PARALLEL_REFINES:
                 break
-            bt = asyncio.create_task(_run_refine_slot(task))
-            bg.add(bt)
+            bg.add(_start_readonly(task, _in_flight_refines, _run_refine_slot))
 
         try:
             await asyncio.wait_for(stop.wait(), timeout=POLL_INTERVAL_S)

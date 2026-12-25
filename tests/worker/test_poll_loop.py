@@ -16,6 +16,7 @@ from agent_team.worker import monitor_control, pipeline, scouts, worker  # noqa:
 IMPL, RELEASE, READ = "implementation-engineer", "integration-ops", "quant"
 SLOTS = ("_in_flight_refines", "_execute_slots", "_in_flight_plans", "_in_flight_advise",
          "_in_flight_stage_tasks", "_release_slots", "_release_wait_noted")
+CONTROL_TICK = monitor_control.tick
 TICKS = ("retry", "control", "workspace", "gc", "live")
 
 
@@ -278,12 +279,44 @@ def test_an_agent_that_breaks_frees_its_slot_and_the_loop_goes_on(world, monkeyp
     assert not worker._execute_slots and not worker._in_flight_stage_tasks
 
 
-@pytest.mark.parametrize("job", ["retry", "workspace"])
+@pytest.mark.parametrize("job", ["retry", "control", "workspace", "gc", "live", "scouts"])
 def test_a_periodic_job_that_breaks_does_not_stop_the_loop(world, monkeypatch, job):
+    monkeypatch.setitem(worker.TEAM, "scouts", [{"id": "demo"}])
     world.crash.add(job)
     world.stage(1, IMPL)
     run(world, monkeypatch, 4)
     assert world.ids() == [1] and world.ticks[job] >= 4
+    assert all(world.ticks[t] >= 4 for t in TICKS)              # the other jobs go on too
+
+
+def test_an_error_that_stays_is_logged_once(monkeypatch, caplog):
+    monkeypatch.setattr(worker, "_tick_errors", {})
+    monkeypatch.setattr(worker.log, "propagate", True)
+    err = ["disk full"]
+
+    def job():
+        if err:
+            raise OSError(err[0])
+    for _ in range(3):
+        worker._guarded("demo", job)
+    assert caplog.text.count("demo tick failed") == 1
+    err[0] = "other"
+    worker._guarded("demo", job)
+    assert caplog.text.count("demo tick failed") == 2
+    err.clear()
+    worker._guarded("demo", job)
+    err.append("other")                                         # back after it was gone: said again
+    worker._guarded("demo", job)
+    assert caplog.text.count("demo tick failed") == 3
+
+
+def test_a_request_file_with_the_wrong_shape_does_not_stop_the_loop(world, monkeypatch, tmp_path):
+    """The real control tick: the file is written by the web app."""
+    monkeypatch.setattr(monitor_control, "tick", CONTROL_TICK)
+    (tmp_path / "cli-upgrade.request").write_text("[]")
+    world.stage(1, IMPL)
+    run(world, monkeypatch, 3)
+    assert world.ids() == [1]
 
 
 # ---- who may start ---------------------------------------------------------------------------
@@ -350,10 +383,6 @@ def test_read_only_stages_and_refines_share_the_cap(world, monkeypatch):
     assert world.ids() == [1, 2] and world.max_running == 2
 
 
-# _run_plan_slot / _run_refine_slot take their slot only once they run, so the
-# check in the same round does not see the ones before (stages are claimed
-# up front, _claim_stage_slot). Remove the mark with the fix in worker.py.
-@pytest.mark.xfail(strict=True, reason="known bug: N waiting plans or refines all start in one round")
 @pytest.mark.parametrize("status", ["planning", "refining"])
 def test_the_read_only_cap_holds_within_one_round(world, monkeypatch, status):
     world.tasks = [task(i, status) for i in range(1, 6)]
