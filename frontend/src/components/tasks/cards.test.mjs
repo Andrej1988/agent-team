@@ -104,3 +104,12 @@ test('cards from before buttons named their question or stage are over', () => {
   const waiting = { id: 516, status: 'plan_ready', mode: 'pipeline' }
   assert.match(cardOutdated({ task: waiting, actions: b('next:516:3', 'done:516', 'close:516') }, b('next:516', 'done:516', 'close:516')), /überholt/)
 })
+
+test('the card of a task the autopilot started keeps its stop button until the task ends', () => {
+  const card = b('stop:158', 'goto:158')
+  for (const status of ['planning', 'running', 'awaiting_input', 'plan_ready']) {
+    assert.equal(cardOutdated({ task: { ...stopped, status }, actions: [] }, card), null, status)
+  }
+  assert.match(cardOutdated({ task: stopped, actions: [] }, card), /gestoppt/)
+  assert.match(cardOutdated({ task: { ...stopped, status: 'done' }, actions: [] }, card), /erledigt/)
+})

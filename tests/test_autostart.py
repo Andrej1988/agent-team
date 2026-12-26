@@ -116,6 +116,29 @@ def test_only_new_ideas_nobody_put_away(on):
     assert "weggelegt" in refused(on, parked)                 # … but not start it
 
 
+@pytest.mark.parametrize("how", ["merge", "done", "close"])
+def test_put_away_another_way(on, how):
+    tid, other = idea(title="Alpha kaputt"), idea(title="Bravo fehlt")
+    r = on.user("POST", f"/p/demo/api/tasks/{tid}/{how}", {"into": other} if how == "merge" else None)
+    assert r.status_code == 200, r.text
+    on.client.post(f"/p/demo/api/tasks/{tid}/{'reopen' if how == 'done' else 'restore'}")
+    assert db.get_task(tid)["status"] in ("new", "refined")
+    assert "weggelegt" in refused(on, tid)
+    assert autoclose.status()["start"]["on"] is True
+
+
+def test_one_with_a_card_is_the_users(on):
+    tid = idea()
+    db.propose_task(tid, "n")
+    assert "schon als Karte" in refused(on, tid)
+
+
+@pytest.mark.parametrize("repos", [[], ["elsewhere"]])
+def test_unknown_repos_also_without_live_ones(on, monkeypatch, repos):
+    monkeypatch.setattr(autoclose, "_repo_refusals", lambda t: [])    # what a project without live repos gets
+    assert "Repos unbekannt" in refused(on, idea(repos=repos))
+
+
 def test_nothing_similar_under_way(on):
     other = idea(title="Kaffeepreis im Vergleich falsch")
     db.request_plan(other)
@@ -149,7 +172,7 @@ def test_without_the_record_nothing_starts(on):
     assert ask(on, tid).status_code == 200      # and does not count
 
 
-@pytest.mark.parametrize("what", ["switch", "task"])
+@pytest.mark.parametrize("what", ["switch", "task", "card"])
 def test_looks_again_after_the_record(on, monkeypatch, what):
     from agent_team.chat import web
     tid, posted = idea(), []
@@ -157,19 +180,32 @@ def test_looks_again_after_the_record(on, monkeypatch, what):
     async def forward(method, path, body=None):
         posted.append(body["title"])
         if len(posted) == 1:
-            autoclose.set_start(False) if what == "switch" else db.close_task(tid, "x")
+            {"switch": lambda: autoclose.set_start(False), "task": lambda: db.close_task(tid, "x"),
+             "card": lambda: db.propose_task(tid, "n")}[what]()   # the lead gave up waiting
         return {"seq": 1}
     monkeypatch.setattr(web, "_forward", forward)
     assert ask(on, tid).status_code == 409
     assert db.get_task(tid)["mode"] == "simple" and posted[1].startswith("Doch nicht gestartet")
 
 
-@pytest.mark.parametrize("how", ["stop", "close", "backlog", "delete"])
+def test_an_error_after_the_record_is_taken_back(on, monkeypatch):
+    tid = idea()
+
+    def broken(*a, **k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(db, "request_plan", broken)
+    with pytest.raises(RuntimeError):
+        ask(on, tid)
+    assert [c["title"].split(":")[0] for c, _ in on.cards] == ["Selbst gestartet", "Doch nicht gestartet"]
+    assert db.get_task(tid)["proposed_at"] is None and autoclose.status()["start"]["today"] == 0
+
+
+@pytest.mark.parametrize("how", ["stop", "close", "backlog", "delete", "done"])
 def test_ending_one_switches_it_off(on, how):
     tid = idea()
     ask(on, tid)
     if how != "stop":
-        sql("UPDATE tasks SET status='plan_ready' WHERE id=?", tid)
+        sql("UPDATE tasks SET status=? WHERE id=?", "blocked" if how == "done" else "plan_ready", tid)
     method, path = ("DELETE", "") if how == "delete" else ("POST", f"/{how}")
     r = on.user(method, f"/p/demo/api/tasks/{tid}{path}")
     assert r.status_code in (200, 204), r.text
@@ -193,6 +229,22 @@ def test_what_does_not_switch_it_off(on):
     assert autoclose.status()["start"]["on"] is True
 
 
+def test_satisfied_or_long_ended_is_no_reason(on):
+    good, gone, again = idea(title="Alpha kaputt"), idea(title="Bravo fehlt"), idea(title="Charlie leer")
+    for t in (good, gone):
+        assert ask(on, t).status_code == 200
+    sql("UPDATE tasks SET status='plan_ready' WHERE id=?", good)
+    on.user("POST", f"/p/demo/api/tasks/{good}/done")
+    sql("UPDATE tasks SET status='closed' WHERE id=?", gone)
+    on.user("DELETE", f"/p/demo/api/tasks/{gone}")
+    # started by it once, then reopened and started by the user: the user's
+    sql("UPDATE tasks SET self_started=1 WHERE id=?", again)
+    on.user("POST", f"/p/demo/api/tasks/{again}/plan", {})
+    assert db.get_task(again)["self_started"] == 0
+    on.user("POST", f"/p/demo/api/tasks/{again}/stop")
+    assert autoclose.status()["start"]["on"] is True
+
+
 def test_reopening_a_closed_task_switches_both_off(on):
     autoclose.record("closed", task=1)
     assert autoclose.reopened(1)
@@ -208,3 +260,27 @@ def test_never_builds_in_a_live_repo_without_a_click():
         {"autopilot": "full-bots", "repos": [repo], "self_started": own}, stage)
     assert allows(live, 0) and not allows(live, 1) and allows(plain, 1)
 
+
+@pytest.mark.parametrize("own, status", [(1, 403), (0, 200)])
+def test_no_agent_sets_a_live_stage_going_either(on, own, status):
+    tid = idea(repos=["demo-swing"])
+    db.request_plan(tid)
+    sql("UPDATE tasks SET status='plan_ready', self_started=? WHERE id=?", own, tid)
+    sql("INSERT INTO task_stages (task_id, seq, role, kind, goal, status, created_at, updated_at) "
+        "VALUES (?, 1, 'implementation-engineer', 'implement', 'x', 'pending', '', '')", tid)
+    url = f"/p/demo/api/tasks/{tid}/stages"
+    assert on.client.post(f"{url}/next", json={"seq": 1}).status_code == status
+    if own:
+        assert on.user("POST", f"{url}/next", {"seq": 1}).status_code == 200
+        sql("UPDATE tasks SET status='failed' WHERE id=?", tid)
+        sql("UPDATE task_stages SET status='failed' WHERE task_id=?", tid)
+        assert on.client.post(f"{url}/1/retry").status_code == 403
+        assert on.user("POST", f"{url}/1/retry").status_code == 200
+
+
+
+@pytest.mark.parametrize("text", ["Remove stale rows", "Purge old records", "Publish the package", "Privacy policy text",
+                                  "Terms of service", "Write to the production database", "Zahlung auslösen",
+                                  "Überweisung anstoßen"])
+def test_risky_words_in_english_and_german(on, text):
+    assert "betrifft" in refused(on, idea(title=text))

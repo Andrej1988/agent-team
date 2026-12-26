@@ -922,6 +922,7 @@ export default function Chat() {
       const st = /^(stop|resume|restore):(\d+)$/.exec(b.data)
       if (!service && st && info?.project) {
         await api.lead[st[1] as 'stop' | 'resume' | 'restore'](info.project, Number(st[2]))
+        setAutopilotTick((n) => n + 1)   // stopping one it started switches that off
         done = st[1] === 'stop' ? 'gestoppt' : st[1] === 'resume' ? 'wartet auf die nächste Stufe' : 'wieder offen'
       }
       const ms = /^morestages:(\d+)$/.exec(b.data)

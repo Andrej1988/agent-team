@@ -26,16 +26,16 @@ TOUCHES = {"money": "echtes Geld", "live_data": "Live-Daten", "delete": "Lösche
 # and the answer. Rather too wide ("nichts löschen" is caught too): a case
 # left to the user costs nothing.
 _WORDS = (
-    ("Löschen", r"l(ö|oe)sch|\bdelete|\bdrop\b|truncat|verwerf|wegwerf|entfern|\bleeren\b|bereinig|aufr(ä|ae)um"),
-    ("echtes Geld", r"echt(e[nmrs]?)?[ -]?geld|real.?money|\blive[ -]?(strateg|konto|depot|handel|trad)|live schalten"
+    ("Löschen", r"l(ö|oe)sch|\bdelete|\bdrop\b|truncat|verwerf|wegwerf|entfern|\bremov|\bpurg|\bwip(e|ing)\b|\bleeren\b|bereinig|aufr(ä|ae)um"),
+    ("echtes Geld", r"echt(e[nmrs]?)?[ -]?geld|real.?money|zahlung|(ü|ue)berweis|\bpayments?\b|\blive[ -]?(strateg|konto|depot|handel|trad)|live schalten"
                     r"|\border(s)?\b.*(kauf|send|platzier)|(position|aktie)\w*\b.*\b(ver)?kauf"),
     ("Rollout", r"deploy|ausroll|rollout|\brelease|neu ?start|neu zu starten|in produktion|einspiel|live (nehmen|gehen|stellen)"),
-    ("Live-Daten", r"live[ -]?(db|daten)|\bprod(uktiv\w*)?\b|echte\w* (datenbank|tabelle|daten)|(in|auf) (der|die) datenbank"
+    ("Live-Daten", r"live[ -]?(db|daten)|\bprod(uktiv\w*|uction)?\b|echte\w* (datenbank|tabelle|daten)|(in|auf) (der|die) datenbank"
                    r"|\bbackfill|(ü|ue)berschreib|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b"),
-    ("Rechtstexte", r"recht(stext|lich)|datenschutz|dsgvo|impressum|\bAGBs?\b|lizenz|juris|vertrag|widerruf"),
+    ("Rechtstexte", r"recht(stext|lich)|datenschutz|dsgvo|impressum|\bAGBs?\b|lizenz|juris|\bprivacy|terms of|\blegal|vertrag|widerruf"),
     ("Zugangsdaten", r"passwor|secret|token\b|tokens\b|zugangs(daten|code)|anmeldecode|credential|\.env\b|api.?key"
                      r"|(zugriffs|api-?|ssh-?)schl(ü|ue)ssel"),
-    ("Veröffentlichen", r"\bpush|github|ver(ö|oe)ffentlich|pull.?request|hochlad|\be?-?mails?\b.*\b(send|schick)"),
+    ("Veröffentlichen", r"\bpush|github|\bpublish|ver(ö|oe)ffentlich|pull.?request|hochlad|\be?-?mails?\b.*\b(send|schick)"),
 )
 LABELS = {"next": "Nächste Stufe starten", "retry": "Stufe erneut versuchen", "resume": "Weitermachen",
           "replan": "Neu planen", "replannote": "Neu planen mit Hinweis", "apply": "Ergebnis übernehmen (ohne Deploy)",

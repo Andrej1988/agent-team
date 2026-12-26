@@ -576,7 +576,7 @@ def intro(task: dict) -> dict:
     if lv:
         parts.append(f"Komplexität: {cx_mod.LABEL[lv]} ({cx_mod.models_line(lv)}). Ändern geht in den Task-Details; "
                      "es gilt ab der nächsten Stufe.")
-    parts.append("Freigegeben. Hier siehst du ab jetzt jede Stufe; frag mich jederzeit, was gerade passiert.")
+    parts.append(("Vom Autopiloten gestartet." if task.get("self_started") else "Freigegeben.") + " Hier siehst du ab jetzt jede Stufe; frag mich jederzeit, was gerade passiert.")
     return {"title": f"#{task['id']} {task['title']}"[:200], "text": "\n\n".join(p for p in parts if p),
             "source": "lead"}
 

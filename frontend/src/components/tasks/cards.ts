@@ -12,6 +12,9 @@ const TIDY_CARD = /^(?:keep|delete|merge):/
 // that waits for the user (goto only): over once the task chat is archived,
 // a waiting task runs on, or the task is closed (user 2026-12-19).
 const CLOSEOUT_CARD = /^(?:finish|goto):/
+// "Selbst gestartet" (stop + goto): stays while the task can still be stopped.
+const STARTED_CARD = /^(?:stop|goto):/
+const STOPPABLE = new Set(['planning', 'running', 'awaiting_input', 'plan_ready'])
 const WAITING = new Set(['plan_ready', 'awaiting_input', 'blocked', 'failed'])
 
 function taskFinished(t: CardTask): string | null {
@@ -46,6 +49,9 @@ export function cardOutdated(r: { task: CardTask; actions: CardButton[] }, butto
     const closeout = buttons.some((b) => b.data.startsWith('finish:'))
     if (!closeout && !WAITING.has(r.task.status)) return r.task.status === 'done' ? `#${r.task.id} erledigt` : `#${r.task.id} läuft weiter`
     return null
+  }
+  if (buttons.some((b) => b.data.startsWith('stop:')) && buttons.every((b) => STARTED_CARD.test(b.data))) {
+    return taskFinished(r.task) ?? (STOPPABLE.has(r.task.status) ? null : `#${r.task.id} gestoppt`)
   }
   const now = new Set(r.actions.map((a) => a.data))
   const own = buttons.filter((b) => CARD_TASK.test(b.data))

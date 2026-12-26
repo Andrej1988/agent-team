@@ -765,11 +765,12 @@ def set_user_summary(task_id: int, text: str, still_open: Optional[dict] = None)
 
 
 def propose_task(task_id: int, note: str, complexity: Optional[str] = None,
-                 complexity_reason: str = "") -> Optional[dict]:
+                 complexity_reason: str = "", card: bool = True) -> Optional[dict]:
     """The lead recommends starting this task ("Zur Freigabe"). Only ideas
     (new / refined); the start itself stays the user's click. The lead's
     complexity estimate (or a 'Komplexität: …' line in the note) is the
-    default the user sees on the card."""
+    default the user sees on the card. ``card=False``: only note and estimate
+    (autostart.py); the idea does not count as recommended."""
     if cx_mod.normalize(complexity):
         set_complexity(task_id, complexity, f"Lead: {complexity_reason}".rstrip(": "), by="agent")
     else:
@@ -777,9 +778,9 @@ def propose_task(task_id: int, note: str, complexity: Optional[str] = None,
     now = _now()
     with _connect() as cx:
         cur = cx.execute(
-            "UPDATE tasks SET proposed_at=?, lead_note=?, updated_at=? "
+            "UPDATE tasks SET proposed_at=COALESCE(?, proposed_at), lead_note=?, updated_at=? "
             "WHERE id=? AND status IN ('new','refined')",
-            (now, note, now, task_id),
+            (now if card else None, note, now, task_id),
         )
         if cur.rowcount == 0:
             return None
@@ -1328,7 +1329,7 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
         # new bot repo) => the user clicks, at every level.
         if not repos or not repos <= agent_roles.KNOWN_REPOS:
             return False
-        if (level == "full" or task.get("self_started")) and (repos & agent_roles.LIVE_BOT_REPOS):
+        if _needs_click(task, next_stage) or (level == "full" and (repos & agent_roles.LIVE_BOT_REPOS)):
             return False
     return True
 
@@ -1380,7 +1381,8 @@ def request_plan(task_id: int, self_started: bool = False) -> Optional[dict]:
         if self_started:
             if task["status"] not in ("new", "refined") or task["mode"] == "pipeline":
                 return None
-            extra["self_started"] = 1
+        if task["status"] in ("new", "refined"):
+            extra["self_started"] = int(self_started)   # started again by a tap: the user's
         if task["mode"] != "pipeline" and DEFAULT_AUTOPILOT in AUTOPILOT_LEVELS:
             extra["autopilot"] = DEFAULT_AUTOPILOT
         # A new plan replaces a wait: the parked stage must not wake up later.
@@ -1461,6 +1463,14 @@ def blocking_stage(stages: list[dict]) -> Optional[dict]:
     return None
 
 
+def _needs_click(task: dict, stage: dict) -> bool:
+    """An implement stage of a task the autopilot started, in a live or an
+    unknown repo (a later plan may add one): no agent sets it going either."""
+    repos = set(task.get("repos") or [])
+    return bool(task.get("self_started")) and stage["kind"] == agent_roles.KIND_IMPLEMENT and (
+        not repos or not repos <= agent_roles.KNOWN_REPOS or bool(repos & agent_roles.LIVE_BOT_REPOS))
+
+
 def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bool = False) -> Optional[dict]:
     """Start the first pending stage. Refuses while a stage is failed or
     awaiting input (retry / answer / skip it first). With nothing pending the
@@ -1483,6 +1493,9 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
             )
         if agent and first is not None and first["role"] in agent_roles.CONFIRM_ROLES:
             raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User per Klick frei")
+        if agent and first is not None and _needs_click(task, first):
+            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) arbeitet in einem Live-Repo und der Task "
+                                "wurde vom Autopiloten gestartet: nur der User gibt sie frei")
         if agent and (task.get("paused_reason") or ""):
             # Parked by the budget or a wait period: going on anyway is the
             # user's button („Trotzdem jetzt weiter“).
@@ -1601,6 +1614,8 @@ def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
             return None
         if agent and task["status"] not in ("failed", "limit_reached"):
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: im Status '{task['status']}' nur per Klick des Users")
+        if agent and _needs_click(task, stage):
+            raise UserOnlyError(f"Stufe {seq} erneut versuchen: Live-Repo, nur per Klick des Users")
         if any(s["status"] == "running" for s in stages):
             raise TransitionError("another stage is running")
         _start_stage(cx, task_id, stage, now)

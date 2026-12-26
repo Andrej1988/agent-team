@@ -833,7 +833,8 @@ async def autostart_task(task_id: int, body: AutostartBody):
         if refused := refused or autostart.limits(autoclose.audit()):
             autoclose.record("start_refused", task=task_id, reasons=refused)
             raise HTTPException(409, {"refused": refused})
-        t = tasks_db.propose_task(task_id, note, body.complexity, redact(body.complexity_reason))
+        t = tasks_db.propose_task(task_id, note, body.complexity, redact(body.complexity_reason),
+                                  card=False)
         if not t:
             raise HTTPException(409, {"refused": ["der Task ist keine neue Idee mehr"]})
         from ..chat import web as chat_web  # late: chat.web imports this router's package
@@ -854,10 +855,14 @@ async def autostart_task(task_id: int, body: AutostartBody):
             await not_started("Der Eintrag im Lead-Chat ist nicht bestätigt")
             raise HTTPException(502, f"Protokoll im Lead-Chat nicht geschrieben — nicht gestartet ({e.detail})")
         # Posting took a moment: look again, with nothing in between the answer and the start.
-        refused = why_not(tasks_db.get_task(task_id), t.get("complexity"))
-        if not autostart.load():
-            refused.append("Selbst starten ist inzwischen ausgeschaltet")
-        started = None if refused else tasks_db.request_plan(task_id, self_started=True)
+        try:
+            refused = why_not(tasks_db.get_task(task_id), t.get("complexity"))
+            if not autostart.load():
+                refused.append("Selbst starten ist inzwischen ausgeschaltet")
+            started = None if refused else tasks_db.request_plan(task_id, self_started=True)
+        except Exception:
+            await not_started("Ein Fehler kam dazwischen")
+            raise
         if not started:
             await not_started("; ".join(refused) or "Der Task ist inzwischen weiter")
             raise HTTPException(409, {"refused": refused or ["der Task ist inzwischen weiter"]})
@@ -1083,6 +1088,8 @@ def merge_task(task_id: int, body: MergeBody, request: Request):
     t = tasks_db.merge_task(task_id, body.into, redact(body.note))
     if not t:
         raise HTTPException(409, f"cannot merge #{task_id} into #{body.into}")
+    if not _is_agent(request):
+        autostart.users_no(src)
     return t
 
 
@@ -1205,6 +1212,8 @@ def mark_task_done(task_id: int, request: Request):
             409, f"cannot mark done in status '{existing['status']}'"
         )
     step("done")
+    if not _is_agent(request):
+        autostart.users_no(existing, ticked=True)
     return t
 
 

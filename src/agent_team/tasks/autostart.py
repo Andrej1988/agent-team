@@ -21,7 +21,7 @@ import time
 from typing import Any, Optional
 
 from .. import complexity
-from . import autoclose, decide, similar
+from . import agent_roles, autoclose, decide, similar
 from . import db as tasks_db
 
 MAX_PER_DAY = 3
@@ -71,7 +71,13 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     out = []
     if any(r.get("event") == "users_no" and r.get("task") == tid for r in autoclose.audit()):
         out.append("du hattest ihn schon weggelegt")
-    out += autoclose._repo_refusals(task)
+    # Also where a project has no live repos (_repo_refusals asks nothing then).
+    if not task.get("repos") or None in [agent_roles.current().normalise_repo(r) for r in task["repos"]]:
+        out.append("betroffene Repos unbekannt")
+    else:
+        out += autoclose._repo_refusals(task)
+    if task.get("proposed_at"):
+        out.append("er liegt schon als Karte bei dir")
     if task.get("complexity_by") == "user":
         level = task.get("complexity")
     lv = complexity.normalize(level)
@@ -105,13 +111,16 @@ def card(task: dict, note: str, models: str) -> dict:
                          {"label": "Zum Task", "data": f"goto:{task['id']}"}]]}
 
 
-def users_no(task: Optional[dict]) -> None:
-    """The user stopped, closed, parked or deleted ``task`` (as it was before).
+def users_no(task: Optional[dict], ticked: bool = False) -> None:
+    """The user stopped, closed, merged, parked or deleted ``task`` (as it was
+    before), or ticked it off (``ticked``: ends only one that got stuck).
     Never makes that step fail."""
     try:
-        if not task or task["status"] == "done":
+        if not task or task["status"] in ("done", "closed", "backlog"):
             return
         autoclose.record("users_no", task=task["id"])   # an idea put away: never by itself any more
+        if ticked and task["status"] not in ("blocked", "failed", "limit_reached"):
+            return
         if task.get("self_started") and autoclose.load_config()["start"]:
             autoclose.set_start(False, f"aus, weil du #{task['id']} beendet hast")
     except Exception:  # noqa: BLE001 — a note about the user's tap, not the tap
