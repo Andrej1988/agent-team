@@ -50,6 +50,36 @@ def test_docs_only_needs_no_suite_and_no_deploy(kit):
     assert apply(kit).buttons == ["archive"] and kit.suite_runs() == 0
 
 
+def test_what_ever_needed_a_deploy_is_remembered(kit):
+    known = lambda: test_gate.read_state(kit.ws, 7)["deploy_all"]  # noqa: E731
+    change(kit, "notes.md")
+    apply(kit)
+    assert known() == []
+    change(kit)
+    apply(kit)
+    assert known() == ["app"]
+    change(kit, "more.md")
+    apply(kit)
+    assert test_gate.read_state(kit.ws, 7)["deploy_repos"] == [] and known() == ["app"]
+
+
+def test_what_a_failed_apply_moved_is_remembered(kit, monkeypatch):
+    change(kit)
+
+    def boom(*a, **k):
+        raise workspace.GitError("lib refused")
+    monkeypatch.setattr(workspace, "apply", boom)
+    apply(kit)
+    assert test_gate.read_state(kit.ws, 7)["deploy_all"] == ["app"]
+
+
+def test_applied_before_it_was_remembered_stays_unknown(kit):
+    change(kit, "notes.md")
+    test_gate.save(kit.ws, 7, applied=["app → main x"])
+    apply(kit)
+    assert test_gate.read_state(kit.ws, 7)["deploy_all"] is None
+
+
 def test_nothing_to_apply(kit):
     workspace.ensure(kit.ws, 7, ["app"])
     assert apply(kit).title == "Nichts zu übernehmen"

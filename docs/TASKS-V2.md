@@ -156,8 +156,14 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Prüfungen in der Web-App**, unbekannt zählt als Nein: alle Stufen fertig und
   bestanden; Branch übernommen; danach eine bestandene Release-Stufe oder
   nichts zu deployen; kein Repo aus `live_repos`; keine offene Frage oder
-  Freigabe, kein arbeitender Agent und eine Stunde Ruhe im Task-Chat; keine
-  Nachricht des Users nach der Zusammenfassung; nicht vom User pausiert.
+  Freigabe, auch keine abgelaufene; kein arbeitender Agent und eine Stunde Ruhe
+  im Task-Chat; nach der Zusammenfassung ging es dort nicht weiter; keine
+  offenen Befunde ab „medium“ im letzten Review oder danach; nicht vom User
+  pausiert. Direkt vor dem Archivieren prüft sie alles noch einmal.
+- **Grenze:** Agenten eines Projekts sind für die Web-App nicht unterscheidbar,
+  und der Stand des Branches kommt aus dem Ordner des Workers. Die Sperren
+  schützen vor Irrtum, nicht vor einem Agenten, der absichtlich fälscht. Darum
+  bewirkt ein Abschluss nichts, was sich nicht zurückholen lässt.
 - **Protokoll:** Erst der Eintrag im Lead-Chat („Automatisch abgeschlossen“: was
   gemacht wurde, warum abgeschlossen, was geprüft wurde, Folge-Tasks), dann das
   Archivieren. Lässt sich der Eintrag nicht schreiben, bleibt der Task offen.

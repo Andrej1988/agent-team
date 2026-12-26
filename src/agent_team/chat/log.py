@@ -129,6 +129,13 @@ def iter_tail(channel: str, max_bytes: int = 2_000_000) -> Iterator[dict]:
             yield ev
 
 
+# How an unanswered request is closed. A question closed like this can still
+# be answered later (answer_expired_question); the web UI knows these texts.
+OUTCOME_NO_ANSWER = "keine Antwort"
+OUTCOME_RESTARTED = "abgelaufen (Dienst neu gestartet)"
+EXPIRED_OUTCOMES = (OUTCOME_NO_ANSWER, OUTCOME_RESTARTED)
+
+
 def open_requests(channel: str) -> list[dict]:
     """permission/question events without a matching ``resolved``."""
     pending: dict[str, dict] = {}
@@ -179,7 +186,10 @@ def set_archived(channel: str, on: bool, by: str = "user") -> None:
     path = channel_dir(channel) / "archived.json"
     if on:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"at": time.time(), "by": by}))
+        # The file's existence is the marker: a failed write must not leave one.
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "by": by}))
+        tmp.replace(path)
     else:
         path.unlink(missing_ok=True)
 

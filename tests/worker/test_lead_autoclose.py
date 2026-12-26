@@ -118,6 +118,23 @@ def test_cards_from_before_the_keys_are_not_repeated(run, tmp_path):
     assert run.asked[0][0] == 1
 
 
+def test_older_web_app_without_keys(run, tmp_path):
+    (tmp_path / "ctl" / "scouts").mkdir(parents=True)
+    (tmp_path / "ctl" / "scouts" / "lead.json").write_text('{"closeout_seen": [1]}')
+    keyed = [{**run.rows[0], "id": i} for i in (1, 2)]
+    run.rows = [{k: v for k, v in r.items() if k != "key"} for r in keyed]
+    run.entries, run.answer = [{**CLEAN, "id": 2}], ("error", ["404"])
+    assert run()["closeout_seen"] == [1, 2] and len(run.cards) == 1
+    run.rows = keyed
+    assert run()["closeout_keys"] == {"1": "k1", "2": "k1"} and len(run.cards) == 1
+
+
+def test_two_entries_for_one_task_are_one_card(run):
+    run.entries = [CLEAN, {**CLEAN, "open": ["Preis?"]}]
+    run()
+    assert not run.asked and len(run.cards) == 1 and "Preis?" in run.cards[0]["text"]
+
+
 def test_run_stops_at_five(run):
     run.rows = [{"id": i, "title": "T", "state": "done", "key": "k"} for i in range(1, 8)]
     run.entries = [{**CLEAN, "id": i} for i in range(1, 8)]

@@ -479,7 +479,7 @@ async def set_lead_autopilot(project: str, request: Request) -> dict:
         raise HTTPException(400, "body must be {on: true|false}")
     with projects.use(p):
         autoclose.set_on(on)
-        return autoclose.status()
+        return await asyncio.to_thread(autoclose.status)
 
 
 @app.get("/api/budget")

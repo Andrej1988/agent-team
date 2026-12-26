@@ -60,7 +60,7 @@ from ..log_redaction import redact
 from ..system import owned as system_owned
 from ..worker import docker_gc
 from . import claude_login, containers, scope
-from .log import ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
+from .log import EXPIRED_OUTCOMES, OUTCOME_NO_ANSWER, OUTCOME_RESTARTED, ChannelLog, channel_dir, iter_tail as chatlog_tail, open_requests
 from . import log as chatlog
 
 log = logging.getLogger("agent_team.chat")
@@ -540,13 +540,6 @@ def _suggestion_rules(suggestions: list) -> list[str]:
             rc = getattr(r, "rule_content", None)
             out.append(f"{tn}({rc})" if rc else tn)
     return out
-
-
-# How an unanswered request is closed. A question closed like this can still
-# be answered later (answer_expired_question); the web UI knows these texts.
-OUTCOME_NO_ANSWER = "keine Antwort"
-OUTCOME_RESTARTED = "abgelaufen (Dienst neu gestartet)"
-EXPIRED_OUTCOMES = (OUTCOME_NO_ANSWER, OUTCOME_RESTARTED)
 
 
 def _opt_label(opt: dict, i: int) -> str:

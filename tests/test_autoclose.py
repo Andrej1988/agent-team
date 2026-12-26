@@ -104,7 +104,8 @@ def state(tid, **over):
     d = projects.current().control_dir / "worktrees"
     d.mkdir(parents=True, exist_ok=True)
     st = {"branch": f"task/{tid}", "repos": {"demo-monitoring": {"ahead": 0, "dirty": False}}, "pending": False,
-          "applied": ["demo-monitoring → main abc"], "applied_at": iso(6), "deploy_repos": ["demo-monitoring"], **over}
+          "applied": ["demo-monitoring → main abc"], "applied_at": iso(6), "deploy_repos": ["demo-monitoring"],
+          "deploy_all": ["demo-monitoring"], **over}
     (d / f"{tid}.json").write_text(json.dumps(st))
 
 
@@ -161,10 +162,16 @@ def test_closes_and_records(env):
     assert [r["event"] for r in autoclose.audit()][-3:] == ["closing", "closed", "refused"]
 
 
+def test_links_to_other_repos_are_no_unsaved_work(env):
+    tid = finished()
+    state(tid, repos={"demo-monitoring": {"dirty": True, "unsaved": False}})
+    assert env.close(tid).status_code == 200
+
+
 def test_nothing_to_deploy_needs_no_release(env):
     tid = finished()
     sql("DELETE FROM task_stages WHERE task_id=? AND seq=3", tid)
-    state(tid, deploy_repos=[])
+    state(tid, deploy_all=[])
     assert env.close(tid).status_code == 200
     assert "nichts zu deployen" in env.cards[0][0]["text"]
 
@@ -179,13 +186,15 @@ LOCKS = {
     "no stages": (lambda t: sql("DELETE FROM task_stages WHERE task_id=?", t), "nicht alle Stufen"),
     "branch pending": (lambda t: state(t, pending=True), "noch nicht (ganz) übernommen"),
     "uncommitted files": (lambda t: state(t, repos={"demo-monitoring": {"dirty": True}}), "noch nicht (ganz)"),
+    "work left in the folder": (lambda t: state(t, repos={"demo-monitoring": {"dirty": True, "unsaved": True}}),
+                                "noch nicht (ganz)"),
     "branch state unknown": (lambda t: (projects.current().control_dir / "worktrees" / f"{t}.json").unlink(),
                              "unbekannt"),
     "branch state broken": (lambda t: state(t, pending=None), "unbekannt"),
     "never merged": (lambda t: state(t, applied=None), "kein Nachweis"),
     "merge time unknown": (lambda t: state(t, applied_at=None), "kein Nachweis"),
     "deploy unknown, no release": (lambda t: (sql("DELETE FROM task_stages WHERE task_id=? AND seq=3", t),
-                                              state(t, deploy_repos=None)), "keine bestandene Release-Stufe"),
+                                              state(t, deploy_all=None)), "keine bestandene Release-Stufe"),
     "release before the merge": (lambda t: state(t, applied_at=iso(1)), "keine bestandene Release-Stufe"),
     "merge tap waiting": (lambda t: (projects.current().control_dir / "worktrees" / f"{t}.apply").write_text("1"),
                           "läuft noch"),
@@ -197,6 +206,19 @@ LOCKS = {
     "summary older than done": (lambda t: summarized(t, at=5), "nicht eindeutig"),
     "a list is missing": (lambda t: sql("UPDATE tasks SET user_summary_open_json=? WHERE id=?", json.dumps(
         {"decision": [], "leftover": [], "at": iso(2.9)}), t), "nicht eindeutig"),
+    "only the last apply had nothing to deploy": (lambda t: (sql(
+        "DELETE FROM task_stages WHERE task_id=? AND seq=3", t), state(t, deploy_repos=[])), "Release-Stufe"),
+    "live repo dropped by a re-plan": (lambda t: state(t, repos={"demo-monitoring": {}, "demo-swing": {}}),
+                                       "Live-Repo"),
+    "root repo beside live repos": (lambda t: state(t, repos={".": {}, "demo-monitoring": {}}), "Repos unbekannt"),
+    "live repo deployed": (lambda t: state(t, deploy_all=["demo-monitoring", "demo-swing"]), "Live-Repo"),
+    "open finding in the last review": (lambda t: stage(t, 2, findings_json=json.dumps(
+        [{"id": "F1", "severity": "high", "text": "x", "resolved": False}])), "offene Befunde"),
+    "agent woke up later": (lambda t: say(t, (2, "busy", {"busy": True}), (2, "assistant", {"text": "Soll ich?"}),
+                                          (2, "busy", {"busy": False})), "ging es nach der Zusammenfassung weiter"),
+    "question ran out": (lambda t: say(t, (3, "question", {"req_id": "q", "questions": []}),
+                                       (3, "resolved", {"req_id": "q", "outcome": "keine Antwort"})),
+                         "ohne deine Antwort abgelaufen"),
     "open question": (lambda t: say(t, (2, "question", {"req_id": "q", "questions": []})), "offene Frage"),
     "agent working": (lambda t: say(t, (2, "busy", {"busy": True})), "arbeitet noch"),
     "background work": (lambda t: say(t, (2, "bg", {"running": 1})), "arbeitet noch"),
@@ -213,6 +235,13 @@ def test_lock(env, name):
     tid = finished()
     change(tid)
     assert why in env.refused(tid)
+
+
+def test_older_findings_are_the_reviews_business(env):
+    tid = finished()
+    stage(tid, 1, findings_json=json.dumps([{"id": "F1", "severity": "high", "text": "x", "resolved": False}]))
+    stage(tid, 2, findings_json=json.dumps([{"id": "F2", "severity": "low", "text": "x", "resolved": False}]))
+    assert env.close(tid).status_code == 200
 
 
 # What went wrong or was doubtful in the cards before the autopilot existed.
@@ -251,6 +280,7 @@ def test_no_record_no_close(env):
     tid = finished()
     env.fail = True
     assert env.close(tid).status_code == 502 and not archived(tid)
+    assert not autoclose.closed_by_autopilot(tid)
     env.fail = False
     assert env.close(tid).status_code == 200 and archived(tid)   # next run
 
@@ -264,6 +294,28 @@ def test_failed_archive_is_corrected(env, monkeypatch):
     assert env.close(tid).status_code == 500
     assert [c["title"] for c, _ in env.cards][-1] == f"Doch nicht abgeschlossen: #{tid}"
     assert not autoclose.closed_by_autopilot(tid)
+
+
+def test_a_message_while_the_record_is_posted_keeps_it_open(env, monkeypatch):
+    tid = finished()
+    plain = web._forward
+
+    async def slow(method, path, body=None):
+        out = await plain(method, path, body)
+        if body["source"] == "autopilot":
+            say(tid, (0, "user", {"text": "Moment!"}))
+        return out
+    monkeypatch.setattr(web, "_forward", slow)
+    assert env.close(tid).status_code == 409 and not archived(tid)
+    assert env.cards[-1][0]["title"].startswith("Doch nicht abgeschlossen")
+
+
+def test_failed_write_leaves_no_archive_marker(env, monkeypatch):
+    tid = finished()
+    monkeypatch.setattr(chatlog.Path, "write_text", lambda self, *a, **k: open(self, "w").close() or 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        chatlog.set_archived(chan(tid), True)
+    assert not archived(tid)
 
 
 # ---- the switch ---------------------------------------------------------------------------
@@ -288,6 +340,19 @@ def test_trial_closes_nothing_and_counts_objections(env):
     say(talked, (-0.01, "user", {"text": "Mach die Korrektur"}))
     trial = autoclose.status()["trial"]
     assert trial == {"cases": 2, "needed": autoclose.TRIAL_CASES, "objections": [talked]}
+
+
+def test_trial_sees_answers_and_reopening_and_keeps_them(env):
+    autoclose.set_on(False)
+    answered, reopened = finished(title="A"), finished(title="B")
+    for t in (answered, reopened):
+        env.close(t)
+    time.sleep(0.01)
+    say(answered, (-0.01, "resolved", {"req_id": "q", "outcome": "Ja"}))
+    env.user("POST", f"/p/demo/api/tasks/{reopened}/reopen")
+    assert autoclose.status()["trial"]["objections"] == [answered, reopened]
+    (chatlog.channel_dir(chan(answered)) / "log.jsonl").unlink()   # moved on past what is read
+    assert autoclose.status()["trial"]["objections"] == [answered, reopened]
 
 
 def test_only_the_user_reaches_the_switch(env):
@@ -347,11 +412,27 @@ def test_chat_comes_back_when_the_work_goes_on(env, monkeypatch):
 def test_summary_lists_count_only_for_a_done_task(env):
     tid = finished()
     url = f"/p/demo/api/tasks/{tid}/summary"
+    # not the task chat: it is not working right now
+    assert env.client.post(url, json={"text": "x", "open": NOTHING}).json()["user_summary_open"] is None
+    say(tid, (0, "busy", {"busy": True}))
     assert env.client.post(url, json={"text": "x", "open": NOTHING}).json()["user_summary_open"]["decision"] == []
     assert env.client.post(url, json={"text": "x", "open": {"decision": []}}).status_code == 422
     assert env.client.post(url, json={"text": "x"}).json()["user_summary_open"] is None
     sql("UPDATE tasks SET status='plan_ready' WHERE id=?", tid)
     assert env.client.post(url, json={"text": "x", "open": NOTHING}).json()["user_summary_open"] is None
+
+
+def test_named_points_stay_until_the_user_wrote(env):
+    tid = finished()
+    url = f"/p/demo/api/tasks/{tid}/summary"
+    say(tid, (0, "busy", {"busy": True}))
+    named = {**NOTHING, "decision": ["Preis?"]}
+    post = lambda **b: env.client.post(url, json={"text": "x", **b}).json()["user_summary_open"]  # noqa: E731
+    assert post(open=named)["decision"] == ["Preis?"]
+    assert post(open=NOTHING)["decision"] == ["Preis?"]
+    assert post()["decision"] == ["Preis?"]
+    say(tid, (0, "user", {"text": "So lassen"}))
+    assert post(open=NOTHING)["decision"] == []
 
 
 def test_summary_prompt_asks_for_the_lists_only_when_done():

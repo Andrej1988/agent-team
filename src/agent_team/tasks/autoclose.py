@@ -104,15 +104,20 @@ def audit() -> list[dict]:
 
 
 def closed_by_autopilot(task_id: int) -> bool:
-    """Its last word on the task is "closed" (not reopened since)."""
+    """Its last word on the task is that it closed it. "closing" without
+    "failed" counts: the marker may be set and only the last line missing."""
     last = next((r for r in reversed(audit()) if r.get("task") == task_id
-                 and r.get("event") in ("closed", "reopened")), None)
-    return bool(last) and last["event"] == "closed"
+                 and r.get("event") in ("closing", "closed", "failed", "reopened")), None)
+    return bool(last) and last["event"] in ("closing", "closed")
 
 
 def reopened(task_id: int) -> bool:
     """The user brought a task back that the autopilot had closed: it stays
-    away from that task for good and is off until the user switches it on."""
+    away from that task for good and is off until the user switches it on.
+    In the trial it is an objection to what it would have done."""
+    rows = [r for r in audit() if r.get("task") == task_id]
+    if any(r.get("event") == "would_close" for r in rows) and not any(r.get("event") == "objection" for r in rows):
+        record("objection", task=task_id)
     if not closed_by_autopilot(task_id):
         return False
     with _lock:
@@ -145,6 +150,29 @@ def open_points(fields: Any) -> Optional[list[str]]:
     return out
 
 
+def _starts_turn(ev: dict) -> bool:
+    return ev.get("type") == "busy" and bool(ev.get("busy"))
+
+
+def accept_lists(task: dict, new: Optional[dict]) -> Optional[dict]:
+    """The lists to store with a summary. Any agent can call that route, so:
+    they count only while the task chat is working (it is what saves them), and
+    points it named stay until the user wrote or the task went on since."""
+    from ..chat import log as chatlog  # late: the chat package imports this one
+    channel = projects.task_channel_id(projects.current().id, task["id"])
+    events = list(chatlog.iter_tail(channel))
+    busy = next((e for e in reversed(events) if e.get("type") == "busy"), None)
+    if not (busy and busy.get("busy")):
+        new = None
+    old = task.get("user_summary_open")
+    if open_points(old) and not open_points(new):
+        at, changed = _when(old.get("at")), _when(task.get("updated_at"))
+        wrote = any(e.get("type") == "user" and (_when(e.get("ts")) or 0) >= (at or 0) for e in events)
+        if at is not None and changed is not None and changed <= at and not wrote:
+            return {k: old[k] for k in OPEN_FIELDS}
+    return new
+
+
 def _chat_refusals(channel: str, summary_at: Optional[float], now: float) -> list[str]:
     from ..chat import log as chatlog  # late: the chat package imports this one
     if not (chatlog.channel_dir(channel) / "log.jsonl").exists():
@@ -169,7 +197,25 @@ def _chat_refusals(channel: str, summary_at: Optional[float], now: float) -> lis
     said = [_when(e.get("ts")) for e in events if e.get("type") == "user"]
     if summary_at is not None and any(t is None or t > summary_at for t in said):
         out.append("du hast nach der Zusammenfassung noch etwas geschrieben")
+    # An agent that woke up later may have asked or reported something in plain text.
+    later = [e for e in events if _starts_turn(e) or e.get("type") in ("error", "question", "permission")]
+    if summary_at is not None and any((_when(e.get("ts")) or now) > summary_at for e in later):
+        out.append("im Task-Chat ging es nach der Zusammenfassung weiter")
+    outcome = {e.get("req_id"): e.get("outcome") for e in events if e.get("type") == "resolved"}
+    if any(o in chatlog.EXPIRED_OUTCOMES for o in outcome.values()):
+        out.append("eine Frage im Task-Chat ist ohne deine Antwort abgelaufen")
     return out
+
+
+def _finding_refusals(stages: list[dict]) -> list[str]:
+    """What the last review, or a stage after it, still names as unresolved.
+    Older findings are the review's business: it passed knowing them."""
+    gates = [s["seq"] for s in stages if s["status"] == "done" and s["role"] in agent_roles.GATE_ROLES]
+    last = max(gates, default=0)
+    n = sum(1 for s in stages if s["status"] == "done" and s["seq"] >= last for f in s.get("findings") or []
+            if isinstance(f, dict) and not f.get("resolved")
+            and str(f.get("severity") or "").lower() in ("medium", "high", "critical"))
+    return [f"offene Befunde im letzten Review oder danach ({n})"] if n else []
 
 
 def _branch_refusals(task_id: int, stages: list[dict]) -> list[str]:
@@ -177,12 +223,13 @@ def _branch_refusals(task_id: int, stages: list[dict]) -> list[str]:
     repos = st.get("repos") if isinstance(st, dict) else None
     if not isinstance(repos, dict) or not isinstance(st.get("pending"), bool):
         return ["Stand des Task-Branches unbekannt"]
-    if st["pending"] or any(not isinstance(r, dict) or r.get("dirty") or r.get("error") for r in repos.values()):
+    if st["pending"] or any(not isinstance(r, dict) or r.get("unsaved", r.get("dirty")) or r.get("error")
+                            for r in repos.values()):
         return ["Änderungen sind noch nicht (ganz) übernommen"]
     applied = _when(st.get("applied_at"))
     if not st.get("applied") or applied is None:
         return ["kein Nachweis, dass die Änderungen übernommen sind"]
-    if st.get("deploy_repos") == []:
+    if st.get("deploy_all") == []:   # over all applies; deploy_repos is only the last one
         return []
     release = next((s for s in reversed(stages) if s["status"] == "done"
                     and s["role"] in agent_roles.CONFIRM_ROLES), None)
@@ -196,9 +243,12 @@ def _repo_refusals(task: dict) -> list[str]:
     live = agent_roles.LIVE_BOT_REPOS
     if not live:
         return []
-    repos = task.get("repos") or []
+    # Also what it really had a worktree of: a re-plan may have dropped a repo
+    # from the task whose changes were merged all the same.
+    st = mirror.worktree_state(task["id"]) or {}
+    repos = [*(task.get("repos") or []), *(st.get("repos") or {}), *(st.get("deploy_all") or [])]
     known = [agent_roles.current().normalise_repo(r) for r in repos]
-    if not repos or None in known:
+    if not task.get("repos") or None in known:
         return ["betroffene Repos unbekannt"]
     hit = sorted(live.intersection(known))
     return [f"betrifft ein Live-Repo ({', '.join(hit)})"] if hit else []
@@ -218,6 +268,7 @@ def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = 
     ok, _ = tasks_db._finish_rule(stages) if stages else (False, "")
     if unfinished or not ok:
         out.append("nicht alle Stufen sind fertig und bestanden")
+    out += _finding_refusals(stages)
     out += _repo_refusals(task)
     out += _branch_refusals(tid, stages)
     if (triggers.web_dir(projects.current()) / "worktrees" / f"{tid}.apply").exists():
@@ -258,7 +309,7 @@ def checked_text(task: dict, stages: list[dict]) -> str:
     n = sum(1 for s in stages if s["status"] == "done")
     parts = [f"{n} Stufe{'n' if n != 1 else ''} fertig und bestanden",
              "übernommen (" + ", ".join(str(x) for x in st.get("applied") or []) + ")",
-             f"Release-Stufe {release['seq']} bestanden" if release and st.get("deploy_repos") != []
+             f"Release-Stufe {release['seq']} bestanden" if release and st.get("deploy_all") != []
              else "nichts zu deployen",
              "Task-Chat und Lead nennen nichts Offenes"]
     return ", ".join(parts)
@@ -285,6 +336,9 @@ def _objected(task_id: int, since: float) -> bool:
         if ev.get("type") == "user" or (ev.get("type") == "command"
                                         and not str(ev.get("text") or "").startswith("archive:")):
             return True
+        if (ev.get("type") == "resolved" and not str(ev.get("req_id") or "").startswith("card:")
+                and ev.get("outcome") not in chatlog.EXPIRED_OUTCOMES):
+            return True   # answered a question
     return False
 
 
@@ -294,7 +348,12 @@ def status() -> dict:
     for r in rows:
         if r.get("event") == "would_close":
             first.setdefault(int(r["task"]), float(r["ts"]))
-    objections = sorted(t for t, ts in first.items() if _objected(t, ts))
+    known = {int(r["task"]) for r in rows if r.get("event") == "objection"}
+    for t, ts in first.items():
+        if t not in known and _objected(t, ts):
+            known.add(t)
+            record("objection", task=t)   # the chat may move on, the objection stays
+    objections = sorted(known)
     shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},

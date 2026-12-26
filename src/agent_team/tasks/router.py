@@ -526,7 +526,9 @@ def closeout():
             row["still_open"] = t.get("user_summary_open")
             row["follow_ups"] = [{k: f[k] for k in ("id", "title", "status")} for f in tasks_db.follow_ups(t["id"])]
             # Changes when there is something new to judge: the lead looks again.
-            said = max((e["seq"] for e in chatlog.iter_tail(channel) if e.get("type") == "user"), default=0)
+            # Turns of the task chat count from their start, the summary's own included.
+            said = max((e["seq"] for e in chatlog.iter_tail(channel) if e.get("type") == "user"
+                        or (e.get("type") == "busy" and e.get("busy"))), default=0)
             row["key"] = hashlib.sha1(json.dumps(
                 [t.get("updated_at"), wt.get("pending"), wt.get("applied_at"), t.get("user_summary_open"), said,
                  [[s["seq"], s["status"], s.get("verdict")] for s in stages],
@@ -808,6 +810,9 @@ class SummaryBody(BaseModel):
 def save_summary(task_id: int, body: SummaryBody):
     """The lead saves its plain-language summary; status bar and details show it."""
     still_open = {k: [redact(x) for x in v] for k, v in body.open.model_dump().items()} if body.open else None
+    before = tasks_db.get_task(task_id)
+    if before:
+        still_open = autoclose.accept_lists(before, still_open)
     t = tasks_db.set_user_summary(task_id, redact(body.text), still_open)
     if not t:
         raise HTTPException(404, "task not found")
@@ -898,18 +903,35 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
         # The record first: without it the task stays open (user 2026-12-26).
         autoclose.record("closing", task=task_id, title=t["title"], did=did, why=why, text=card["text"])
         from ..chat import log as chatlog, web as chat_web  # late: chat.web imports this router's package
+
+        async def not_closed(reason: str, error: str = "") -> None:
+            """Take the record back, in the audit and in the lead channel."""
+            autoclose.record("failed", task=task_id, title=t["title"], error=(error or reason)[:300])
+            try:
+                await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
+                    "title": f"Doch nicht abgeschlossen: #{task_id}", "source": "lead",
+                    "text": f"Der Task bleibt offen: {reason}."})
+            except HTTPException:
+                pass   # nothing got through, so there is nothing to take back either
+
         try:
             await chat_web._forward("POST", f"/channels/{lead.id}/alert", card)
         except HTTPException as e:
-            autoclose.record("failed", task=task_id, title=t["title"], error=str(e.detail)[:300])
+            # Perhaps it is there and only the answer got lost: say so there too.
+            await not_closed("der Eintrag im Lead-Chat ist nicht bestätigt", str(e.detail))
             raise HTTPException(502, "Protokoll im Lead-Chat nicht geschrieben — Task bleibt offen")
+        # Posting took a moment: look again, with nothing in between the answer and the marker.
+        now = tasks_db.get_task(task_id)
+        why_not = autoclose.refusals(now, tasks_db.list_stages(task_id), body.open.model_dump()) if now else ["Task fehlt"]
+        if not autoclose.load_config()["on"]:
+            why_not.append("Autopilot inzwischen ausgeschaltet")
+        if why_not:
+            await not_closed("; ".join(why_not))
+            raise HTTPException(409, {"refused": why_not})
         try:
             chatlog.set_archived(projects.task_channel_id(pid, task_id), True, by="autopilot")
         except OSError as e:
-            autoclose.record("failed", task=task_id, title=t["title"], error=str(e)[:300])
-            await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
-                "title": f"Doch nicht abgeschlossen: #{task_id}", "source": "lead",
-                "text": "Der Task-Chat ließ sich nicht archivieren, der Task bleibt offen."})
+            await not_closed("der Task-Chat ließ sich nicht archivieren", str(e))
             raise HTTPException(500, "Task-Chat nicht archiviert")
         autoclose.record("closed", task=task_id, title=t["title"])
         return {"result": "closed"}

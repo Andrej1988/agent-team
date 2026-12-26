@@ -166,6 +166,15 @@ def parse_lead(text: str) -> Optional[dict]:
                              "discuss": bool(c.get("discuss")), "auto": nomination(c)})
     waiting = [{"id": c["id"], "note": str(c["note"]).strip()} for c in raw.get("waiting") or []
                if isinstance(c, dict) and isinstance(c.get("id"), int) and str(c.get("note") or "").strip()]
+    # Two entries for one task: every point counts, and it is the user's card.
+    merged: dict[int, dict] = {}
+    for c in closeout:
+        if first := merged.get(c["id"]):
+            first["open"] += [x for x in c["open"] if x not in first["open"]]
+            first.update(discuss=first["discuss"] or c["discuss"], auto=None)
+        else:
+            merged[c["id"]] = c
+    closeout = list(merged.values())
     return {"recommend": recommend, "park": park, "create": create, "watchdog": watchdog,
             "closeout": closeout, "waiting": waiting, "summary": str(raw.get("summary") or "").strip()}
 
@@ -491,13 +500,17 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     seen_waiting = set(state.get("waiting_seen") or [])
     try:
         sitting = await asyncio.to_thread(_get, api_base, "/api/tasks/closeout")
+        done_rows = [t for t in sitting if t.get("state", "done") == "done"]
         # Ids carded before the keys existed: their state now is the one shown.
-        if old := set(state.pop("closeout_seen", None) or []):
-            for t in sitting:
-                if t.get("state", "done") == "done" and t["id"] in old:
-                    seen_closeout.setdefault(str(t["id"]), str(t.get("key")))
-            state["closeout_keys"] = seen_closeout
-        open_done = [t for t in sitting if t.get("state", "done") == "done"
+        # A web app without keys yet: go by the ids until it has them.
+        old = set(state.get("closeout_seen") or [])
+        if old and all(t.get("key") for t in done_rows):
+            for t in done_rows:
+                if t["id"] in old:
+                    seen_closeout.setdefault(str(t["id"]), t["key"])
+            state["closeout_keys"], old = seen_closeout, set()
+            state.pop("closeout_seen")
+        open_done = [t for t in done_rows if t["id"] not in old
                      and seen_closeout.get(str(t["id"])) != str(t.get("key"))][:CLOSEOUT_MAX]
         # Keyed by the stop (id + last change): a task that moves on and stops again comes again.
         open_waiting = [t for t in sitting if t.get("state") == "waiting"
@@ -614,6 +627,8 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
         if t.get("state") == "waiting":
             seen_waiting.add(_waiting_key(t))
             state["waiting_seen"] = sorted(seen_waiting)[-1000:]
+        elif not t.get("key"):
+            state["closeout_seen"] = sorted({*(state.get("closeout_seen") or []), t["id"]})[-1000:]
         else:
             seen_closeout.pop(str(t["id"]), None)
             seen_closeout[str(t["id"])] = str(t.get("key"))
