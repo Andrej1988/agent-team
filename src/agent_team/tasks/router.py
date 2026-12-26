@@ -33,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import autoclose, mirror, retests, similar, stage_result
+from . import autoclose, decide, mirror, retests, similar, stage_result
 
 router = APIRouter()
 
@@ -545,6 +545,7 @@ def closeout():
                 default=str).encode()).hexdigest()[:16]
         if row["state"] == "waiting":
             row["waits_for"] = _waits_for(t, stages)
+            row["choices"], row["questions"] = decide.choices(t, stages), decide.questions(stages)
         out.append(row)
     return out
 
@@ -669,27 +670,31 @@ def update_task(task_id: int, body: TaskUpdate):
 @router.delete("/{task_id}", status_code=204)
 def delete_task(task_id: int, request: Request):
     _user_only(request, "Löschen")
+    step = decide.before(task_id, _is_agent(request))
     if not tasks_db.delete_task(task_id):
         existing = tasks_db.get_task(task_id)
         if not existing:
             raise HTTPException(404, "task not found")
         raise HTTPException(409, f"task busy in status '{existing['status']}'")
+    step("delete")
     return Response(status_code=204)
 
 
 # ---- Agent triggers -------------------------------------------------------
 
 @router.post("/{task_id}/refine")
-def request_refine(task_id: int):
+def request_refine(task_id: int, request: Request):
     """Flip status to 'refining'. The project's worker container
     polls the API and picks it up within a couple of seconds. Existing
     refine.jsonl for this task is truncated so the new run starts fresh."""
     existing = tasks_db.get_task(task_id)
     if not existing:
         raise HTTPException(404, "task not found")
+    step = decide.before(task_id, _is_agent(request))
     t = tasks_db.request_refine(task_id)
     if not t:
         raise HTTPException(409, f"cannot refine in status '{existing['status']}'")
+    step("refine")
     try:
         # Truncate so SSE clients don't replay the previous run's events.
         tasks_db.session_jsonl_path(task_id, "refine").write_text("")
@@ -707,25 +712,29 @@ def reopen_task(task_id: int, request: Request):
     existing = tasks_db.get_task(task_id)
     if not existing:
         raise HTTPException(404, "task not found")
+    step = decide.before(task_id, _is_agent(request))
     t = tasks_db.reopen_task(task_id)
     if not t:
         raise HTTPException(409, f"cannot reopen in status '{existing['status']}'")
+    step("reopen")
     if not _is_agent(request):
         autoclose.reopened(task_id)
     return t
 
 
 @router.post("/{task_id}/backlog")
-def move_to_backlog(task_id: int):
+def move_to_backlog(task_id: int, request: Request):
     """Park a task in the backlog — out of the active list but kept (with its
     spec/history) until restored or deleted. Refuses while an agent run is
     live (refining/executing) and from terminal 'done'."""
     existing = tasks_db.get_task(task_id)
     if not existing:
         raise HTTPException(404, "task not found")
+    step = decide.before(task_id, _is_agent(request))
     t = tasks_db.move_to_backlog(task_id)
     if not t:
         raise HTTPException(409, f"cannot move to backlog in status '{existing['status']}'")
+    step("park")
     return t
 
 
@@ -872,6 +881,33 @@ async def offer_actions(task_id: int, body: OfferBody):
     return {"posted": channel, "actions": [a["data"] for a in picked]}
 
 
+class WouldAnswerBody(BaseModel):
+    data: str = Field("", max_length=100)                    # one of decide.choices; "" = no guess (any more)
+    text: str = Field("", max_length=2000)                   # own answer / hint for the planner
+    why: str = Field("", max_length=1000)
+    touches: Optional[list[str]] = Field(None, max_length=10)  # decide.TOUCHES; [] = checked, none
+    updated_at: str = Field(..., max_length=64)              # the stop the lead looked at
+
+
+@router.post("/{task_id}/would_answer")
+def would_answer(task_id: int, body: WouldAnswerBody):
+    """Trial of the lead's autopilot: what it would have answered to a stopped
+    task. Recorded for comparison with the user's own step, nothing else
+    happens (decide.py). ``line`` is for the lead's card."""
+    t = tasks_db.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    if t["status"] not in WAITING_STATUS or t.get("updated_at") != body.updated_at:
+        raise HTTPException(409, "der Task ist inzwischen weiter")
+    if not body.data:
+        decide.withdraw(task_id)
+        return {"line": ""}
+    if not body.why.strip() or body.touches is None:
+        raise HTTPException(422, "why und touches fehlen")
+    return {"line": decide.predict(t, tasks_db.list_stages(task_id), body.data, redact(body.text),
+                                   redact(body.why.strip()), body.touches)}
+
+
 class CoveredPoint(BaseModel):
     """An open point and the task that takes care of it (autoclose.covered)."""
     point: str = Field(..., min_length=1, max_length=2000)
@@ -1005,9 +1041,11 @@ def close_task(task_id: int, request: Request, body: Optional[CloseBody] = None)
         raise HTTPException(404, "task not found")
     if getattr(request.state, "user", None) == "internal" and not _agent_made(existing):
         raise HTTPException(403, "Tasks des Users schließt nur der User — schlage es per Karte vor")
+    step = decide.before(task_id, _is_agent(request))
     t = tasks_db.close_task(task_id, redact(body.reason if body else "") or existing.get("lead_note") or "")
     if not t:
         raise HTTPException(409, f"cannot close in status '{existing['status']}'")
+    step("close")
     return t
 
 
@@ -1052,11 +1090,13 @@ def apply_task_branch(task_id: int, request: Request):
         raise HTTPException(404, "task not found")
     if mirror.worktree_state(task_id) is None:
         raise HTTPException(409, "Task hat keinen eigenen Branch")
+    step = decide.before(task_id, _is_agent(request))
     try:
         autoclose.record("apply_tap", task=task_id)   # what retests.py may repeat, and nothing else
     except OSError:
         pass   # then it is not repeated; the tap itself counts
     triggers.request(triggers.web_dir(projects.current()) / "worktrees" / f"{task_id}.apply")
+    step("apply")
     return {"requested": True}
 
 
@@ -1075,7 +1115,7 @@ def apply_taken(task_id: int, body: TriggerTaken):
 
 
 @router.post("/{task_id}/done")
-def mark_task_done(task_id: int):
+def mark_task_done(task_id: int, request: Request):
     """Manually flip a task to 'done' without running the execute agent.
 
     Refuses while the agent is mid-run (status='refining' or 'executing')
@@ -1086,11 +1126,13 @@ def mark_task_done(task_id: int):
     existing = tasks_db.get_task(task_id)
     if not existing:
         raise HTTPException(404, "task not found")
+    step = decide.before(task_id, _is_agent(request))
     t = tasks_db.mark_done(task_id)
     if not t:
         raise HTTPException(
             409, f"cannot mark done in status '{existing['status']}'"
         )
+    step("done")
     return t
 
 
@@ -1540,6 +1582,7 @@ def request_plan(task_id: int, request: Request, body: Optional[PlanNoteBody] = 
     if cur.get("status") in ("planning", "running", "awaiting_input", "refining"):
         raise HTTPException(409, f"Task #{task_id} läuft bereits (Status {cur['status']}).")
     first_start = cur.get("mode") != "pipeline"
+    step = decide.before(task_id, _is_agent(request))
     if body is not None and body.complexity:
         try:
             tasks_db.set_complexity(task_id, body.complexity, "Du", by="user")
@@ -1554,6 +1597,11 @@ def request_plan(task_id: int, request: Request, body: Optional[PlanNoteBody] = 
         # "Neu planen mit diesem Hinweis": the planner reads the task, not the chat.
         tasks_db.add_plan_note(task_id, body.note)
     t = _transition(task_id, tasks_db.request_plan, what="plan")
+    note = body.note.strip() if body is not None else ""
+    if body is not None and body.more_stages:
+        step("morestages")
+    else:
+        step("replannote" if note else "replan", label=f"Neu planen mit Hinweis: {note}" if note else "")
     _truncate_stream(task_id, "plan")
     # The task's own chat starts with the approval (Tasks v2).
     pid = projects.current().id
@@ -1578,7 +1626,8 @@ def update_plan(task_id: int, body: PlanUpdateBody, request: Request):
     """User edit: replace the pending stages (order, roles, goals, per-stage
     model) and the limits. Completed stages are history and stay put."""
     _user_only(request, "Plan und Limits ändern")
-    return _transition(
+    step = decide.before(task_id, False)
+    t = _transition(
         task_id, tasks_db.update_plan,
         [s.model_dump() for s in body.stages],
         what="edit plan",
@@ -1587,6 +1636,8 @@ def update_plan(task_id: int, body: PlanUpdateBody, request: Request):
         max_stages=body.max_stages,
         budget_usd=body.budget_usd,
     )
+    step("editplan")
+    return t
 
 
 @router.post("/{task_id}/plan/complete")
@@ -1621,8 +1672,11 @@ def next_stage(task_id: int, request: Request, body: Optional[NextBody] = None):
     if body is None or body.seq is None:
         raise HTTPException(409, "überholt: dieser Knopf nennt keine Stufe — den aktuellen Stand ansehen "
                                  "(App neu laden)")
-    return _transition(task_id, tasks_db.request_next_stage, what="run the next stage",
-                       expect_seq=body.seq, agent=_is_agent(request))
+    step = decide.before(task_id, _is_agent(request))
+    t = _transition(task_id, tasks_db.request_next_stage, what="run the next stage",
+                    expect_seq=body.seq, agent=_is_agent(request))
+    step("next", f":{body.seq}")
+    return t
 
 
 @router.post("/{task_id}/stages/{seq}/complete")
@@ -1676,9 +1730,11 @@ def stage_answer(task_id: int, seq: int, body: AnswerBody, request: Request):
     shows as the user's decision. Where the stage offered options
     or is a release stage (confirm role), only the user answers."""
     if not _is_agent(request):
+        step = decide.before(task_id, False)
         t = _transition(task_id, tasks_db.answer_stage, seq, body.text, what="answer", expect_attempt=body.attempt)
         decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — Antwort: {body.text}",
                          task_id=task_id)
+        step("own", f":{seq}", body.text)
         return t
     stage = tasks_db.get_stage(task_id, seq)
     if not stage:
@@ -1715,17 +1771,22 @@ def stage_answer_option(task_id: int, seq: int, body: OptionBody, request: Reque
     opts = stage.get("options") or []
     if body.index >= len(opts):
         raise HTTPException(409, "no such option")
+    step = decide.before(task_id, _is_agent(request))
     t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
                     what="answer", expect_attempt=body.attempt)
     decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — gewählt: {opts[body.index]}",
                      task_id=task_id)
+    step("opt", f":{seq}:{body.attempt}:{body.index}", opts[body.index])
     return t
 
 
 @router.post("/{task_id}/stages/{seq}/skip")
 def stage_skip(task_id: int, seq: int, request: Request):
     _user_only(request, "Eine Stufe überspringen")
-    return _transition(task_id, tasks_db.skip_stage, seq, what="skip stage")
+    step = decide.before(task_id, _is_agent(request))
+    t = _transition(task_id, tasks_db.skip_stage, seq, what="skip stage")
+    step("skip", f":{seq}")
+    return t
 
 
 @router.post("/{task_id}/stages/{seq}/retry")
@@ -1733,8 +1794,10 @@ def stage_retry(task_id: int, seq: int, request: Request):
     """Run a halted stage again. Agents (the worker's auto-retry) only on a
     task that failed or hit the usage limit — not one the user stopped, not a
     stage that reported `blocked` (403)."""
+    step = decide.before(task_id, _is_agent(request))
     t = _transition(task_id, tasks_db.retry_stage, seq, what="retry stage", agent=_is_agent(request))
     _truncate_stream(task_id, f"stage_{seq}")
+    step("retry", f":{seq}")
     return t
 
 
@@ -1745,13 +1808,19 @@ def set_autopilot(task_id: int, body: AutopilotBody, request: Request):
 
 
 @router.post("/{task_id}/stop")
-def stop_pipeline(task_id: int):
+def stop_pipeline(task_id: int, request: Request):
     """Mark the pipeline blocked. A live agent cannot be cancelled; its
     callback is rejected because the stage is no longer running."""
-    return _transition(task_id, tasks_db.stop_pipeline, what="stop")
+    step = decide.before(task_id, _is_agent(request))
+    t = _transition(task_id, tasks_db.stop_pipeline, what="stop")
+    step("stop")
+    return t
 
 
 @router.post("/{task_id}/resume")
 def resume_pipeline(task_id: int, request: Request):
     _user_only(request, "Einen gestoppten Task fortsetzen")
-    return _transition(task_id, tasks_db.resume_pipeline, what="resume")
+    step = decide.before(task_id, _is_agent(request))
+    t = _transition(task_id, tasks_db.resume_pipeline, what="resume")
+    step("resume")
+    return t

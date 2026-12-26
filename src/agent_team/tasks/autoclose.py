@@ -411,6 +411,7 @@ def _objected(task_id: int, since: float) -> bool:
 
 
 def status() -> dict:
+    from . import decide  # late: it builds on this module
     cfg, rows = load_config(), audit()
     first: dict[int, float] = {}
     for r in rows:
@@ -425,4 +426,4 @@ def status() -> dict:
     shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
-            "log": shown[-20:][::-1]}
+            "answers": decide.status(rows), "log": shown[-20:][::-1]}

@@ -365,6 +365,9 @@ export interface LeadAutopilot {
   note: string
   max_closes: number
   trial: { cases: number; needed: number; objections: number[] }
+  /** Trial only: what it would have answered to stopped tasks, next to what I did. */
+  answers?: { same: number; different: number; unclear: number; open: number; void: number; left: number
+    log: { ts: number; task: number; title: string; guess: string; did: string | null; same: boolean | null }[] }
   log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch' | 'retest'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
 }
 
