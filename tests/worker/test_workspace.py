@@ -254,6 +254,11 @@ def test_root_repo_project(tmp_path, monkeypatch):
     assert len(workspace.apply(lay, 3, ENV)) == 2
     assert (main / "app" / "main.py").read_text() == "print(3)\n"
     assert (main / "README.md").read_text() == "root 2\n"
+    # "/data/" does not ignore the link, so the root always counts as dirty
+    st = workspace.state(lay, 3)["repos"]
+    assert st["."]["dirty"] and not st["."]["unsaved"] and not st["app"]["unsaved"]
+    (ws / "new.md").write_text("x\n")
+    assert workspace.state(lay, 3)["repos"]["."]["unsaved"]
     workspace.cleanup(lay, 3)
     assert not ws.exists()
 

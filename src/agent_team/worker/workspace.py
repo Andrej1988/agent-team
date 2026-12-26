@@ -379,7 +379,9 @@ def state(lay: Layout, task_id: int) -> dict:
     """What the branch holds compared to the live branch, per repo."""
     b = branch(task_id)
     repos = {}
-    for name, p in worktrees(lay, task_id):
+    trees = worktrees(lay, task_id)
+    subs = {f"{n}/" for n, _ in trees if n}
+    for name, p in trees:
         main = _main_repo(lay, name)
         try:
             base = live_branch(main)
@@ -389,8 +391,12 @@ def state(lay: Layout, task_id: int) -> dict:
         ahead = int(_git(main, "rev-list", "--count", f"{base}..{b}").strip() or 0)
         behind = int(_git(main, "rev-list", "--count", f"{b}..{base}").strip() or 0)
         stat = _git(main, "diff", "--shortstat", f"{base}...{b}").strip()
-        dirty = bool(_git(p, "status", "--porcelain").strip())
-        repos[name or "."] = {"base": base, "ahead": ahead, "behind": behind, "stat": stat, "dirty": dirty}
+        status = _git(p, "status", "--porcelain")
+        # dirty: anything at all, in a root repo also the links to the other
+        # repos (the test gate goes by it); unsaved: work of the task.
+        unsaved = bool(_unsaved(lay, p, status.splitlines(), subs if name == "" else set()))
+        repos[name or "."] = {"base": base, "ahead": ahead, "behind": behind, "stat": stat,
+                              "dirty": bool(status.strip()), "unsaved": unsaved}
     return {"branch": b, "workspace": str(lay.ws(task_id)), "repos": repos,
             "pending": any(r.get("ahead") for r in repos.values())}
 
@@ -441,7 +447,7 @@ def diff(lay: Layout, task_id: int) -> str:
 # never a half-written file.
 _STATE_LOCK = threading.RLock()
 # Written by the gates and "Übernehmen"; they survive ``write_state``.
-KEPT_KEYS = ("applied", "applied_at", "deploy_repos", "suites", "suites_baseline", "suites_evidence")
+KEPT_KEYS = ("deploy_all", "applied", "applied_at", "deploy_repos", "suites", "suites_baseline", "suites_evidence")
 
 
 def read_state(lay: Layout, task_id: int) -> dict:

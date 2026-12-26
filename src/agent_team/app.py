@@ -47,6 +47,7 @@ from contextlib import asynccontextmanager
 from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
+from .tasks import autoclose
 from .tasks import db as tasks_db
 from .tasks import mirror as task_mirror
 from .tasks import router as tasks_router
@@ -451,6 +452,34 @@ def list_projects() -> list[dict]:
     return [{"id": p.id, "name": p.name, "worker": p.worker, "tasks": p.tasks,
              "channels": [{"id": c.id, "label": c.label} for c in p.channels]}
             for p in projects.all_projects()]
+
+
+def _autopilot_project(project: str) -> projects.Project:
+    try:
+        p = projects.get(project)
+    except projects.UnknownProject:
+        raise HTTPException(404, f"unknown project {project!r}")
+    if not p.tasks:
+        raise HTTPException(404, f"project {project!r} has no tasks backend")
+    return p
+
+
+# Outside /p/<project>/api/ on purpose: agents do not reach the switch.
+@app.get("/api/lead-autopilot/{project}")
+def lead_autopilot(project: str) -> dict:
+    with projects.use(_autopilot_project(project)):
+        return autoclose.status()
+
+
+@app.post("/api/lead-autopilot/{project}")
+async def set_lead_autopilot(project: str, request: Request) -> dict:
+    p = _autopilot_project(project)
+    on = (await request.json()).get("on")
+    if not isinstance(on, bool):
+        raise HTTPException(400, "body must be {on: true|false}")
+    with projects.use(p):
+        autoclose.set_on(on)
+        return await asyncio.to_thread(autoclose.status)
 
 
 @app.get("/api/budget")

@@ -119,6 +119,10 @@ export const api = {
     start: (commit: string, wait = true) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit, wait }),
   },
   projects: () => get<ProjectInfo[]>('/api/projects'),
+  leadAutopilot: {
+    get: (project: string) => get<LeadAutopilot>(`/api/lead-autopilot/${project}`),
+    set: (project: string, on: boolean) => send<LeadAutopilot>(`/api/lead-autopilot/${project}`, 'POST', { on }),
+  },
   inboxChannels: () => get<InboxChannel[]>('/api/inbox/channels'),
   setInboxChannel: (id: string, mode: InboxMode) =>
     send<{ id: string; mode: InboxMode }>(`/api/inbox/channels/${encodeURIComponent(id)}`, 'POST', { mode }),
@@ -158,7 +162,7 @@ export const api = {
     createCustom: (body: { project: string; repo: string; title: string; message?: string }) =>
       send<ChatChannel>('/api/chat/custom', 'POST', body),
     archive: (c: string, archived: boolean) =>
-      send<{ archived: boolean }>(`/api/chat/${c}/archive`, 'POST', { archived }),
+      send<{ archived: boolean; autopilot_off?: boolean }>(`/api/chat/${c}/archive`, 'POST', { archived }),
     delete: (c: string, body: { seqs?: number[]; all_alerts?: boolean; all?: boolean }) =>
       send<{ deleted: number[] }>(`/api/chat/${c}/delete`, 'POST', body),
     permission: (c: string, req: string, decision: 'once' | 'always' | 'deny') =>
@@ -353,6 +357,15 @@ export interface ChatAutopilot {
   holdout_from: string | null
   wait: string | null
   journal: string
+}
+
+/** The lead's autopilot (closes finished tasks): switch, trial, record. */
+export interface LeadAutopilot {
+  on: boolean
+  note: string
+  max_closes: number
+  trial: { cases: number; needed: number; objections: number[] }
+  log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch'; task?: number; title?: string; on?: boolean; error?: string }[]
 }
 
 export interface ChatLive {

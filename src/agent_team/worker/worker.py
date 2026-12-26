@@ -1685,6 +1685,14 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         deploy = test_gate.deploy_repos(WS, tid)
     except Exception:  # noqa: BLE001 — unknown: the card keeps offering the deploy
         log.exception("[task %s] changed files not readable", tid)
+
+    def remember(st: dict) -> None:
+        """Every repo this task ever had to deploy, noted before anything
+        moves: a second apply sees only what the first one left. None =
+        unknown, and stays that way (tasks/autoclose.py)."""
+        known = st.get("deploy_all", None if st.get("applied") else [])
+        st["deploy_all"] = None if known is None or deploy is None else sorted({*known, *deploy})
+    workspace.update_state(WS, tid, remember)
     caller = suites.caller("apply", tid, on_wait=lambda ahead: _notify_task(
         tid, "🧪 Test-Lauf wartet", f"Vorher läuft noch: {ahead}"))
     if workspace.APPLY_MODE == "pr":

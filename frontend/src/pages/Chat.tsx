@@ -6,6 +6,7 @@ import {
   Globe, Repeat,
 } from 'lucide-react'
 import ContainerUsage from '../components/ContainerUsage'
+import LeadAutopilot from '../components/LeadAutopilot'
 import TaskStatusBar from '../components/tasks/TaskStatusBar'
 import { CARD_TASK, cardOutdated, mentionedActions, oldButton, replanHint, taskMovedOn } from '../components/tasks/cards'
 import { COMPLEXITY_LABEL } from '../components/tasks/Complexity'
@@ -740,6 +741,7 @@ export default function Chat() {
       setRuns((r) => ({ ...r, [sid]: r[sid] ?? 'requested' }))
     } catch (e) { setError(String(e)) }
   }
+  const [autopilotTick, setAutopilotTick] = useState(0)
   const toggleArchive = async (on: boolean) => {
     try {
       await api.chat.archive(channel, on)
@@ -827,6 +829,16 @@ export default function Chat() {
       if (fin && info?.project) {
         await api.chat.archive(`task-${info.project}-${fin[1]}`, true)
         await api.service.command(channel, { text: b.data, label: b.label.slice(0, 64), button_seq: seq })
+        return
+      }
+      // Record of a task the autopilot closed: bring its chat back (this also
+      // switches the autopilot off).
+      const un = /^unarchive:(\d+)$/.exec(b.data)
+      if (!service && un && info?.project) {
+        const r = await api.chat.archive(`task-${info.project}-${un[1]}`, false)
+        await api.service.command(channel, {
+          text: b.data, label: `${b.label} → wieder offen${r.autopilot_off ? ', Autopilot aus' : ''}`, button_seq: seq })
+        setAutopilotTick((n) => n + 1)
         return
       }
       if (b.data.startsWith('archive:')) {
@@ -1141,6 +1153,9 @@ export default function Chat() {
           <ContainerUsage key={channel} load={() => api.chat.containers(channel)}
             toggle={(on) => api.chat.pauseContainers(channel, on).catch((e) => { setError(String(e)); throw e })} />
         </div>
+      )}
+      {info?.lead && info.task_id == null && (
+        <LeadAutopilot key={info.project} project={info.project} refresh={`${autopilotTick}:${runReports}`} />
       )}
       {showSettings && info && (
         <SettingsPanel channel={channel} info={info} alertCount={alertCount} onClose={() => setShowSettings(false)}

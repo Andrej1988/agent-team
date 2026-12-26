@@ -1,0 +1,59 @@
+import { useEffect, useState } from 'react'
+import { ChevronDown, ChevronRight, Repeat } from 'lucide-react'
+import { api, type LeadAutopilot as State } from '../api/client'
+
+const when = (ts: number) => new Date(ts * 1000).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+
+function entry(e: State['log'][number]): string {
+  if (e.event === 'switch') return e.on ? 'eingeschaltet' : 'ausgeschaltet'
+  if (e.event === 'reopened') return `#${e.task} von dir wieder geöffnet, Autopilot aus`
+  if (e.event === 'failed') return `#${e.task} nicht abgeschlossen: ${e.error ?? 'Fehler'}`
+  return `#${e.task} ${e.title ?? ''} abgeschlossen`
+}
+
+/** Switch of the lead's autopilot, how its trial went and what it closed.
+    The list comes from the web app's own record, not from the chat. */
+export default function LeadAutopilot({ project, refresh }: { project: string; refresh: string }) {
+  const [s, setS] = useState<State | null>(null)
+  const [open, setOpen] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => { api.leadAutopilot.get(project).then(setS, () => setS(null)) }, [project, refresh])
+  if (!s) return null
+
+  const { cases, needed, objections } = s.trial
+  const trial = `${cases} von ${needed} Fällen` + (objections.length ? `, bei ${objections.map((t) => `#${t}`).join(', ')} wolltest du noch etwas` : ', keine Einwände')
+  const ready = cases >= needed && !objections.length
+  const toggle = () => {
+    if (!s.on && !window.confirm(`Autopilot einschalten? Der Lead schließt dann fertige Tasks selbst ab, wenn alle Prüfungen bestehen, höchstens ${s.max_closes} pro Lauf.`
+      + (ready ? '' : `\n\nDie Probe ist noch nicht bestanden: ${trial}.`))) return
+    setError('')
+    api.leadAutopilot.set(project, !s.on).then(setS, (e) => setError(String(e)))
+  }
+  return (
+    <div className="border-b border-slate-800 px-3 py-1 text-xs text-slate-400">
+      <div className="flex items-center gap-2">
+        <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex min-w-0 items-center gap-1 text-left hover:text-white">
+          {open ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
+          <Repeat size={12} className={`shrink-0 ${s.on ? 'text-amber-300' : ''}`} />
+          <span className="truncate">Autopilot {s.on ? 'an: schließt fertige Tasks selbst ab' : `aus${s.note ? ` (${s.note})` : ''} · Probe: ${trial}`}</span>
+        </button>
+        <button onClick={toggle} className={`ml-auto shrink-0 rounded border px-2 py-0.5 ${s.on
+          ? 'border-amber-500/70 text-amber-200' : 'border-slate-600 text-slate-300 hover:text-white'}`}>
+          {s.on ? 'Ausschalten' : 'Einschalten'}
+        </button>
+      </div>
+      {error && <div className="mt-1 text-rose-300">{error}</div>}
+      {open && (
+        <div className="max-h-48 overflow-y-auto py-1">
+          <p>Abschließen heißt: Der Chat eines erledigten Tasks wird archiviert. Öffnest du einen wieder, geht der Autopilot aus.
+            Einwände in der Probe zählen nur, wenn du im Task-Chat geschrieben oder dort etwas angetippt hast.</p>
+          {s.on && <p className="mt-1">Probe: {trial}</p>}
+          <ul className="mt-1 space-y-0.5">
+            {s.log.map((e, i) => <li key={`${e.ts}-${i}`}><span className="text-slate-500">{when(e.ts)}</span> {entry(e)}</li>)}
+            {!s.log.length && <li>Noch kein Eintrag.</li>}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}

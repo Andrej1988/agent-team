@@ -208,7 +208,7 @@ def test_archive_endpoint(chat_project, monkeypatch):
     monkeypatch.setattr(mod, "_jwks", object())
     monkeypatch.setattr(mod, "access_identity", lambda r: "me")
     c = TestClient(mod.app)
-    assert c.post("/api/chat/demo-chat/archive", json={"archived": True}).json() == {"archived": True}
+    assert c.post("/api/chat/demo-chat/archive", json={"archived": True}).json()["archived"] is True
     assert web.channel_summary(projects.get_channel("demo-chat"))["archived"] is True
     c.post("/api/chat/demo-chat/archive", json={"archived": False})
     assert chatlog.archived("demo-chat") is False

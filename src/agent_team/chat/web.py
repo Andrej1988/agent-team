@@ -317,10 +317,16 @@ async def check_alert(channel: str, request: Request) -> dict:
 @router.post("/api/chat/{channel}/archive")
 async def archive(channel: str, request: Request) -> dict:
     """Hide the channel from the list ({archived: true}) or bring it back."""
-    _channel(channel)
+    ch = _channel(channel)
     on = bool((await request.json()).get("archived", True))
     chatlog.set_archived(channel, on)
-    return {"archived": on}
+    off = False
+    if not on and ch.task_id is not None:
+        # Brought back what the lead's autopilot had closed: it switches off.
+        from ..tasks import autoclose  # tasks -> chat.web import cycle
+        with projects.use(ch.project):
+            off = autoclose.reopened(ch.task_id)
+    return {"archived": on, "autopilot_off": off}
 
 
 @router.post("/api/chat/{channel}/delete")
@@ -436,6 +442,8 @@ async def notify(project: str, channel: str, request: Request) -> Any:
     if ch.project != project:
         raise HTTPException(404, f"channel {channel!r} is not in project {project!r}")
     body = await request.json()
+    if isinstance(body, dict) and body.get("source") == "autopilot":
+        raise HTTPException(403, "source 'autopilot' is the web app's own")
     if not isinstance(body, dict) or not str(body.get("text") or "").strip():
         raise HTTPException(400, "body must be {text, title?, source?}")
     out = {"text": str(body["text"]), "title": body.get("title"), "source": body.get("source")}
