@@ -1,0 +1,182 @@
+"""The lead's small run: a task finished or stopped, its chat is quiet."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from agent_team.worker import lead, scouts
+
+H = 3600.0
+NOW = 1_800_000_000.0
+LEAD = {"id": "lead", "lead": True, "channel": "demo-lead", "every_hours": 24}
+DONE = {"id": 1, "title": "Export", "state": "done", "key": "k1", "summary": "Fertig.", "quiet_s": 2 * H}
+WAIT = {"id": 2, "title": "Import", "state": "waiting", "updated_at": "u1", "waits_for": "answer", "quiet_s": 2 * H}
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    """tick() against a fake web app, clock and agent."""
+    team = tmp_path / "team"
+    (team / "scouts").mkdir(parents=True)
+    ctl = tmp_path / "ctl"
+    monkeypatch.setattr(lead, "_event_checked", {})
+    monkeypatch.setattr(scouts, "_running", set())
+    monkeypatch.setattr(lead.pipeline, "load_role", lambda r: type("R", (), {"body": "LEAD"})())
+
+    class World:
+        scout = dict(LEAD)
+        now = NOW
+        budget = (True, "")
+        broken = False
+        answer = None
+
+        def __init__(self):
+            self.rows, self.gets, self.prompts, self.posts, self.full = [DONE], 0, [], [], 0
+            scouts.save_state(ctl, "lead", {"last_run": NOW - 5 * H})
+
+        @property
+        def state(self):
+            return scouts.load_state(ctl, "lead")
+
+        def tick(self, hours=0.0):
+            self.now += hours * H
+
+            async def go():
+                bg: set = set()
+                scouts.tick({"scouts": [self.scout]}, team, ctl, "x", str(tmp_path), "http://api", bg)
+                await asyncio.gather(*bg)
+            asyncio.run(go())
+            return len(self.prompts)
+
+    w = World()
+    monkeypatch.setattr(scouts.time, "time", lambda: w.now)
+    monkeypatch.setattr(scouts, "_budget_ok", lambda base: w.budget)
+
+    def get(base, path, timeout=30):
+        assert path == "/api/tasks/closeout"
+        w.gets += 1
+        return w.rows
+
+    async def agent(prompt, *a, **k):
+        w.prompts.append(prompt)
+        if w.broken:
+            raise RuntimeError("agent died")
+        out = w.answer or {"closeout": [{"id": 1, "note": "Fertig.", "open": ["Preis?"]}],
+                           "waiting": [{"id": 2, "note": "Antwort fehlt."}],
+                           "recommend": [{"id": 9, "note": "x"}], "create": [{"from": 1, "title": "Neu", "details": "d"}]}
+        return "# Lead\n```json\n" + json.dumps(out) + "\n```", {}
+
+    async def full(*a, **k):
+        w.full += 1
+    monkeypatch.setattr(lead, "_get", get)
+    monkeypatch.setattr(lead, "_post", lambda base, path, body: w.posts.append((path, body)))
+    monkeypatch.setattr(lead.tasks_api, "create_task", lambda *a, **k: pytest.fail("a small run creates nothing"))
+    monkeypatch.setattr(scouts, "_run_agent", agent)
+    monkeypatch.setattr(lead, "run_lead", full)
+    return w
+
+
+def test_finished_and_stopped_tasks_get_their_cards_and_nothing_else(world):
+    world.rows = [DONE, WAIT]
+    assert world.tick() == 1 and world.full == 0
+    assert [(p, b["title"]) for p, b in world.posts] == [
+        ("/api/notify/demo-lead", "Noch offen: #1 Export"), ("/api/notify/demo-lead", "Wartet auf dich: #2 Import")]
+    st = world.state
+    assert st["last_run"] == NOW - 5 * H          # the daily run keeps its time
+    assert st["closeout_keys"] == {"1": "k1"} and "running_since" not in st and "last_attempt" not in st
+    assert '"recommend"' not in world.prompts[0] and "{follow}" not in world.prompts[0]
+
+
+@pytest.mark.parametrize("quiet", [None, 0, H - 1])
+def test_waits_for_a_quiet_chat(world, quiet):
+    world.rows = [{**DONE, "quiet_s": quiet}]
+    assert world.tick() == 0
+
+
+def test_only_the_quiet_ones_are_shown(world):
+    world.rows = [DONE, {**DONE, "id": 3, "title": "Unruhig", "quiet_s": 60}]
+    world.tick()
+    assert "#1 Export" in world.prompts[0] and "Unruhig" not in world.prompts[0]
+
+
+def test_an_older_web_app_starts_nothing(world):
+    world.rows = [{k: v for k, v in DONE.items() if k != "quiet_s"}]
+    assert world.tick() == 0
+
+
+def test_one_state_starts_one_run(world):
+    world.tick()
+    assert world.tick(3) == 1
+    world.rows = [{**DONE, "key": "k2"}]
+    assert world.tick(3) == 2
+
+
+@pytest.mark.parametrize("how", ["error", "skipped", "no block"])
+def test_no_loop_when_the_run_brings_nothing(world, how):
+    world.broken = how == "error"
+    world.answer = {"closeout": []} if how == "skipped" else None
+    if how == "no block":
+        world.answer = "kaputt"
+    world.tick()
+    assert world.posts == [] and world.tick(3) == 1
+    assert "closeout_keys" not in world.state     # still new to the daily run
+
+
+def test_two_hours_between_runs_and_then_bundled(world):
+    world.tick()
+    world.rows = [{**DONE, "id": 3, "key": "a"}]
+    assert world.tick(1) == 1
+    world.rows = [{**DONE, "id": i, "key": "a"} for i in (3, 4)]
+    assert world.tick(1.1) == 2
+    assert "#3" in world.prompts[1] and "#4" in world.prompts[1]
+
+
+def test_not_right_after_the_daily_run(world, tmp_path):
+    scouts.save_state(tmp_path / "ctl", "lead", {"last_run": NOW - H})
+    assert world.tick() == 0 and world.gets == 0
+    assert world.tick(1.1) == 1
+
+
+def test_the_web_app_is_asked_every_ten_minutes_at_most(world):
+    world.rows = []
+    world.tick()
+    world.tick(0.1)
+    assert world.gets == 1
+    world.tick(0.1)
+    assert world.gets == 2
+
+
+def test_the_daily_run_goes_first(world):
+    assert world.tick(20) == 0 and world.full == 1
+
+
+def test_budget_holds_it_and_the_task_is_not_used_up(world):
+    world.budget = (False, "Wochenlimit")
+    assert world.tick() == 0 and "event_keys" not in world.state
+    world.budget = (True, "")
+    assert world.tick(0.2) == 1
+
+
+@pytest.mark.parametrize("change", [{"events": False}, {"channel": None}, {"lead": False}])
+def test_switched_off(world, change):
+    world.scout = {**LEAD, **change}
+    assert world.tick() == 0 and world.gets == 0
+
+
+def test_clean_task_is_nominated(world, monkeypatch):
+    asked = []
+    monkeypatch.setattr(lead, "autoclose", lambda base, tid, body: asked.append(tid) or ("closed", []))
+    world.answer = {"closeout": [{"id": 1, "note": "n", "did": "d", "why": "w", "open": [], "decision": [],
+                                  "check_later": [], "leftover": [], "discuss": False}]}
+    world.tick()
+    assert asked == [1] and world.posts == [] and world.state["closeout_keys"] == {"1": "k1"}
+
+
+def test_the_daily_prompt_kept_its_rules():
+    p = lead.build_prompt(LEAD, "x", [], [], "", {}, "", "")
+    for part in ('also goes into "create"', '"check_later": anything', "Stopped tasks waiting", "Only report what is still"):
+        assert p.count(part) == 1
+    assert "{follow}" not in p and "SITTING_RULES" not in p and '{"recommend"' in p

@@ -150,6 +150,8 @@ scouts:
     role: lead
     lead: true
     every_hours: 24
+    events: true                # Standard: dazwischen kleine Läufe, wenn ein Task fertig ist
+                                # oder wartet (docs/TASKS-V2.md); false = nur im Takt
     channel: myproject-lead
   - id: weekly-report           # Wochenbericht im Lead-Kanal
     role: lead
