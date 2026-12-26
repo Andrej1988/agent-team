@@ -36,7 +36,7 @@ def measure(hours=1.0):
 def limit(hours=1.0, ids="TESTS-ZEITLIMIT-app"):
     tid = finished()
     sql("UPDATE tasks SET status='blocked', updated_at=?, stop_reason=? WHERE id=?", iso(hours),
-        f"implementation-engineer cited the same unresolved finding(s) twice: {ids}", tid)
+        f"implementation-engineer {db.STUCK_REASON}{ids}", tid)
     stage(tid, 1, verdict="fail", findings_json=json.dumps(
         [{"id": i, "severity": "high", "text": "x", "resolved": False} for i in ids.split(", ")]))
     stage(tid, 2, status="pending")
@@ -81,6 +81,26 @@ def test_the_same_limit_twice_runs_the_stage_again(auto):
     assert retests.tick() == [tid] and db.get_task(tid)["status"] == "running"
 
 
+def test_recognises_what_the_gates_really_write(auto, monkeypatch):
+    """Through complete_stage, not with a stop reason made up here."""
+    from test_pipeline_backend import _suite_repos, make_pipeline, stage_text
+    monkeypatch.setattr(db, "DEFAULT_AUTOPILOT", "off")    # stages are started by hand here
+    hung = _suite_repos(demo_app={"kind": "timeout", "first_kind": "timeout"})
+    t = make_pipeline(db, ["implementation-engineer", "implementation-engineer", "reviewer"], max_rounds=5)[0]["id"]
+    for seq in (1, 2):
+        sql("UPDATE tasks SET status='plan_ready' WHERE id=?", t)
+        db.request_next_stage(t)
+        r = db.complete_stage(t, seq, 1, stage_text("pass", "done"), hung)
+    assert r["status"] == "blocked"
+    sql("UPDATE tasks SET updated_at=? WHERE id=?", iso(1), t)
+    assert retests.cut_off(db.get_task(t), db.list_stages(t))["kind"] == "limit"
+
+    t = make_pipeline(db, ["implementation-engineer", "reviewer"])[0]["id"]
+    db.request_next_stage(t)
+    db.complete_stage(t, 1, 1, stage_text("pass", "done"), _suite_repos(demo_app={"kind": "infra"}))
+    assert retests.cut_off(db.get_task(t), db.list_stages(t))["kind"] == "measure"
+
+
 def test_repeats_the_users_tap(auto):
     tid = apply()
     assert retests.tick() == [tid] and trigger(tid).exists()
@@ -122,8 +142,8 @@ NOT_MEASURE = {
 }
 NOT_LIMIT = {
     **NOT_STAGE,
-    "red tests too": lambda t: sql("UPDATE tasks SET stop_reason='x cited the same unresolved finding(s) twice: "
-                                   "TESTS-ZEITLIMIT-app, TESTS-lib' WHERE id=?", t),
+    "red tests too": lambda t: sql("UPDATE tasks SET stop_reason=? WHERE id=?",
+                                   f"x {db.STUCK_REASON}TESTS-ZEITLIMIT-app, TESTS-lib", t),
     "red in the last run": lambda t: stage(t, 1, findings_json=json.dumps(
         [{"id": "TESTS-lib", "severity": "high", "text": "x", "resolved": False}])),
     "stopped by the user": lambda t: sql("UPDATE tasks SET stop_reason='stopped by user' WHERE id=?", t),

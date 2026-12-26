@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -39,7 +38,6 @@ GIVE_UP_S = 12 * 3600.0     # no room for so long: the user's card after all
 MAX_LOAD = 1.25             # load average (5 min) per CPU
 MIN_FREE = 0.15             # share of the memory that is available
 
-_LIMIT_RE = re.compile(r"cited the same unresolved finding\(s\) twice: (.+)$")
 WHAT = {"measure": "Die Tests von Stufe {seq} laufen noch einmal, der Agent nicht.",
         "limit": "Stufe {seq} läuft noch einmal und misst danach neu.",
         "apply": "Dein „Übernehmen“ läuft noch einmal, mit neuer Messung."}
@@ -115,14 +113,14 @@ def _stage_cut_off(task: dict, stages: list[dict]) -> Optional[dict]:
             return {"kind": "measure", "spot": f"stage:{s['seq']}", "at": autoclose._when(s.get("updated_at")),
                     "seq": s["seq"], "attempt": s["attempt"]}
     if status == "blocked":
-        ids = _LIMIT_RE.search(task.get("stop_reason") or "")
+        ids = (task.get("stop_reason") or "").partition(tasks_db.STUCK_REASON)[2]
         s = next((s for s in reversed(stages) if s["status"] not in ("pending", "skipped")), None)
-        if (ids and all(x.strip().startswith("TESTS-ZEITLIMIT-") for x in ids[1].split(",")) and s
+        if (ids and all(x.strip().startswith(tasks_db.LIMIT_FINDING) for x in ids.split(",")) and s
                 and s["role"] not in agent_roles.CONFIRM_ROLES and tasks_db.stage_retryable(status, s, stages)
                 # red tests or a finding beside the time limit: not only the machine's fault
                 and not any(isinstance(f, dict) and not f.get("resolved")
                             and str(f.get("severity") or "").lower() in ("high", "critical")
-                            and not str(f.get("id")).startswith("TESTS-ZEITLIMIT-") for f in s.get("findings") or [])):
+                            and not str(f.get("id")).startswith(tasks_db.LIMIT_FINDING) for f in s.get("findings") or [])):
             return {"kind": "limit", "spot": f"stage:{s['seq']}", "at": autoclose._when(task.get("updated_at")),
                     "seq": s["seq"]}
     return None

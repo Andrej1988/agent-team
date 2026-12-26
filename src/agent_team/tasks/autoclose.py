@@ -45,6 +45,10 @@ TRIAL_CASES = 30        # "would have closed" cases before switching on is advis
 OPEN_FIELDS = {"decision": "Entscheidung für dich", "check_later": "später prüfen",
                "leftover": "Rest ohne Task"}
 
+# Findings of these severities are still open work. Stages store "med"
+# (stage_result), the test gates "medium" (tasks/db.py).
+OPEN_SEVERITIES = ("med", "medium", "high", "critical")
+
 _lock = threading.Lock()
 
 
@@ -259,8 +263,8 @@ def _finding_refusals(stages: list[dict], tasks: dict[str, dict]) -> list[str]:
     last = max(gates, default=0)
     n = sum(1 for s in stages if s["status"] == "done" and s["seq"] >= last for f in s.get("findings") or []
             if isinstance(f, dict) and not f.get("resolved")
-            and (str(f.get("severity") or "").lower() in ("high", "critical")
-                 or (str(f.get("severity") or "").lower() == "medium" and finding_label(s["seq"], f) not in tasks)))
+            and str(f.get("severity") or "").lower() in OPEN_SEVERITIES
+            and (str(f.get("severity")).lower() in ("high", "critical") or finding_label(s["seq"], f) not in tasks))
     return [f"offene Befunde im letzten Review oder danach ({n})"] if n else []
 
 

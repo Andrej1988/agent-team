@@ -6,6 +6,7 @@ roles come from the fixture team (tests/fixtures/team-trading).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -246,6 +247,56 @@ def test_release_stage_gets_commit_rules():
     p = pipeline.build_stage_prompt(task, stage, [stage], role, frozenset({"integration-ops"}))
     assert "Task #5: Test-DB" in p and "Do not push" in p
     assert "Do not push" not in pipeline.build_stage_prompt(task, stage, [stage], role, frozenset())
+
+
+def _hint(seq, role, hint, status="done", verdict="pass", **kw):
+    out = ("# Stage result\n```json\n" + json.dumps({"verdict": verdict, "summary": "s", "next_hint": hint}) + "\n```")
+    return _stage(seq, role, status, verdict=verdict, output=out, **kw)
+
+
+def _release_prompt(history, role="integration-ops"):
+    me = _stage(len(history) + 1, role, "running")
+    return pipeline.build_stage_prompt(_task(), me, [*history, me], pipeline.load_role(role),
+                                       frozenset({"integration-ops", "live-release"}))
+
+
+def _notes(prompt):
+    return prompt.partition(pipeline.RELEASE_NOTES_TITLE)[2].partition("\n### ")[0]
+
+
+def test_release_stage_sees_the_deploy_notes_of_every_stage():
+    history = [_hint(1, "implementation-engineer", "rebuild ALL data containers"),
+               _hint(2, "test-engineer", ""), _hint(3, "test-engineer", "restart the api"),
+               _hint(4, "reviewer", "ready", verdict="pass")]
+    notes = _notes(_release_prompt(history))
+    assert "rebuild ALL data containers" in notes and "restart the api" in notes
+    assert notes.index("Stage 1 implementation-engineer") < notes.index("Stage 3 test-engineer")
+    assert "Stage 2" not in notes
+    # only release stages get the list
+    me = _stage(5, "reviewer", "running")
+    p = pipeline.build_stage_prompt(_task(), me, [*history, me], pipeline.load_role("reviewer"))
+    assert pipeline.RELEASE_NOTES_TITLE not in p
+
+
+def test_release_notes_start_after_the_last_deploy_of_the_same_role():
+    history = [_hint(1, "implementation-engineer", "first change"), _hint(2, "integration-ops", "watch it", verdict="pass"),
+               _hint(3, "implementation-engineer", "second change"), _hint(4, "reviewer", "ok")]
+    notes = _notes(_release_prompt(history))
+    assert "first change" not in notes and "second change" in notes
+    assert "watch it" in notes               # what the last deploy left for the next one
+    # going live after the paper deploy needs all of them
+    live = _notes(_release_prompt(history, "live-release"))
+    assert "first change" in live and "second change" in live
+    # a deploy that failed or was skipped did not use them up
+    for status, verdict in (("done", "fail"), ("skipped", None), ("failed", None)):
+        history[1] = _hint(2, "integration-ops", "", status=status, verdict=verdict)
+        assert "first change" in _notes(_release_prompt(history))
+
+
+def test_release_notes_without_usable_hints_leave_no_section():
+    history = [_stage(1, "implementation-engineer", "done", output="no block at all"),
+               _stage(2, "reviewer", "done", output=None)]
+    assert pipeline.RELEASE_NOTES_TITLE not in _release_prompt(history)
 
 
 def test_release_stage_deploys_with_the_local_docker_cli(monkeypatch):

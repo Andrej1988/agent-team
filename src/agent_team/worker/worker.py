@@ -347,7 +347,8 @@ GC = docker_gc.config(TEAM, LIVE_SUITES["channel"] or next(
      and s.get("channel")), ""))
 COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
 # Roles that only run when the task changed code (``code_only_roles: [test-engineer]``):
-# otherwise the worker passes the stage itself, no agent.
+# otherwise the worker passes the stage itself, no agent (after finished
+# implementation work, see _work_before).
 CODE_ONLY_ROLES = {str(r) for r in TEAM.get("code_only_roles") or []}
 # The plan's closing role (team.yaml final, e.g. reviewer): before it runs the
 # task branch is brought up to date with the live branch (_sync_live), so the
@@ -1294,6 +1295,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         try:
             if role.id in CONFIRM_ROLES and workspace.APPLY_MODE != "pr":
                 if WS.ws(tid).exists():
+                    await asyncio.to_thread(_refuse_unreviewed, tid, stages, seq)
                     err = await _sync_live(task, stages, kind, identity,
                                            "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.")
                     if err:
@@ -1337,7 +1339,7 @@ async def stage_one(task: dict, stage: dict) -> None:
             except Exception:  # noqa: BLE001 — already completed, or the web app is down
                 log.exception("[task %s] failed to mark %s failed", tid, kind)
         return
-    if isolated and role.id in CODE_ONLY_ROLES and not answer:
+    if isolated and role.id in CODE_ONLY_ROLES and not answer and _work_before(stages, seq):
         try:
             changed = await asyncio.to_thread(test_gate.code_changed, WS, tid)
         except Exception:  # noqa: BLE001 — cannot tell: let the stage run
@@ -1566,6 +1568,42 @@ def _last_implement(tid: int, seq: int) -> bool:
         return test_gate.last_implement(tasks_api.list_stages(tid), seq, is_impl)
     except Exception:  # noqa: BLE001 — cannot tell: run them (never skip by mistake)
         return True
+
+
+def _just_reviewed(before: list[dict]) -> bool:
+    """The last stage that ran, deploys aside, is a passed final review. One
+    that failed or was skipped after its start may have left files too."""
+    ran = [s for s in before if s.get("role") not in CONFIRM_ROLES
+           and (s.get("status") != "skipped" or s.get("started_at"))]
+    last = max(ran, key=lambda s: int(s["seq"]), default={})
+    return (last.get("role"), last.get("status"), last.get("verdict")) == (FINAL_ROLE, "done", "pass")
+
+
+def _refuse_unreviewed(tid: int, stages: list[dict], seq: int) -> None:
+    """Operations work may deploy before its review (tasks/db._only_operations),
+    because no implementation stage ran. Any other stage can still leave files
+    in the worktree, and the release would commit and apply them unseen: look
+    at the worktree itself. Raises GitError; nothing has moved then."""
+    before = [s for s in stages if int(s["seq"]) < seq]
+    if (FINAL_ROLE is None
+            or any(s.get("kind") == pipeline.KIND_IMPLEMENT and s.get("role") not in CONFIRM_ROLES for s in before)
+            or _just_reviewed(before)):
+        return
+    repos = workspace.state(WS, tid)["repos"]
+    found = [f"{name} ({r['error']})" if r.get("error") else name for name, r in repos.items()
+             if r.get("error") or r.get("ahead") or r.get("unsaved")]
+    if found:
+        raise workspace.GitError(
+            f"Im Arbeitsordner liegen Änderungen, die niemand geprüft hat: {', '.join(found)}. "
+            f"Bitte neu planen, mit {FINAL_ROLE} vor dieser Stufe.")
+
+
+def _work_before(stages: list[dict], seq: int) -> bool:
+    """Did an implementation stage finish before this one? Only then does "no
+    code changed" mean there is nothing to test. A task that starts with its
+    test stage asks for the tests themselves."""
+    return any(s.get("kind") == pipeline.KIND_IMPLEMENT and s.get("status") == "done" and int(s["seq"]) < seq
+               and s.get("role") not in CONFIRM_ROLES and s.get("role") not in CODE_ONLY_ROLES for s in stages)
 
 
 def _queue_note(tid: int, kind: str):

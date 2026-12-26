@@ -214,6 +214,8 @@ LOCKS = {
     "live repo deployed": (lambda t: state(t, deploy_all=["demo-monitoring", "demo-swing"]), "Live-Repo"),
     "open finding in the last review": (lambda t: stage(t, 2, findings_json=json.dumps(
         [{"id": "F1", "severity": "high", "text": "x", "resolved": False}])), "offene Befunde"),
+    "open medium finding, as stages store it": (lambda t: stage(t, 2, findings_json=json.dumps(
+        [{"id": "F1", "severity": "med", "text": "x", "resolved": False}])), "offene Befunde"),
     "agent woke up later": (lambda t: say(t, (2, "busy", {"busy": True}), (2, "assistant", {"text": "Soll ich?"}),
                                           (2, "busy", {"busy": False})), "ging es nach der Zusammenfassung weiter"),
     "question ran out": (lambda t: say(t, (3, "question", {"req_id": "q", "questions": []}),
@@ -269,7 +271,7 @@ def follow(tid, title="Rest", status=None):
 def test_points_with_a_follow_up_do_not_hold_the_task(env):
     tid = finished()
     summarized(tid, leftover=["Datenlücke  im Mai"])          # the task chat's words, other spacing
-    stage(tid, 2, findings_json=json.dumps([{"id": "F1", "severity": "medium", "text": "x", "resolved": False}]))
+    stage(tid, 2, findings_json=json.dumps([{"id": "F1", "severity": "med", "text": "x", "resolved": False}]))
     lead = {**NOTHING, "check_later": ["ersten Lauf ansehen"]}
     f = follow(tid)
     claims = [{"point": p, "task": f} for p in ("Datenlücke im Mai", "ersten Lauf ansehen", "Stufe 2 F1")]

@@ -18,7 +18,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 from zoneinfo import ZoneInfo
 
 from .. import projects
@@ -931,7 +931,7 @@ def session_dir(task_id: int) -> Path:
 #     last Y after the last X passed
 #   * fail => round_count += 1 and the orchestrator re-plans the pending
 #     tail; > max_rounds, > max_stages, budget exceeded, or the same role
-#     citing the same unresolved finding twice => blocked
+#     failing again over the same unresolved finding (_stuck_findings) => blocked
 #   * autopilot never starts an implement stage on its own when the task
 #     touches a live-bot repo — except at level 'full-bots', whose implement
 #     stages the worker runs hands-off (no commit, no running containers)
@@ -1057,11 +1057,21 @@ def _set_task(cx: sqlite3.Connection, task_id: int, now: str, **fields: Any) -> 
     cx.execute(f"UPDATE tasks SET {sets} WHERE id=?", (*fields.values(), now, task_id))
 
 
-def _normalise_stages(stages: list[dict]) -> list[dict]:
+def _only_operations(before: list[dict], deploy: list[dict]) -> bool:
+    """Nothing to review before this deploy: no stage that changes files ran or
+    is planned before it, and every stage of it needs the user's click. A stage
+    that was started counts, whatever became of it: it may have left changes."""
+    closing = agent_roles.FINAL_MAY_FOLLOW | agent_roles.CONFIRM_ROLES
+    return (all(s["role"] in agent_roles.CONFIRM_ROLES for s in deploy)
+            and not any(s["kind"] == "implement" and s["role"] not in closing for s in before))
+
+
+def _normalise_stages(stages: list[dict], history: Iterable[dict] = ()) -> list[dict]:
     """Validate roles against the catalog and enforce the plan invariants on
     a (pending) tail: every follow-up trigger (e.g. backtest-engineer)
     is eventually followed by its follow-up role (backtest-auditor), and the
-    tail ends with the final role (reviewer). Returns
+    tail ends with the final role (reviewer). ``history``: the task's stages
+    that already ran. Returns
     [{role, kind, goal, model}]; raises TransitionError on an unknown role."""
     out: list[dict] = []
     for s in stages or []:
@@ -1101,22 +1111,26 @@ def _normalise_stages(stages: list[dict]) -> list[dict]:
         # "… → deploy → review" (the planner put the deploy first): the user
         # must approve a reviewed result, so the trailing review moves before
         # the deploy block. Paper flows (deploy → paper-reviewer → …) keep
-        # their order: there the deploy is not directly before the end.
+        # their order: there the deploy is not directly before the end. So does
+        # operations work without any code change: the review checks its result,
+        # before it there would be nothing to look at.
         k = len(out)
         while k > 0 and out[k - 1]["role"] == final.role:
             k -= 1
         m = k
         while m > 0 and out[m - 1]["role"] in agent_roles.FINAL_MAY_FOLLOW:
             m -= 1
-        if k < len(out) and m < k:
+        if k < len(out) and m < k and not _only_operations([*history, *out[:m]], out[m:k]):
             out = out[:m] + out[k:] + out[m:k]
         tail = [s["role"] for s in out]
         follow_ok = agent_roles.FINAL_MAY_FOLLOW
         if tail[-1] in follow_ok:
             # e.g. … reviewer → release-manager: the review must come before
-            # the first trailing stage.
+            # the first trailing stage, and after the last one that changes files.
             first = next(i for i in range(len(tail)) if all(r in follow_ok for r in tail[i:]))
-            if final.role not in tail[:first]:
+            changed = max((i for i, s in enumerate(out[:first])
+                           if s["kind"] == "implement" and s["role"] not in follow_ok), default=0)
+            if final.role not in tail[changed:first]:
                 r = by_id[final.role]
                 out.insert(first, {"role": r.id, "kind": r.kind, "goal": final.goal, "model": None})
         elif tail[-1] != final.role:
@@ -1399,13 +1413,13 @@ def update_plan(
         task = _task_row(cx, task_id)
         if not task or task["mode"] != "pipeline" or task["status"] not in PLAN_EDITABLE_STATUS:
             return None
-        tail = _normalise_stages(stages)
+        history = [s for s in _stage_rows(cx, task_id) if s["status"] != "pending"]
+        tail = _normalise_stages(stages, history)
         plan = task["plan"]
         rounds = int(max_rounds or plan["max_rounds"])
         stage_cap = int(max_stages or plan["max_stages"])
         if rounds < 1 or stage_cap < 1:
             raise TransitionError("max_rounds and max_stages must be >= 1")
-        history = [s for s in _stage_rows(cx, task_id) if s["status"] != "pending"]
         if len(history) + len(tail) > stage_cap:
             raise TransitionError(
                 f"plan would have {len(history) + len(tail)} stages, limit is {stage_cap}"
@@ -1763,7 +1777,7 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
                 )
             return _task_row(cx, task_id)
         try:
-            tail = _normalise_stages(parsed["stages"])
+            tail = _normalise_stages(parsed["stages"], history)
         except TransitionError as e:
             _set_task(cx, task_id, now, status="failed", plan_json=plan_json, error=f"Orchestrator plan rejected: {e}")
             return _task_row(cx, task_id)
@@ -1826,7 +1840,34 @@ def _finding_prefix(role: str) -> str:
 
 # Findings the worker adds for the reviewer: they leave the verdict alone, so
 # seeing one again in the next round is no "same finding twice".
+# tasks/retests.py recognises a stop over cut-off test runs by these two.
+STUCK_REASON = "failed again over the same unresolved finding(s): "
+LIMIT_FINDING = "TESTS-ZEITLIMIT-"
 _NOTE_FINDINGS = ("TESTS-BEKANNT-", "TESTS-LEER-", "TESTS-ABDECKUNG-", "TESTS-NACHWEIS")
+
+
+def _stuck_findings(stage: dict, findings: list[dict], stages: list[dict]) -> list[str]:
+    """Ids of the open findings that show this role going in circles: a high one
+    in two failed runs in a row, any other but ``low`` in three. A run that
+    passed ends the row: what it let through was accepted, and seeing it again
+    next to a new problem is no loop. ``low`` never stops a task (max_rounds
+    still does)."""
+    runs = sorted((s for s in stages if s["role"] == stage["role"] and s["status"] == "done"
+                   and s["seq"] < stage["seq"]), key=lambda s: s["seq"], reverse=True)
+    before: list[set] = []                  # open ids of the failed runs right before, newest first
+    for s in runs[:2]:
+        if s["verdict"] == "pass":
+            break
+        before.append({f.get("id") for f in s["findings"] if isinstance(f, dict) and not f.get("resolved")})
+    stuck = set()
+    for f in findings:
+        fid, severity = f.get("id"), f.get("severity")
+        if not fid or f.get("resolved") or fid.startswith(_NOTE_FINDINGS) or severity == "low":
+            continue
+        need = 1 if severity == "high" else 2
+        if len(before) >= need and all(fid in ids for ids in before[:need]):
+            stuck.add(fid)
+    return sorted(stuck)
 
 
 def _suite_gate(res, evidence: Optional[dict]) -> None:
@@ -1875,7 +1916,7 @@ def _suite_gate(res, evidence: Optional[dict]) -> None:
     for repo in hung:
         v = repos[repo]
         res.findings = list(res.findings) + [{
-            "id": f"TESTS-ZEITLIMIT-{repo}", "severity": "high", "resolved": False,
+            "id": f"{LIMIT_FINDING}{repo}", "severity": "high", "resolved": False,
             "text": (f"Test-Suite {repo} zweimal nicht fertig geworden ({v.get('summary') or 'Zeitlimit'}): vermutlich "
                      "ein hängender oder viel zu langsamer Test. "
                      + (f"Zuletzt lief: {v['last_test']}. " if v.get("last_test")
@@ -2151,24 +2192,10 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                        "Versuche wären Anpassung an die Testdaten (multiple testing). Idee verwerfen "
                        "oder mit neuer Hypothese als eigenen Task starten.")
                 return _task_row(cx, task_id)
-            prev = [
-                s for s in stages
-                if s["role"] == stage["role"] and s["status"] == "done" and s["seq"] < seq
-            ]
-            if prev:
-                prev_open = {
-                    f.get("id") for f in max(prev, key=lambda s: s["seq"])["findings"]
-                    if isinstance(f, dict) and not f.get("resolved")
-                }
-                cur_open = {f["id"] for f in res.findings if not f.get("resolved")}
-                repeated = sorted(x for x in (prev_open & cur_open)
-                                  if x and not x.startswith(_NOTE_FINDINGS))
-                if repeated:
-                    _block(
-                        f"{stage['role']} cited the same unresolved finding(s) twice: "
-                        + ", ".join(repeated)
-                    )
-                    return _task_row(cx, task_id)
+            stuck = _stuck_findings(stage, res.findings, stages)
+            if stuck:
+                _block(f"{stage['role']} {STUCK_REASON}" + ", ".join(stuck))
+                return _task_row(cx, task_id)
             if rounds > int(plan["max_rounds"]):
                 _block(f"max_rounds exceeded: {rounds} failed stages > {plan['max_rounds']}")
                 return _task_row(cx, task_id)

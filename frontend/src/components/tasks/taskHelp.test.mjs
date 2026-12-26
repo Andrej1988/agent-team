@@ -71,9 +71,15 @@ test('explicit round limit does not require a reviewer phrase', () => {
 })
 
 test('repeated findings need an investigation, not blind retries', () => {
-  const result = taskHelp(task({ stop_reason: 'test-engineer cited the same unresolved finding(s) twice: TEST-3' }), [])
-  assert.equal(result.title, 'Derselbe Fehler besteht weiterhin')
-  assert.match(result.next, /gezielten Korrekturschritt/)
+  for (const reason of [
+    'test-engineer failed again over the same unresolved finding(s): TEST-3',
+    'backtest-auditor failed again over the same unresolved finding(s): GATE-dsr',
+    'test-engineer cited the same unresolved finding(s) twice: TEST-3', // stored by older versions
+  ]) {
+    const result = taskHelp(task({ stop_reason: reason }), [])
+    assert.equal(result.title, 'Derselbe Fehler besteht weiterhin')
+    assert.match(result.next, /gezielten Korrekturschritt/)
+  }
 })
 
 test('a manual stop gives resume instructions', () => {

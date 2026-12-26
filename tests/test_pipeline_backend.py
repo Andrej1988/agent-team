@@ -555,23 +555,60 @@ def test_autopilot_resumes_after_regate(db):
     assert g["status"] == "running" and _running(db, t["id"])[0]["seq"] == 2
 
 
-def test_same_unresolved_finding_twice_blocks(db):
-    t, _ = make_pipeline(db, ["backtest-engineer"])
-    run_and_complete(db, t["id"], "pass")  # backtest-engineer
-    r = run_and_complete(db, t["id"], "fail", findings=[{"id": "AUD-1", "text": "look-ahead"}])  # auditor
+def _review_rounds(db, *rounds):
+    """One review per round; each round = (verdict, finding). Returns the task
+    after the last one."""
+    t, _ = make_pipeline(db, ["reviewer"], max_rounds=9, max_stages=40)
+    for i, (verdict, finding) in enumerate(rounds):
+        if i:
+            assert r["status"] == "planning"
+            db.complete_plan(t["id"], plan_text([{"role": "reviewer", "goal": "again"}]))
+        r = run_and_complete(db, t["id"], verdict, findings=[finding])
+    return r
+
+
+def _f(severity=None, **kw):
+    return {"id": "REV-1", "text": "bug", **({"severity": severity} if severity else {}), **kw}
+
+
+def test_same_high_finding_twice_blocks(db):
+    r = _review_rounds(db, ("fail", _f("high")), ("fail", _f("high", text="still there")))
+    assert r["status"] == "blocked" and "REV-1" in r["stop_reason"]
+    # a finding marked resolved in between is a new one
+    r = _review_rounds(db, ("fail", _f("high", resolved=True)), ("fail", _f("high")))
     assert r["status"] == "planning"
-    db.complete_plan(t["id"], plan_text([{"role": "backtest-engineer", "goal": "fix"}]))
-    run_and_complete(db, t["id"], "pass")  # fixed backtest
-    r = run_and_complete(db, t["id"], "fail", findings=[{"id": "AUD-1", "text": "still look-ahead"}])
-    assert r["status"] == "blocked" and "AUD-1" in r["stop_reason"]
-    # a *different* finding would have re-gated instead
-    t2, _ = make_pipeline(db, ["backtest-engineer"])
-    run_and_complete(db, t2["id"], "pass")
-    run_and_complete(db, t2["id"], "fail", findings=[{"id": "AUD-1", "text": "a", "resolved": True}])
-    db.complete_plan(t2["id"], plan_text([{"role": "backtest-engineer"}]))
-    run_and_complete(db, t2["id"], "pass")
-    r = run_and_complete(db, t2["id"], "fail", findings=[{"id": "AUD-1", "text": "a"}])
-    assert r["status"] == "planning"  # previous AUD-1 was marked resolved
+
+
+def test_a_low_finding_never_stops_the_task(db):
+    assert _review_rounds(db, *[("fail", _f("low"))] * 4)["status"] == "planning"
+
+
+@pytest.mark.parametrize("severity", [None, "med"])
+def test_a_medium_finding_blocks_after_three_failed_rounds(db, severity):
+    assert _review_rounds(db, *[("fail", _f(severity))] * 2)["status"] == "planning"
+    r = _review_rounds(db, *[("fail", _f(severity))] * 3)
+    assert r["status"] == "blocked" and "REV-1" in r["stop_reason"]
+
+
+def test_a_note_the_role_had_passed_with_does_not_block(db):
+    t, _ = make_pipeline(db, ["implementation-engineer", "reviewer", "implementation-engineer", "reviewer"],
+                         max_rounds=9)
+    note = {"id": "REV-1", "severity": "high", "text": "known, accepted by the user"}
+    run_and_complete(db, t["id"], "pass")
+    run_and_complete(db, t["id"], "pass", findings=[note])
+    run_and_complete(db, t["id"], "pass")
+    r = run_and_complete(db, t["id"], "fail",
+                         findings=[note, {"id": "REV-2", "severity": "high", "text": "new bug"}])
+    assert r["status"] == "planning"
+
+
+def test_round_limit_still_stops_a_loop_of_low_findings(db):
+    t, _ = make_pipeline(db, ["reviewer"], max_rounds=2)
+    for _ in range(3):
+        r = run_and_complete(db, t["id"], "fail", findings=[{"id": "REV-1", "severity": "low", "text": "x"}])
+        if r["status"] == "planning":
+            db.complete_plan(t["id"], plan_text([{"role": "reviewer", "goal": "again"}]))
+    assert r["status"] == "blocked" and "max_rounds" in r["stop_reason"]
 
 
 def test_budget_blocks_only_on_metered_cost(db):
@@ -899,6 +936,60 @@ def test_deploy_planned_before_the_review_moves_after_it(db):
                                   {"role": "paper-reviewer"}, {"role": "reviewer"}, {"role": "live-release"}])
     assert [s["role"] for s in paper] == ["implementation-engineer", "integration-ops", "paper-reviewer",
                                           "reviewer", "live-release"]
+
+
+OPS, REVIEW, IMPL = "integration-ops", "reviewer", "implementation-engineer"
+
+
+def _order(db, roles, history=()):
+    hist = [{"role": r, "kind": db.agent_roles.get_role(r).kind, "status": "done"} for r in history]
+    return [s["role"] for s in db._normalise_stages([{"role": r} for r in roles], hist)]
+
+
+def test_operations_only_work_keeps_its_review_after_the_deploy(db):
+    assert _order(db, [OPS, REVIEW]) == [OPS, REVIEW]                    # nothing to review before it
+    assert _order(db, ["quant", OPS, REVIEW]) == ["quant", OPS, REVIEW]  # advice changes nothing
+    assert _order(db, [OPS, REVIEW], [REVIEW]) == [OPS, REVIEW]          # re-plan after "nothing done yet"
+    assert _order(db, [REVIEW, OPS]) == [REVIEW, OPS]                    # the planner may still ask for one first
+    assert _order(db, [OPS]) == [REVIEW, OPS]                            # no review planned at all
+
+
+def test_a_deploy_never_overtakes_the_review_of_changed_code(db):
+    for history in ([IMPL], [IMPL, REVIEW], [IMPL, REVIEW, OPS], ["backtest-engineer", "backtest-auditor"]):
+        assert _order(db, [OPS, REVIEW], history) == [REVIEW, OPS]
+    assert _order(db, [IMPL, OPS, REVIEW], [OPS, REVIEW])[-2:] == [REVIEW, OPS]
+
+
+def test_code_changed_after_the_review_gets_one_more_before_the_deploy(db):
+    assert _order(db, [REVIEW, IMPL, OPS]) == [REVIEW, IMPL, REVIEW, OPS]
+    assert _order(db, [REVIEW, OPS, IMPL, OPS]) == [REVIEW, OPS, IMPL, REVIEW, OPS]
+    assert _order(db, [REVIEW, "backtest-engineer", OPS]) == [
+        REVIEW, "backtest-engineer", "backtest-auditor", REVIEW, OPS]
+    # nothing changed since the review: no second one
+    assert _order(db, [IMPL, REVIEW, "quant", OPS]) == [IMPL, REVIEW, "quant", OPS]
+    assert _order(db, [IMPL, REVIEW, OPS, "paper-reviewer", "live-release"]) == [
+        IMPL, REVIEW, OPS, "paper-reviewer", "live-release"]
+
+
+def test_a_follow_role_that_needs_no_click_stays_behind_the_review(db, monkeypatch):
+    import dataclasses
+    cat = dataclasses.replace(agent_roles.current(), CONFIRM_ROLES=frozenset({"live-release"}))
+    monkeypatch.setattr(agent_roles, "current", lambda: cat)
+    assert _order(db, [OPS, REVIEW]) == [REVIEW, OPS]
+
+
+def test_the_planner_and_the_user_get_the_order_they_wrote(db):
+    t, st = make_pipeline(db, [OPS, REVIEW])
+    assert [s["role"] for s in st.values()] == [OPS, REVIEW]
+    assert run_and_complete(db, t["id"], "pass")["status"] == "plan_ready"
+    assert run_and_complete(db, t["id"], "pass")["status"] == "done"
+    # with a code change behind it, re-plan and user edit both put the review first
+    t, _ = make_pipeline(db, [IMPL, REVIEW], max_rounds=5)
+    run_and_complete(db, t["id"], "fail")
+    db.complete_plan(t["id"], plan_text([{"role": OPS}, {"role": REVIEW}]))
+    assert [s["role"] for s in db.list_stages(t["id"])] == [IMPL, REVIEW, OPS]
+    db.update_plan(t["id"], [{"role": OPS}, {"role": REVIEW}])
+    assert [s["role"] for s in db.list_stages(t["id"])] == [IMPL, REVIEW, OPS]
 
 
 def _red_suites(repo="demo-monitoring"):

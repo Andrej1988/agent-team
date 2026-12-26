@@ -90,6 +90,7 @@ final:                          # jeder Plan endet mit dieser Rolle
   goal: >-
     …
   may_follow: [publisher]       # optional: diese Rollen dürfen nach dem Final kommen
+                                # (Regeln zur Reihenfolge: TASKS-V2.md, „Reihenfolge am Ende“)
 follow_up:                      # nach jeder Stufe von X kommt automatisch Y
   author:
     role: fact-checker
@@ -434,7 +435,9 @@ in den Prompt und entscheidet danach, wo Tests fehlen.
   (`.md`, `.txt`, `.rst`) und liest kein Test eine dieser Dateien, wird dessen
   Suite übersprungen („nur Doku geändert").
 - `code_only_roles: [test-engineer]`: Hat der Task bis zu dieser Stufe weder Code
-  noch Tests geändert, besteht der Worker sie selbst, ohne Agent. Ist sie die
+  noch Tests geändert, besteht der Worker sie selbst, ohne Agent. Das gilt nur
+  nach einer fertigen Umsetzungs-Stufe: Beginnt der Task mit der Test-Stufe, sind
+  die Tests selbst die Aufgabe, und der Agent läuft. Ist sie die
   letzte Umsetzungs-Stufe, läuft die Abschluss-Prüfung trotzdem (eine
   Konfigurationsänderung kann eine Suite rot machen).
 
