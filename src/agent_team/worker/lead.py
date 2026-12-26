@@ -348,7 +348,8 @@ Where a task lists "the user's buttons", also predict their answer: "answer"
 sentence with what you checked, "touches": every one that the step or what
 follows directly from it touches, out of "money" (real money), "live_data"
 (writes to live data), "delete", "legal" (texts with legal meaning),
-"rollout"; [] = you checked, none}}. This is a trial: nothing is carried out,
+"rollout", "credentials", "publish" (anything leaves this server); [] = you
+checked, none}}. This is a trial: nothing is carried out,
 the prediction is only compared with what the user then does. Predict only
 what is clear from facts you verified now (a cause outside the task that is
 gone, one option that the code, the task or an earlier decision of the user
@@ -626,10 +627,12 @@ async def _post_closeouts(api_base: str, channel: str, sitting: Sitting, closeou
 def would_answer(api_base: str, t: dict, answer: Any) -> str:
     """Trial: hand in the lead's prediction, back comes the line for the card
     ("" when there is none or anything is wrong with it)."""
-    if not isinstance(answer, dict) or not t.get("choices"):
+    if not t.get("choices"):
         return ""
-    body = {k: answer.get(k) for k in ("data", "why", "touches")}
-    body.update(text=str(answer.get("text") or "")[:2000], updated_at=t.get("updated_at"))
+    if not isinstance(answer, dict):
+        answer = {"data": "", "touches": []}     # none: takes an earlier one back
+    body = {k: answer.get(k) for k in ("data", "touches")}
+    body.update(why=str(answer.get("why") or "")[:1000], text=str(answer.get("text") or "")[:2000], updated_at=t.get("updated_at"))
     try:
         return str(_post(api_base, f"/api/tasks/{t['id']}/would_answer", body).get("line") or "")
     except Exception as e:  # noqa: BLE001 — only the trial misses a case, the card goes out

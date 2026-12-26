@@ -22,6 +22,7 @@ function AnswersTrial({ a }: { a: Answers }) {
       <p>Entscheidungen, nur zur Probe: {judged ? `${a.same} von ${judged} wie du` : 'noch kein Vergleich'}
         {a.unclear > 0 && `, ${a.unclear} mit eigenem Text (bitte selbst vergleichen)`}
         {a.open > 0 && `, ${a.open} noch ohne Schritt von dir`}
+        {a.void > 0 && `, ${a.void} hinfällig (ging ohne dich weiter)`}
         {a.left > 0 && `. ${a.left} hätte er dir überlassen`}. Er führt davon nichts aus, auch nicht eingeschaltet.</p>
       <ul className="mt-1 space-y-1">
         {a.log.map((e) => (

@@ -102,17 +102,22 @@ def test_the_card_shows_the_prediction_when_there_is_one(world, monkeypatch, cas
     world.rows = [row]
     world.answer = {"waiting": [{"id": 2, "note": "Antwort fehlt.", "answer": answer}]}
 
+    guesses = []
+
     def post(base, path, body):
         if path.endswith("/would_answer"):
             if case == "refused":
                 raise OSError("409")
             assert body["updated_at"] == "u1" and body["text"] == ""
-            return {"line": "Autopilot hätte geantwortet: x"}
+            guesses.append(body["data"])
+            return {"line": "Autopilot hätte geantwortet: x" if body["data"] else ""}
         world.posts.append((path, body))
     monkeypatch.setattr(lead, "_post", post)
     world.tick()
     (_, card), = world.posts
     assert card["text"] == "Antwort fehlt." + ("\n\nAutopilot hätte geantwortet: x" if case == "taken" else "")
+    # "none" is said too: it takes an earlier guess back
+    assert guesses == {"taken": ["retry:2:1"], "none": [""], "malformed": [""]}.get(case, [])
     assert ("retry:2:1" in world.prompts[0]) == (case != "no buttons")
 
 

@@ -215,9 +215,12 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Task sagt der Lead voraus, welchen Knopf der User tippen wird. Die Karte zeigt
   „Autopilot hätte geantwortet: …“, und der nächste Schritt des Users wird
   daneben gespeichert. Der Schalter im Lead-Chat zeigt, wie oft beides gleich
-  war; eigene Texte vergleicht nur der User selbst. **Ausgeführt wird davon
+  war; eigene Texte vergleicht nur der User selbst. Es zählt nur sein eigener
+  Schritt an genau diesem Stopp; geht der Task ohne ihn weiter (Agent,
+  automatischer Neuversuch), ist die Vorhersage hinfällig. **Ausgeführt wird davon
   nichts**, auch nicht bei eingeschaltetem Autopiloten. Keine Vorhersage gibt es
   für Release-Stufen und Repos aus `live_repos`. Nennt der Lead oder der Wortlaut
+  (Frage, Antwort, Ziel der Stufe, Stopp-Grund)
   echtes Geld, Live-Daten, Löschen, Rechtstexte, Rollouts, Zugangsdaten oder
   eine Veröffentlichung, heißt es „hätte das dir überlassen“. Überspringen,
   Schließen und Abhaken sagt er nie voraus.
