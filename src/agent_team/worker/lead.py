@@ -34,6 +34,9 @@ block. The worker then
   writes the record; tasks/autoclose.py), every other one becomes a card,
 - posts one summary message to the lead channel.
 
+Between the daily runs a small one (``run_events``) looks only at tasks that
+finished or stopped since: same rules and cards, no recommendations.
+
 Starting stays the user's click — the start route refuses internal callers.
 """
 
@@ -65,6 +68,9 @@ WATCHDOG_MAX = 120  # newest open alerts shown per run
 ACTIVE = ("planning", "running", "plan_ready", "awaiting_input", "blocked")
 BACKLOG_MAX = 60    # parked tasks shown per run (by prio, oldest first)
 AUTOCLOSE_MAX = 5   # tasks the autopilot closes per run (the web app has the same cap)
+EVENT_QUIET_S = 3600.0    # small run: the task chat was quiet this long (as the autopilot demands)
+EVENT_GAP_S = 2 * 3600.0  # at least this long after the last run; what finishes meanwhile is bundled
+EVENT_CHECK_S = 600.0     # how often the web app is asked for finished and stopped tasks
 CLOSEOUT_MAX = 25   # done-but-not-closed tasks looked at per run (newest first, each once)
 
 
@@ -270,6 +276,62 @@ def _alert_line(a: dict) -> str:
     return f"- [{a['id']}] {str(a.get('ts') or '')[:16]} {a.get('title') or ''}{mark}\n  {text}"
 
 
+# For the finished and the stopped tasks, in the daily run and in the small one.
+SITTING_RULES = """Done tasks not closed yet: go through every one above. The user closes a
+task by archiving its chat; you prepare that decision. Check read-only what
+the task left behind (its summary and open findings above, the code, whether
+it is merged / deployed / live where that was the point, questions nobody
+answered) and write one "closeout" entry per task:
+- nothing important open: "note" = one German sentence on what was achieved;
+  "open" stays empty. The user gets a card with one tap to close it.
+- something important is open (a follow-up task is needed, a step only the
+  user can do, an unanswered question, not live yet): list each point in
+  "open" (short German phrases the user understands without the task).
+{follow} Never write "angelegt" into "open": the card shows which
+  follow-up ideas really exist. Cosmetic or low-severity
+  leftovers are not "open" — mention them in the note at most.
+- Every entry also carries three lists, always all of them ([] = you checked,
+  nothing there), and "discuss" as true or false:
+  "decision": anything the user could still choose, answer or allow — also
+  when you think it can stay as it is; "check_later": anything somebody should
+  look at later because it will come (next run, a date, first normal use), or
+  a change to normal use that never ran for real;
+  "leftover": known remaining errors or work without a task.
+  Fill them honestly: a task whose lists are all empty may be closed without
+  asking the user, everything else is their card. Whatever the summary asks
+  somebody to do, watch, try or decide belongs in one, also when it is called
+  small, optional or unrelated. Leave out what nobody has to act on: review
+  notes without effect on data or behaviour, limits and edge cases the review
+  accepted, how a rare fault is handled when that was tested with a simulated
+  one, watching in general without an event or date, backups kept for a way
+  back. When in doubt, name the point. The task chat's own lists are above; do not drop
+  one of its points unless you verified that it is settled.
+- "did" (one or two plain German sentences: what the task did) and "why" (one
+  sentence: why nothing is left, with what you checked) — the user reads them
+  as the record when the task is closed that way.
+- "discuss": true when it is too tangled for a card (several linked
+  decisions, unclear state): the card then leads into the task chat first.
+
+Stopped tasks waiting for the user: write one "waiting" entry per task
+above. "note" = two or three German sentences the user understands without
+opening the task: what is done so far, what exactly is missing from them
+(which go-ahead, which answer, which decision) and, if you have one, what
+you would do. You decide nothing here and start nothing; the card only
+leads the user into the task chat."""
+
+FOLLOW_CREATE = """  Work that needs doing also goes into "create" as a follow-up idea
+  ("from": this task) unless it exists already — then name its number in the
+  open point."""
+
+FOLLOW_LATER = """  Work that needs doing without a task for it also goes into "leftover"; your
+  daily run makes the follow-up idea. If one exists, name its number in the
+  open point."""
+
+STILL_TRUE = """Only report what is still true NOW: the watchdog report and logs cover a past
+window — before you mention a finding, check the current logs / state and the
+memory notes (a note may say it was fixed). Drop what is resolved."""
+
+
 def build_prompt(scout: dict, label: str, ideas: list[dict], active: list[dict], ledger: str,
                  budget: dict, assignment: str, persona: str, finished: Optional[list[dict]] = None,
                  decided: str = "", alerts: Optional[list[dict]] = None,
@@ -359,53 +421,9 @@ code, memory notes — and decide:
   evidence you checked).
 Every listed alert id belongs to exactly one group.
 
-Done tasks not closed yet: go through every one above. The user closes a
-task by archiving its chat; you prepare that decision. Check read-only what
-the task left behind (its summary and open findings above, the code, whether
-it is merged / deployed / live where that was the point, questions nobody
-answered) and write one "closeout" entry per task:
-- nothing important open: "note" = one German sentence on what was achieved;
-  "open" stays empty. The user gets a card with one tap to close it.
-- something important is open (a follow-up task is needed, a step only the
-  user can do, an unanswered question, not live yet): list each point in
-  "open" (short German phrases the user understands without the task).
-  Work that needs doing also goes into "create" as a follow-up idea
-  ("from": this task) unless it exists already — then name its number in the
-  open point. Never write "angelegt" into "open": the card shows which
-  follow-up ideas really exist. Cosmetic or low-severity
-  leftovers are not "open" — mention them in the note at most.
-- Every entry also carries three lists, always all of them ([] = you checked,
-  nothing there), and "discuss" as true or false:
-  "decision": anything the user could still choose, answer or allow — also
-  when you think it can stay as it is; "check_later": anything somebody should
-  look at later because it will come (next run, a date, first normal use), or
-  a change to normal use that never ran for real;
-  "leftover": known remaining errors or work without a task.
-  Fill them honestly: a task whose lists are all empty may be closed without
-  asking the user, everything else is their card. Whatever the summary asks
-  somebody to do, watch, try or decide belongs in one, also when it is called
-  small, optional or unrelated. Leave out what nobody has to act on: review
-  notes without effect on data or behaviour, limits and edge cases the review
-  accepted, how a rare fault is handled when that was tested with a simulated
-  one, watching in general without an event or date, backups kept for a way
-  back. When in doubt, name the point. The task chat's own lists are above; do not drop
-  one of its points unless you verified that it is settled.
-- "did" (one or two plain German sentences: what the task did) and "why" (one
-  sentence: why nothing is left, with what you checked) — the user reads them
-  as the record when the task is closed that way.
-- "discuss": true when it is too tangled for a card (several linked
-  decisions, unclear state): the card then leads into the task chat first.
+{SITTING_RULES.format(follow=FOLLOW_CREATE)}
 
-Stopped tasks waiting for the user: write one "waiting" entry per task
-above. "note" = two or three German sentences the user understands without
-opening the task: what is done so far, what exactly is missing from them
-(which go-ahead, which answer, which decision) and, if you have one, what
-you would do. You decide nothing here and start nothing; the card only
-leads the user into the task chat.
-
-Only report what is still true NOW: the watchdog report and logs cover a past
-window — before you mention a finding, check the current logs / state and the
-memory notes (a note may say it was fixed). Drop what is resolved.
+{STILL_TRUE}
 End with exactly this block, nothing after it:
 
 # Lead
@@ -415,8 +433,8 @@ End with exactly this block, nothing after it:
 """
 
 
-def _get(api_base: str, path: str) -> Any:
-    with urllib.request.urlopen(f"{api_base}{path}", timeout=30) as r:
+def _get(api_base: str, path: str, timeout: float = 30) -> Any:
+    with urllib.request.urlopen(f"{api_base}{path}", timeout=timeout) as r:
         return json.loads(r.read() or b"null")
 
 
@@ -460,6 +478,202 @@ def _budget(api_base: str) -> dict:
         return {"error": str(e)}
 
 
+class Sitting:
+    """The tasks that sit with the user (GET /api/tasks/closeout) and which of
+    them the lead has carded already, remembered in the lead's state."""
+
+    def __init__(self, control: Path, sid: str, state: dict):
+        self.control, self.sid, self.state = control, sid, state
+        self.done: list[dict] = []
+        self.waiting: list[dict] = []
+        # Task id -> state it was last carded in: one that changed since comes again.
+        self.seen_done = dict(state.get("closeout_keys") or {})
+        self.seen_waiting = set(state.get("waiting_seen") or [])
+
+    def load(self, rows: list[dict]) -> None:
+        done_rows = [t for t in rows if t.get("state", "done") == "done"]
+        # Ids carded before the keys existed: their state now is the one shown.
+        # A web app without keys yet: go by the ids until it has them.
+        old = set(self.state.get("closeout_seen") or [])
+        if old and all(t.get("key") for t in done_rows):
+            for t in done_rows:
+                if t["id"] in old:
+                    self.seen_done.setdefault(str(t["id"]), t["key"])
+            self.state["closeout_keys"], old = self.seen_done, set()
+            self.state.pop("closeout_seen")
+        self.done = [t for t in done_rows if t["id"] not in old
+                     and self.seen_done.get(str(t["id"])) != str(t.get("key"))][:CLOSEOUT_MAX]
+        # Keyed by the stop (id + last change): a task that moves on and stops again comes again.
+        self.waiting = [t for t in rows if t.get("state") == "waiting"
+                        and _waiting_key(t) not in self.seen_waiting][:CLOSEOUT_MAX]
+
+    def answered(self, out: dict) -> tuple[list, list]:
+        """The lead's entries with their tasks: (closeouts, waitings)."""
+        done, waiting = {t["id"]: t for t in self.done}, {t["id"]: t for t in self.waiting}
+        return ([(done[r["id"]], r) for r in out["closeout"] if r["id"] in done],
+                [(waiting[r["id"]], r) for r in out["waiting"] if r["id"] in waiting])
+
+    def carded(self, t: dict) -> None:
+        """Ticked off only once its card is out: one the lead skipped or whose
+        card failed comes again."""
+        if t.get("state") == "waiting":
+            self.seen_waiting.add(_waiting_key(t))
+            self.state["waiting_seen"] = sorted(self.seen_waiting)[-1000:]
+        elif not t.get("key"):
+            self.state["closeout_seen"] = sorted({*(self.state.get("closeout_seen") or []), t["id"]})[-1000:]
+        else:
+            self.seen_done.pop(str(t["id"]), None)
+            self.seen_done[str(t["id"])] = str(t.get("key"))
+            self.state["closeout_keys"] = dict(list(self.seen_done.items())[-1000:])
+        scouts.save_state(self.control, self.sid, self.state)
+
+
+async def _post_closeouts(api_base: str, channel: str, sitting: Sitting, closeouts: list,
+                          created: Iterable[dict] = (), not_created: Optional[dict] = None) -> list[dict]:
+    """Nominate or card every finished task; returns those the autopilot closed."""
+    auto_closed = []
+    for t, r in closeouts:
+        missing, said = (not_created or {}).get(t["id"], []), ""
+        if r["auto"] and not missing and len(auto_closed) < AUTOCLOSE_MAX:
+            result, reasons = await asyncio.to_thread(autoclose, api_base, t["id"], r["auto"])
+            if result == "closed":   # its record is the card
+                auto_closed.append(t)
+                sitting.carded(t)
+                continue
+            said = autopilot_line(result, reasons, r["auto"])
+        # Every follow-up idea of this task, made now or in an earlier run.
+        mark = f"{FOLLOW_MARK}{t['id']},"
+        follow = [*(t.get("follow_ups") or []), *(x for x in created if mark in (x.get("details") or ""))]
+        follow = list({x["id"]: x for x in follow}.values())
+        try:
+            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}",
+                                    closeout_card(t, r, follow, missing, said))
+            sitting.carded(t)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[lead %s] closeout card #%s failed: %s", sitting.sid, t["id"], e)
+    return auto_closed
+
+
+async def _post_waitings(api_base: str, channel: str, sitting: Sitting, waitings: list) -> None:
+    for t, r in waitings:
+        try:
+            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r))
+            sitting.carded(t)
+        except Exception as e:  # noqa: BLE001
+            log.warning("[lead %s] waiting card #%s failed: %s", sitting.sid, t["id"], e)
+
+
+# ---- the small run: a task just finished or stopped ------------------------------
+
+_event_checked: dict[str, float] = {}   # lead id -> when the web app was last asked
+
+
+def _event_key(t: dict) -> str:
+    return _waiting_key(t) if t.get("state") == "waiting" else str(t.get("key"))
+
+
+def fresh(rows: list[dict], tried: dict) -> list[dict]:
+    """Quiet long enough, and not tried in this state yet."""
+    return [t for t in rows if isinstance(t.get("quiet_s"), (int, float)) and t["quiet_s"] >= EVENT_QUIET_S
+            and tried.get(str(t["id"])) != _event_key(t)]
+
+
+def events(scout: dict, control: Path, state: dict, now: float, api_base: str) -> list[dict]:
+    """The tasks a small run should look at now ([] = no run). Several that
+    finish within EVENT_GAP_S share one."""
+    sid = str(scout["id"])
+    if scout.get("events") is False or not scout.get("channel"):
+        return []
+    if now - max(float(state.get("last_run") or 0), float(state.get("last_events") or 0)) < EVENT_GAP_S \
+            or now - _event_checked.get(sid, 0) < EVENT_CHECK_S:
+        return []
+    _event_checked[sid] = now
+    try:
+        rows = _get(api_base, "/api/tasks/closeout", timeout=8)
+    except Exception as e:  # noqa: BLE001 — asked again soon, and the daily run looks anyway
+        log.warning("[lead %s] closeout list unavailable: %s", sid, e)
+        return []
+    sitting = Sitting(control, sid, dict(state))
+    sitting.load(rows)
+    return fresh([*sitting.done, *sitting.waiting], state.get("event_keys") or {})
+
+
+def note_events(state: dict, rows: list[dict], now: float) -> None:
+    """Before the run: one state of a task starts one small run, also when it
+    fails or the lead skips the task. The daily run catches those."""
+    tried = dict(state.get("event_keys") or {})
+    for t in rows:
+        tried.pop(str(t["id"]), None)
+        tried[str(t["id"])] = _event_key(t)
+    state.update(event_keys=dict(list(tried.items())[-500:]), last_events=now)
+
+
+def build_events_prompt(label: str, done: list[dict], waiting: list[dict], assignment: str, persona: str,
+                        decided: str = "") -> str:
+    return f"""You are the team lead for {label}. This is a small run: the tasks below
+just finished or stopped. Look only at them. Recommending, tidying and
+creating tasks and the watchdog belong to your daily run; leave them out, also
+where the assignment below asks for them. Investigate read-only (no file
+edits, no git mutations, no deploys, never print secrets).
+
+{untrusted.NOTE}
+
+{persona}
+
+{assignment}
+
+## Done, not closed by the user yet
+{untrusted.block(chr(10).join(_closeout_line(t) for t in done))}
+
+## Stopped, waiting for the user
+{untrusted.block(chr(10).join(_waiting_line(t) for t in waiting))}
+{decided}
+## Output contract
+{SITTING_RULES.format(follow=FOLLOW_LATER)}
+
+{STILL_TRUE}
+End with exactly this block, nothing after it:
+
+# Lead
+```json
+{{"waiting": [{{"id": 8, "note": "..."}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}]}}
+```
+"""
+
+
+async def run_events(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str,
+                     ids: Iterable[int]) -> None:
+    """Card (or nominate) the tasks that just finished or stopped. No summary
+    message: the cards say it all. ``last_run`` stays the daily run's."""
+    sid = str(scout["id"])
+    state = scouts.load_state(control, sid)
+    sitting = Sitting(control, sid, state)
+    sitting.load(await asyncio.to_thread(_get, api_base, "/api/tasks/closeout"))
+    ids = set(ids)
+    sitting.done = [t for t in sitting.done if t["id"] in ids]
+    sitting.waiting = [t for t in sitting.waiting if t["id"] in ids]
+    if not sitting.done and not sitting.waiting:
+        return
+    path = team_dir / "scouts" / f"{sid}.md"
+    prompt = build_events_prompt(label, sitting.done, sitting.waiting,
+                                 path.read_text(encoding="utf-8").strip() if path.exists() else "",
+                                 pipeline.load_role(str(scout.get("role") or "lead")).body,
+                                 decisions.prompt_section(control))
+    log.info("[lead %s] small run: %s", sid, [t["id"] for t in [*sitting.done, *sitting.waiting]])
+    text, _ = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
+    (control / "scouts").mkdir(parents=True, exist_ok=True)
+    (control / "scouts" / f"{sid}.events.md").write_text(text or "", encoding="utf-8")
+    out = parse_lead(text)
+    if out is None:
+        log.warning("[lead %s] small run: no parseable # Lead block — left to the daily run", sid)
+        return
+    closeouts, waitings = sitting.answered(out)
+    closed = await _post_closeouts(api_base, str(scout["channel"]), sitting, closeouts)
+    await _post_waitings(api_base, str(scout["channel"]), sitting, waitings)
+    log.info("[lead %s] small run done: %d closeouts (%d closed), %d waiting", sid, len(closeouts), len(closed),
+             len(waitings))
+
+
 async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str) -> None:
     sid = str(scout["id"])
     state = scouts.load_state(control, sid)
@@ -495,31 +709,13 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
         raw_alerts = []
     alerts = [{**a, "id": a["seq"], "key": f"{a['channel']}:{a['seq']}"} for a in raw_alerts
               if f"{a['channel']}:{a['seq']}" not in handled][-WATCHDOG_MAX:]
-    # Task id -> state it was last carded in: one that changed since comes again.
-    seen_closeout = dict(state.get("closeout_keys") or {})
-    seen_waiting = set(state.get("waiting_seen") or [])
+    sitting = Sitting(control, sid, state)
     try:
-        sitting = await asyncio.to_thread(_get, api_base, "/api/tasks/closeout")
-        done_rows = [t for t in sitting if t.get("state", "done") == "done"]
-        # Ids carded before the keys existed: their state now is the one shown.
-        # A web app without keys yet: go by the ids until it has them.
-        old = set(state.get("closeout_seen") or [])
-        if old and all(t.get("key") for t in done_rows):
-            for t in done_rows:
-                if t["id"] in old:
-                    seen_closeout.setdefault(str(t["id"]), t["key"])
-            state["closeout_keys"], old = seen_closeout, set()
-            state.pop("closeout_seen")
-        open_done = [t for t in done_rows if t["id"] not in old
-                     and seen_closeout.get(str(t["id"])) != str(t.get("key"))][:CLOSEOUT_MAX]
-        # Keyed by the stop (id + last change): a task that moves on and stops again comes again.
-        open_waiting = [t for t in sitting if t.get("state") == "waiting"
-                        and _waiting_key(t) not in seen_waiting][:CLOSEOUT_MAX]
+        sitting.load(await asyncio.to_thread(_get, api_base, "/api/tasks/closeout"))
     except Exception as e:  # noqa: BLE001
         log.warning("[lead %s] closeout list unavailable: %s", sid, e)
-        open_done, open_waiting = [], []
     prompt = build_prompt(scout, label, ideas, active, ledger, budget, assignment, persona, just_done,
-                          decisions.prompt_section(control), alerts, backlog, open_done, open_waiting)
+                          decisions.prompt_section(control), alerts, backlog, sitting.done, sitting.waiting)
     log.info("[lead %s] starting (%d ideas, %d in backlog, %d running)", sid, len(ideas), len(backlog), len(active))
     text, tools = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
     (control / "scouts").mkdir(parents=True, exist_ok=True)
@@ -612,33 +808,16 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             dismiss.append((w, items))
     state["watchdog_handled"] = sorted(handled)[-3000:]
     state["followups_seen"] = sorted(seen_done | {t["id"] for t in just_done})[-500:]
-    closeout_by_id = {t["id"]: t for t in open_done}
-    closeouts = [(closeout_by_id[r["id"]], r) for r in out["closeout"] if r["id"] in closeout_by_id]
-    waiting_by_id = {t["id"]: t for t in open_waiting}
-    waitings = [(waiting_by_id[r["id"]], r) for r in out["waiting"] if r["id"] in waiting_by_id]
+    closeouts, waitings = sitting.answered(out)
     state.update(last_run=time.time(), last_error=None, last_tools=tools)
     scouts.save_state(control, sid, state)
     log.info("[lead %s] done: proposed %s, parked %s, closed %s, ticked %s", sid, [t["id"] for t in proposed],
              [t["id"] for t, _ in parked], [t["id"] for t, _ in closed], [t["id"] for t, _ in ticked])
 
-    def carded(t: dict) -> None:
-        """Ticked off only once its card is out: one the lead skipped or whose
-        card failed comes again."""
-        if t.get("state") == "waiting":
-            seen_waiting.add(_waiting_key(t))
-            state["waiting_seen"] = sorted(seen_waiting)[-1000:]
-        elif not t.get("key"):
-            state["closeout_seen"] = sorted({*(state.get("closeout_seen") or []), t["id"]})[-1000:]
-        else:
-            seen_closeout.pop(str(t["id"]), None)
-            seen_closeout[str(t["id"])] = str(t.get("key"))
-            state["closeout_keys"] = dict(list(seen_closeout.items())[-1000:])
-        scouts.save_state(control, sid, state)
-
     channel = scout.get("channel")
     if not channel:
         for t, _ in [*closeouts, *waitings]:
-            carded(t)
+            sitting.carded(t)
         return
     lines = [out["summary"]] if out["summary"] else []
     if proposed:
@@ -676,26 +855,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             log.warning("[lead %s] tidy card #%s failed: %s", sid, t["id"], e)
     if kept:
         lines.append(f"{len(kept)} deiner Tasks würde ich aufräumen — Karten darüber.")
-    auto_closed = []
-    for t, r in closeouts:
-        missing, said = not_created.get(t["id"], []), ""
-        if r["auto"] and not missing and len(auto_closed) < AUTOCLOSE_MAX:
-            result, reasons = await asyncio.to_thread(autoclose, api_base, t["id"], r["auto"])
-            if result == "closed":   # its record is the card
-                auto_closed.append(t)
-                carded(t)
-                continue
-            said = autopilot_line(result, reasons, r["auto"])
-        # Every follow-up idea of this task, made now or in an earlier run.
-        mark = f"{FOLLOW_MARK}{t['id']},"
-        follow = [*(t.get("follow_ups") or []), *(x for x in created if mark in (x.get("details") or ""))]
-        follow = list({x["id"]: x for x in follow}.values())
-        try:
-            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}",
-                                    closeout_card(t, r, follow, missing, said))
-            carded(t)
-        except Exception as e:  # noqa: BLE001
-            log.warning("[lead %s] closeout card #%s failed: %s", sid, t["id"], e)
+    auto_closed = await _post_closeouts(api_base, channel, sitting, closeouts, created, not_created)
     if auto_closed:
         lines.append("Selbst abgeschlossen: " + ", ".join(f"#{t['id']}" for t in auto_closed)
                      + " — je ein Eintrag darüber, mit „Wieder öffnen“.")
@@ -704,12 +864,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
         n_open = sum(1 for _, r in closeouts if r["open"] or r["discuss"])
         lines.append(f"Fertige Tasks: {len(closeouts) - n_open} zum Abschließen"
                      + (f", bei {n_open} ist noch etwas offen" if n_open else "") + " — Karten darüber.")
-    for t, r in waitings:
-        try:
-            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r))
-            carded(t)
-        except Exception as e:  # noqa: BLE001
-            log.warning("[lead %s] waiting card #%s failed: %s", sid, t["id"], e)
+    await _post_waitings(api_base, channel, sitting, waitings)
     if waitings:
         lines.append(f"{len(waitings)} Task(s) warten auf dich — Karten darüber.")
     for w, items in dismiss:

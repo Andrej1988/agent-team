@@ -516,18 +516,20 @@ def closeout():
                     if isinstance(f, dict) and not f.get("resolved")
                     and str(f.get("severity") or "").lower() in CLOSEOUT_OPEN_SEVERITIES]
         last = next((s for s in reversed(stages) if s["status"] == "done"), None)
+        events = list(chatlog.iter_tail(channel))
         wt = mirror.worktree_state(t["id"]) or {}
         row = {"id": t["id"], "title": t["title"], "updated_at": t.get("updated_at"),
                "state": "done" if t["status"] == "done" else "waiting",
                "summary": t.get("user_summary") or t.get("execute_summary") or "",
                "last_stage": (last or {}).get("summary") or "",
-               "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel}
+               "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel,
+               "quiet_s": autoclose.quiet_s(events)}
         if row["state"] == "done":
             row["still_open"] = t.get("user_summary_open")
             row["follow_ups"] = [{k: f[k] for k in ("id", "title", "status")} for f in tasks_db.follow_ups(t["id"])]
             # Changes when there is something new to judge: the lead looks again.
             # Turns of the task chat count from their start, the summary's own included.
-            said = max((e["seq"] for e in chatlog.iter_tail(channel) if e.get("type") == "user"
+            said = max((e["seq"] for e in events if e.get("type") == "user"
                         or (e.get("type") == "busy" and e.get("busy"))), default=0)
             row["key"] = hashlib.sha1(json.dumps(
                 [t.get("updated_at"), wt.get("pending"), wt.get("applied_at"), t.get("user_summary_open"), said,

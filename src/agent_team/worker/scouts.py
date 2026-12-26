@@ -522,11 +522,18 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
             threading.Thread(target=_notify_dropped, args=(api_base, str(scout["channel"]), sid), daemon=True).start()
         trigger = (trigger_dir or control) / "scouts" / f"{sid}.run"
         manual = trigger.exists()
+        rows: list[dict] = []   # a lead's small run between the daily ones: these tasks only
         if not manual:
-            if not due(scout, state, now):
-                continue
-            # A failed attempt (no block / error) waits an hour before retrying.
-            if now - float(state.get("last_attempt") or 0) < 3600:
+            if due(scout, state, now):
+                # A failed attempt (no block / error) waits an hour before retrying.
+                if now - float(state.get("last_attempt") or 0) < 3600:
+                    continue
+            elif scout.get("lead"):
+                from . import lead  # lead imports this module
+                rows = lead.events(scout, control, state, now, api_base)
+                if not rows:
+                    continue
+            else:
                 continue
         ok, reason = _budget_ok(api_base)
         if not ok and not ((manual or scout.get("always")) and reason != "manuell pausiert"):
@@ -535,7 +542,10 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
             if not triggers.take(trigger, lambda stamp, i=sid: _run_taken(api_base, i, stamp)):
                 continue
             log.info("[scout %s] started by hand", sid)
-        state["last_attempt"] = now
+        if rows:
+            lead.note_events(state, rows, now)
+        else:
+            state["last_attempt"] = now
         # The app shows the run as running from here on (also after the user
         # switched chats and came back): cleared when it ends.
         state["running_since"] = now
@@ -543,11 +553,14 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
 
         _running.add(sid)
 
-        async def _go(s=scout, i=sid):
+        async def _go(s=scout, i=sid, ids=tuple(t["id"] for t in rows)):
             try:
                 if s.get("report"):
                     from .report import run_report  # imports this module
                     await run_report(s, team_dir, control, label, cwd, api_base)
+                elif ids:
+                    from .lead import run_events  # lead imports this module
+                    await run_events(s, team_dir, control, label, cwd, api_base, ids)
                 elif s.get("lead"):
                     from .lead import run_lead  # lead imports this module
                     await run_lead(s, team_dir, control, label, cwd, api_base)
