@@ -81,23 +81,38 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _deps(lay: workspace.Layout, tid: int, suite: suites.Suite) -> dict[str, str]:
+    """What the suite reads outside its repo (``depends_on``) -> its content
+    now: the task's own worktree of that repo, else the live checkout.
+    "" = not there."""
+    trees = {name or ".": p for name, p in workspace.worktrees(lay, tid)}
+    out = {}
+    for d in suite.depends:
+        repo, _, folder = d.partition(":")
+        root = trees.get(repo) or workspace._main_repo(lay, "" if repo == "." else repo)
+        out[d] = (workspace._git(root, "rev-parse", "--verify", "--quiet", f"HEAD:{folder.strip('/')}",
+                                 check=False).strip() if root.is_dir() else "")
+    return out
+
+
 def _record(lay: workspace.Layout, tid: int, results: list[suites.Result], paths: dict[str, Path],
-            slow: Optional[dict[str, list[str]]] = None) -> None:
+            slow: Optional[dict[str, list[str]]] = None, deps: Optional[dict[str, dict[str, str]]] = None) -> None:
     new = {}
     for r in results:
         # the tree of the measured commit: something may have been committed since
         tree = _tree(paths[r.repo], r.head) if r.head else ""
         new[r.repo] = {"head": r.head, "tree": tree, "ok": r.ok, "at": _now_iso(),
-                       "slow": (slow or {}).get(r.repo) or []}
+                       "slow": (slow or {}).get(r.repo) or [], "deps": (deps or {}).get(r.repo) or {}}
         if r.known:
             new[r.repo].update(known=r.known, live=r.live)
     workspace.update_state(lay, tid, lambda st: st.update(suites={**(st.get("suites") or {}), **new}))
 
 
-def _green_today(lay: workspace.Layout, key: str, path: Path, rec: Optional[dict], slow: list[str]) -> bool:
+def _green_today(lay: workspace.Layout, key: str, path: Path, rec: Optional[dict], slow: list[str],
+                 deps: dict[str, str]) -> bool:
     """This content was green already, today (tests may depend on the date),
-    with the slow files it needs — and what was forgiven is still the state of
-    the same live commit."""
+    with the slow files it needs and the same other repos (``deps``) — and what
+    was forgiven is still the state of the same live commit."""
     rec = rec or {}
     if not rec.get("ok") or not rec.get("head"):
         return False
@@ -107,6 +122,8 @@ def _green_today(lay: workspace.Layout, key: str, path: Path, rec: Optional[dict
     except ValueError:
         return False
     if not set(slow) <= set(rec.get("slow") or []):
+        return False
+    if deps != (rec.get("deps") or {}) or not all(deps.values()):
         return False
     if rec.get("known") and rec.get("live") != _live_commit(lay, key)[1]:
         return False
@@ -280,8 +297,9 @@ def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.
         # A worktree without own work yet starts from today's live branch
         # (fixes made there since the task was created count).
         workspace.catch_up(lay, tid, set(paths))
+        deps = {k: _deps(lay, tid, cfg[k]) for k in paths}
         results = _baseline_run(lay, tid, cfg, paths, env, live)
-        _record(lay, tid, results, paths)
+        _record(lay, tid, results, paths, deps=deps)
         base = suites.evidence(results)
         red = [r for r in results if not r.ok]
         why = {r.repo: _plain_red(r, cfg[r.repo]) for r in red if not suites.abnormal(r)}
@@ -816,8 +834,9 @@ def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
         else:
             paths[key] = p
     slow = {k: slow_for(lay, tid, k, p, cfg[k]) for k, p in paths.items()}
+    deps = {k: _deps(lay, tid, cfg[k]) for k in paths}          # before the run: what it starts with
     if reuse:
-        for k in [k for k, p in paths.items() if _green_today(lay, k, p, known.get(k), slow[k])]:
+        for k in [k for k, p in paths.items() if _green_today(lay, k, p, known.get(k), slow[k], deps[k])]:
             paths.pop(k)
             skipped[k] = "derselbe Stand war heute schon grün"
     docs = sorted(k for k, p in paths.items() if _docs_only_safe(lay, tid, k, p))
@@ -834,7 +853,7 @@ def end_gate(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
         _keep_evidence(lay, tid, ev, trees)
         return ev
     results = _measure(lay, tid, cfg, paths, env, slow, True, about, say)
-    _record(lay, tid, results, paths, slow)
+    _record(lay, tid, results, paths, slow, deps)
     ev = suites.evidence(results)
     ev.update(ran=sorted(paths), skipped=skipped)
     extra = {k: v for k, v in slow.items() if v}
@@ -952,12 +971,13 @@ def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
     Raises ``SuiteRed`` or ``NotMeasured``."""
     def check(todo: list[tuple[str, Path]]) -> None:
         known = read_state(lay, tid).get("suites") or {}
-        paths, slow = {}, {}
+        paths, slow, deps = {}, {}, {}
         for key, p in todo:
             if key not in cfg:
                 continue
             slow[key] = slow_for(lay, tid, key, p, cfg[key])
-            if _green_today(lay, key, p, known.get(key), slow[key]):
+            deps[key] = _deps(lay, tid, cfg[key])
+            if _green_today(lay, key, p, known.get(key), slow[key], deps[key]):
                 continue
             if _docs_only_safe(lay, tid, key, p):        # after the rebase still only docs
                 continue
@@ -967,7 +987,7 @@ def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
         if on_run:
             on_run(", ".join(sorted(paths)))
         results = _measure(lay, tid, cfg, paths, env, slow, about=about, say=say)
-        _record(lay, tid, results, paths, slow)
+        _record(lay, tid, results, paths, slow, deps)
         red = [r for r in results if not r.ok]
         if not red:
             old = [r for r in results if r.known]

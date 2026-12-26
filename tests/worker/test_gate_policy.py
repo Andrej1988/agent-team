@@ -383,6 +383,55 @@ def test_forgiven_failures_are_checked_again_when_the_live_branch_moved(system):
     assert ran == ["app"]
 
 
+def test_green_counts_only_with_the_same_other_repos(system):
+    """``depends_on``: the suite reads lib/src, so a change there asks for a new run; lib/doc does not matter."""
+    lib = system.main_root / "lib"
+
+    def land(repo, file, text):
+        (repo / file).parent.mkdir(exist_ok=True)
+        (repo / file).write_text(text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", file)
+
+    land(lib, "src/a.py", "a = 1\n")
+    ws = change(system, 45, {"app.py": "x = 1\n"})
+    cfg = {"app": suites.Suite("app", "echo '1 passed in 1s'", 60, True, depends=("lib:src", ))}
+    assert test_gate.end_gate(system, 45, cfg)["ran"] == ["app"]
+    ran = []
+    check = test_gate.apply_check(system, 45, cfg, ENV, on_run=ran.append)
+    # the task has its own worktree of lib: that is what its suites see
+    land(lib, "src/a.py", "a = 2\n")
+    land(ws.parent / "lib", "doc/x.md", "x\n")
+    check([("app", ws)])
+    assert ran == []
+    land(ws.parent / "lib", "src/a.py", "a = 3\n")
+    check([("app", ws)])
+    assert ran == ["app"]
+    check([("app", ws)])                                     # recorded with the new state
+    assert ran == ["app"]
+    # without that worktree the live checkout counts
+    git(lib, "worktree", "remove", "--force", str(ws.parent / "lib"))
+    check([("app", ws)])
+    assert ran == ["app"] * 2
+    land(lib, "src/a.py", "a = 4\n")
+    check([("app", ws)])
+    assert ran == ["app"] * 3
+    st = test_gate.read_state(system, 45)["suites"]
+    del st["app"]["deps"]                                    # as older workers stored it
+    test_gate.save(system, 45, suites=st)
+    check([("app", ws)])
+    assert ran == ["app"] * 4
+
+
+def test_a_dependency_that_is_not_there_never_counts_as_unchanged(system):
+    ws = change(system, 47, {"app.py": "x = 1\n"})
+    cfg = {"app": suites.Suite("app", "echo '1 passed in 1s'", 60, True, depends=("nowhere", "lib:nofolder"))}
+    test_gate.end_gate(system, 47, cfg)
+    ran = []
+    test_gate.apply_check(system, 47, cfg, ENV, on_run=ran.append)([("app", ws)])
+    assert ran == ["app"]
+
+
 # ---- evidence and state -----------------------------------------------------------------
 
 def test_the_reviewer_sees_which_commit_was_measured(system):

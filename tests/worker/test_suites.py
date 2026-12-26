@@ -1071,3 +1071,55 @@ def test_deploy_repos_ignores_docs_tests_and_agent_notes(system):
     # kept in the state file across later writes
     workspace.write_state(system, 50, {"applied": ["x"], "deploy_repos": ["app", "lib"]})
     assert workspace.write_state(system, 50)["deploy_repos"] == ["app", "lib"]
+
+
+def test_depends_on_reads_a_list_and_ignores_nonsense(caplog):
+    def deps(raw):
+        return suites.load({"test_suites": {"app": {"run": "x", "depends_on": raw}}})["app"].depends
+    assert deps(["lib", "infra:shared/src "]) == ("lib", "infra:shared/src")
+    assert deps(None) == () and not caplog.records
+    assert deps("lib") == () and deps(["lib", 3, ":x"]) == ("lib",)
+    assert len(caplog.records) == 2
+
+
+# ---- the week in numbers (weekly report) ------------------------------------------------
+
+def _run(repo, ok, head="c1", kind="tests", failed=(), at="2026-11-20T10:00:00+0100", mode="default"):
+    return {"at": at, "repo": repo, "ok": ok, "head": head, "kind": kind, "failed": list(failed), "mode": mode}
+
+
+def test_week_stats_tell_red_from_no_verdict_and_name_unstable_tests():
+    cutoff = datetime.fromisoformat("2026-11-19T00:00:00+01:00")
+    stats = suites.week_stats([
+        _run("shop", False, failed=["t.py::test_a", "t.py::test_b"]), _run("shop", True),
+        _run("shop", False, head="c2", failed=["t.py::test_real"]), _run("shop", True, head="c3"),
+        _run("shop", False, head="c3", kind="timeout", failed=["t.py::test_cut"]),
+        _run("app", True), _run("app", False, mode="full", failed=["s.py::test_slow"]),
+        _run("app", False, head="", failed=["t.py::test_x"]), _run("app", True, head=""),
+        _run("app", False, at="2026-11-18T23:00:00+0100", failed=["t.py::test_old"]), _run("app", False, at="?"),
+        _run("lib", False, kind="infra"),
+    ], cutoff)
+    assert stats == [
+        {"repo": "shop", "runs": 5, "red": 2, "none": 1, "flaky": ["t.py::test_a", "t.py::test_b"]},
+        {"repo": "lib", "runs": 1, "red": 0, "none": 1, "flaky": []},
+        {"repo": "app", "runs": 4, "red": 2, "none": 0, "flaky": []}]     # another mode or no commit: no proof
+    text = suites.week_lines(stats)
+    assert "shop: 5 Läufe, 2 rot (40 %), 1 ohne Ergebnis; mal rot, mal grün auf demselben Commit: t.py::test_a" in text
+    assert suites.week_lines([]) == "(keine Läufe)"
+
+
+def test_the_weekly_report_gets_what_the_runs_recorded(tmp_path, monkeypatch):
+    """Through the real history file, so that a renamed field is noticed."""
+    from agent_team.worker import report
+    monkeypatch.setattr(suites, "HISTORY_FILE", tmp_path / "suites" / "history.jsonl")
+    who = suites.Caller()
+    base = {"repo": "shop", "code": 1, "seconds": 1.0, "summary": "", "head": "c1"}
+    suites.record_history(suites.Result(ok=False, failed=["t.py::test_a"], **base), who, "default")
+    suites.record_history(suites.Result(ok=True, **base), who, "default")
+    with open(suites.HISTORY_FILE, "a", encoding="utf-8") as f:
+        f.write("[]\n{broken\n")
+    cutoff = datetime.fromisoformat("2000-01-01T00:00:00+00:00")
+    text = report.facts([], [], [], {}, {}, {}, cutoff,
+                        tests=suites.week_stats(suites.read_history(tmp_path), cutoff))
+    assert "- shop: 2 Läufe, 1 rot (50 %); mal rot, mal grün auf demselben Commit: t.py::test_a" in text
+    assert suites.read_history(tmp_path / "missing") == []

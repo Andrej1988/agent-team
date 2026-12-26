@@ -120,6 +120,9 @@ test_suites:                    # ganze Test-Suiten, die der Worker selbst ausf�
     timeout_full_min: 90        # optional: der Befehl kennt einen Vollmodus (Nachtlauf, siehe unten)
     admit_min: 20               # optional: so lange darf der Lauf insgesamt auf Speicher warten
     selects_tests: true         # optional: der Befehl reicht $AT_PYTEST_ARGS an pytest weiter
+    depends_on: [shared, "infra:lib"]   # optional: was die Suite außerhalb ihres Repos liest
+                                # ("repo" oder "repo:ordner"). Ein grüner Lauf gilt beim
+                                # Übernehmen nur weiter, solange auch das unverändert ist
     counts: false               # optional: kein pytest, nur der Exit-Code entscheidet (siehe unten)
 test_suites_live:               # täglich auf dem Live-Stand
   hour: 3

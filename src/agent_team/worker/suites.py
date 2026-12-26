@@ -118,6 +118,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -202,6 +203,8 @@ class Suite:
     counts: Optional[bool] = None
     # slow_on_change: ((path globs, slow test files), …)
     slow: tuple = ()
+    # depends_on: "repo" or "repo:folder" outside this repo that the suite reads
+    depends: tuple = ()
 
     @property
     def strict(self) -> bool:
@@ -293,8 +296,19 @@ def load(team: dict, team_dir: Optional[Path] = None) -> dict[str, Suite]:
         if team_dir is not None:
             cmd = cmd.replace("{team}", shlex.quote(str(team_dir)))
         out[str(repo)] = Suite(str(repo), cmd, int(minutes * 60), bool(spec.get("selects_tests")), full_s,
-                               admit_s, counts, _slow_rules(str(repo), spec.get("slow_on_change")))
+                               admit_s, counts, _slow_rules(str(repo), spec.get("slow_on_change")),
+                               _depends(str(repo), spec.get("depends_on")))
     return out
+
+
+def _depends(repo: str, raw) -> tuple:
+    if raw is None:
+        return ()
+    good = [d for d in raw if isinstance(d, str) and d.partition(":")[0].strip()] if isinstance(raw, list) else []
+    if not good or len(good) != len(raw):
+        log.warning("team.yaml test_suites.%s: depends_on is a list of \"repo\" or \"repo:folder\" — bad entries ignored",
+                    repo)
+    return tuple(d.strip() for d in good)
 
 
 _reload_seen: dict[str, tuple] = {}
@@ -1089,6 +1103,63 @@ def record_history(res: Result, who: Caller, mode: str, tries: int = 1) -> None:
                 tmp.replace(HISTORY_FILE)
     except Exception as e:  # noqa: BLE001 — a record, never a reason to change a verdict
         log.warning("suite history not written: %s", e)
+
+
+def read_history(control: Path) -> list[dict]:
+    """The recorded runs, oldest first; unreadable lines are left out."""
+    out = []
+    try:
+        lines = (control / "suites" / "history.jsonl").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def week_stats(history: list[dict], cutoff: datetime) -> list[dict]:
+    """Per repo since ``cutoff``: runs, red ones (a test failed), runs without
+    a verdict, and the unstable tests: red and, on the same commit in the same
+    mode, green in another run. The repo with the most trouble comes first."""
+    per: dict[str, dict] = {}
+    seen: dict[tuple, dict] = {}
+    for r in history:
+        try:
+            if datetime.fromisoformat(str(r.get("at"))) < cutoff:
+                continue
+        except (ValueError, TypeError):
+            continue
+        repo, ok, kind = str(r.get("repo")), bool(r.get("ok")), r.get("kind")
+        st = per.setdefault(repo, {"repo": repo, "runs": 0, "red": 0, "none": 0, "flaky": set()})
+        st["runs"] += 1
+        if not ok and kind != "tests":
+            st["none"] += 1
+            continue
+        st["red"] += not ok
+        if not r.get("head"):
+            continue
+        one = seen.setdefault((repo, r["head"], r.get("mode")), {"green": False, "failed": set()})
+        one["green"] |= ok
+        one["failed"] |= set(r.get("failed") or [] if not ok else [])
+    for (repo, _, _), one in seen.items():
+        if one["green"]:
+            per[repo]["flaky"] |= one["failed"]
+    return sorted(({**st, "flaky": sorted(st["flaky"])} for st in per.values()),
+                  key=lambda s: (-len(s["flaky"]), -(s["red"] + s["none"]) / s["runs"], s["repo"]))
+
+
+def week_lines(stats: list[dict]) -> str:
+    return "\n".join(
+        f"- {s['repo']}: {s['runs']} Läufe, {s['red']} rot ({100 * s['red'] / s['runs']:.0f} %)"
+        + (f", {s['none']} ohne Ergebnis" if s["none"] else "")
+        + (f"; mal rot, mal grün auf demselben Commit: {', '.join(s['flaky'][:5])}"
+           + (f" und {len(s['flaky']) - 5} weitere" if len(s["flaky"]) > 5 else "") if s["flaky"] else "")
+        for s in stats) or "(keine Läufe)"
 
 
 def run_many(suites: dict[str, Suite], paths: dict[str, Path], scope: str,
