@@ -1,0 +1,210 @@
+"""The lead's autopilot starts clearly needed ideas (tasks/autostart.py)."""
+
+from __future__ import annotations
+
+import pytest
+
+from agent_team import projects
+from agent_team.tasks import autoclose, autostart, db
+from test_autoclose import env, iso, sql  # noqa: F401
+
+BODY = {"note": "Preis falsch, heute nachgeprüft.", "complexity": "low", "complexity_reason": "Klein.",
+        "touches": [], "same_topic": [], "question": False}
+
+
+@pytest.fixture()
+def on(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(db, "budget_gate", lambda: (True, ""))
+    assert autoclose.set_start(True)
+    return env
+
+
+N = iter(range(10**6))
+TITLES = ["Kaffee fehlt", "Rabatt doppelt", "Suche leer", "Karte verschoben", "Uhrzeit springt", "Menge gerundet"]
+
+
+def idea(title=None, details="x", repos=("demo-monitoring",)):
+    return db.create_task(title or TITLES[next(N) % len(TITLES)], details, 2, list(repos))["id"]
+
+
+def ask(env, tid, **over):  # noqa: F811
+    body = {**BODY, "updated_at": db.get_task(tid)["updated_at"], **over}
+    return env.client.post(f"/p/demo/api/tasks/{tid}/autostart", json=body)
+
+
+def refused(env, tid, **over):  # noqa: F811
+    before = db.get_task(tid)["status"]
+    r = ask(env, tid, **over)
+    assert r.status_code == 409, r.text
+    assert db.get_task(tid)["status"] == before and not env.cards
+    return " | ".join(r.json()["detail"]["refused"])
+
+
+def test_starts_and_records_first(on):
+    tid = idea()
+    r = ask(on, tid)
+    assert r.status_code == 200 and r.json() == {"result": "started"}, r.text
+    t = db.get_task(tid)
+    assert (t["status"], t["mode"], t["self_started"], t["complexity"]) == ("planning", "pipeline", 1, "low")
+    (card, _), = on.cards
+    assert card["title"].startswith(f"Selbst gestartet: #{tid}") and "heute nachgeprüft" in card["text"]
+    assert [b["data"] for row in card["buttons"] for b in row] == [f"stop:{tid}", f"goto:{tid}"]
+    assert tid in [c.task_id for c in projects.task_channels()]
+    assert [r["event"] for r in autoclose.audit()][-2:] == ["starting", "started"]
+    assert autoclose.status()["start"]["today"] == 1
+
+
+def test_off_by_default_and_needs_the_autopilot(env):  # noqa: F811
+    tid = idea()
+    assert refused(env, tid) == "ausgeschaltet"
+    assert env.client.post("/api/lead-autopilot/demo", json={"start": True}).status_code == 403   # agents
+    r = env.user("POST", "/api/lead-autopilot/demo", {"start": True})
+    assert r.status_code == 200 and r.json()["start"]["on"] is True and r.json()["on"] is True
+    env.user("POST", "/api/lead-autopilot/demo", {"on": False})
+    assert refused(env, tid) == "ausgeschaltet"
+    assert env.user("POST", "/api/lead-autopilot/demo", {"start": True}).status_code == 409
+    # on again does not bring it back
+    assert env.user("POST", "/api/lead-autopilot/demo", {"on": True}).json()["start"]["on"] is False
+    for bad in ({"start": "ja"}, {}, {"on": True, "start": True}, [1]):
+        assert env.user("POST", "/api/lead-autopilot/demo", bad).status_code == 400
+
+
+REFUSED = {
+    "high": (dict(complexity="high"), {}, "Aufwand hoch"),
+    "no estimate": (dict(complexity=None), {}, "Aufwand unbekannt"),
+    "touches": (dict(touches=["money"]), {}, "echtes Geld"),
+    "touches missing": (dict(touches=None), {}, "unklar, was"),
+    "touches unknown": (dict(touches=["rollout"]), {}, "unklar, was"),
+    "question": (dict(question=True), {}, "Frage"),
+    "question missing": (dict(question=None), {}, "Frage"),
+    "same topic": (dict(same_topic=[7]), {}, "#7"),
+    "same topic missing": (dict(same_topic=None), {}, "Thema"),
+    "live repo": ({}, dict(repos=["demo-swing"]), "Live-Repo"),
+    "no repo": ({}, dict(repos=[]), "unbekannt"),
+    "unknown repo": ({}, dict(repos=["elsewhere"]), "unbekannt"),
+    "deletes": ({}, dict(details="Alte Zeilen löschen"), "Löschen"),
+    "live data": ({}, dict(details="Werte in die Live-DB schreiben"), "Live-Daten"),
+    "legal": ({}, dict(title="Datenschutz anpassen"), "Rechtstexte"),
+    "money in the note": (dict(note="Betrifft das Live-Konto"), {}, "echtes Geld"),
+    "stale": (dict(updated_at=iso(9)), {}, "inzwischen geändert"),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_stays_the_users_click(on, name):
+    over, task, why = REFUSED[name]
+    assert why in refused(on, idea(**task), **over)
+
+
+def test_its_own_rollout_is_no_reason(on):
+    assert ask(on, idea(details="Danach Image bauen und deployen.")).status_code == 200
+
+
+def test_the_users_estimate_wins(on):
+    tid = idea()
+    db.set_complexity(tid, "high", "Du", by="user")
+    assert "Aufwand hoch" in refused(on, tid)
+
+
+def test_only_new_ideas_nobody_put_away(on):
+    running, parked = idea(), idea()
+    db.request_plan(running)
+    assert "keine neue Idee" in refused(on, running)
+    on.user("POST", f"/p/demo/api/tasks/{parked}/backlog")
+    on.client.post(f"/p/demo/api/tasks/{parked}/restore")     # the lead may bring it back …
+    assert db.get_task(parked)["status"] == "new"
+    assert "weggelegt" in refused(on, parked)                 # … but not start it
+
+
+def test_nothing_similar_under_way(on):
+    other = idea(title="Kaffeepreis im Vergleich falsch")
+    db.request_plan(other)
+    assert f"#{other}" in refused(on, idea(title="Kaffeepreis im Vergleich ist falsch"))
+
+
+def test_limits(on, monkeypatch):
+    a, b, c, d = (idea(title=t) for t in ("Alpha kaputt", "Bravo fehlt", "Charlie leer", "Delta springt"))
+    assert ask(on, a).status_code == ask(on, b).status_code == 200
+    on.cards.clear()
+    assert "laufen schon 2" in refused(on, c)
+    sql("UPDATE tasks SET status='plan_ready' WHERE id=?", a)     # waits for the user: not running
+    monkeypatch.setattr(db, "budget_gate", lambda: (False, "Woche fast voll"))
+    assert "Budget: Woche fast voll" in refused(on, c)
+    monkeypatch.setattr(db, "budget_gate", lambda: (True, ""))
+    assert ask(on, c).status_code == 200
+    on.cards.clear()
+    sql("UPDATE tasks SET status='done' WHERE id IN (?, ?)", b, c)
+    assert "schon 3 Starts" in refused(on, d)
+    assert not autostart.limits(autoclose.audit(), now=__import__("time").time() + autostart.DAY_S + 1)
+
+
+def test_without_the_record_nothing_starts(on):
+    tid = idea()
+    on.fail = True
+    assert ask(on, tid).status_code == 502
+    t = db.get_task(tid)
+    assert (t["status"], t["mode"], t["self_started"]) == ("new", "simple", 0)
+    on.fail = False
+    assert autoclose.status()["start"]["today"] == 0
+    assert ask(on, tid).status_code == 200      # and does not count
+
+
+@pytest.mark.parametrize("what", ["switch", "task"])
+def test_looks_again_after_the_record(on, monkeypatch, what):
+    from agent_team.chat import web
+    tid, posted = idea(), []
+
+    async def forward(method, path, body=None):
+        posted.append(body["title"])
+        if len(posted) == 1:
+            autoclose.set_start(False) if what == "switch" else db.close_task(tid, "x")
+        return {"seq": 1}
+    monkeypatch.setattr(web, "_forward", forward)
+    assert ask(on, tid).status_code == 409
+    assert db.get_task(tid)["mode"] == "simple" and posted[1].startswith("Doch nicht gestartet")
+
+
+@pytest.mark.parametrize("how", ["stop", "close", "backlog", "delete"])
+def test_ending_one_switches_it_off(on, how):
+    tid = idea()
+    ask(on, tid)
+    if how != "stop":
+        sql("UPDATE tasks SET status='plan_ready' WHERE id=?", tid)
+    method, path = ("DELETE", "") if how == "delete" else ("POST", f"/{how}")
+    r = on.user(method, f"/p/demo/api/tasks/{tid}{path}")
+    assert r.status_code in (200, 204), r.text
+    s = autoclose.status()
+    assert s["on"] is True and s["start"]["on"] is False and f"#{tid}" in s["start"]["note"]
+    assert refused_after(on)
+
+
+def refused_after(on):
+    on.cards.clear()
+    return refused(on, idea()) == "ausgeschaltet"
+
+
+def test_what_does_not_switch_it_off(on):
+    ours, other, finished = idea(title="Alpha kaputt"), idea(title="Bravo fehlt"), idea(title="Charlie leer")
+    ask(on, ours), ask(on, finished)
+    on.client.post(f"/p/demo/api/tasks/{ours}/stop")                 # an agent
+    on.user("POST", f"/p/demo/api/tasks/{other}/close", {"reason": "x"})   # not started by it
+    sql("UPDATE tasks SET status='done' WHERE id=?", finished)
+    on.user("DELETE", f"/p/demo/api/tasks/{finished}")
+    assert autoclose.status()["start"]["on"] is True
+
+
+def test_reopening_a_closed_task_switches_both_off(on):
+    autoclose.record("closed", task=1)
+    assert autoclose.reopened(1)
+    s = autoclose.status()
+    assert s["on"] is False and s["start"]["on"] is False
+
+
+def test_never_builds_in_a_live_repo_without_a_click():
+    stage = {"role": "implementation-engineer", "kind": "implement"}
+    from agent_team.tasks import agent_roles
+    live, plain = sorted(agent_roles.LIVE_BOT_REPOS)[0], "demo-monitoring"
+    allows = lambda repo, own: db._autopilot_allows(  # noqa: E731
+        {"autopilot": "full-bots", "repos": [repo], "self_started": own}, stage)
+    assert allows(live, 0) and not allows(live, 1) and allows(plain, 1)
+

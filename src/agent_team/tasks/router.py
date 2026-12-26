@@ -33,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import autoclose, decide, mirror, retests, similar, stage_result
+from . import autoclose, autostart, decide, mirror, retests, similar, stage_result
 
 router = APIRouter()
 
@@ -670,13 +670,14 @@ def update_task(task_id: int, body: TaskUpdate):
 @router.delete("/{task_id}", status_code=204)
 def delete_task(task_id: int, request: Request):
     _user_only(request, "Löschen")
-    step = decide.before(task_id, _is_agent(request))
+    step, before = decide.before(task_id, _is_agent(request)), tasks_db.get_task(task_id)
     if not tasks_db.delete_task(task_id):
         existing = tasks_db.get_task(task_id)
         if not existing:
             raise HTTPException(404, "task not found")
         raise HTTPException(409, f"task busy in status '{existing['status']}'")
     step("delete")
+    autostart.users_no(before)
     return Response(status_code=204)
 
 
@@ -735,6 +736,8 @@ def move_to_backlog(task_id: int, request: Request):
     if not t:
         raise HTTPException(409, f"cannot move to backlog in status '{existing['status']}'")
     step("park")
+    if not _is_agent(request):
+        autostart.users_no(existing)
     return t
 
 
@@ -794,6 +797,73 @@ async def propose_task(task_id: int, body: ProposeBody):
         except HTTPException:
             pass  # chat service down: the task still shows "Zur Freigabe"
     return t
+
+
+class AutostartBody(ProposeBody):
+    touches: Optional[list[str]] = Field(None, max_length=10)      # autostart.TOUCHES; [] = checked, none
+    same_topic: Optional[list[int]] = Field(None, max_length=20)   # tasks under way on the same topic
+    question: Optional[bool] = None                                # must the user answer something first?
+    updated_at: str = Field(..., max_length=64)                    # the task the lead looked at
+
+
+@router.post("/{task_id}/autostart")
+async def autostart_task(task_id: int, body: AutostartBody):
+    """The lead's autopilot: start an idea that is clearly needed, and say so in
+    the lead channel first. Agents may ask, the checks decide (autostart.py):
+    409 with ``refused`` = the user's card as usual."""
+    async with _autoclose_lock:
+        t = tasks_db.get_task(task_id)
+        if not t:
+            raise HTTPException(404, "task not found")
+        if not autostart.load():
+            raise HTTPException(409, {"refused": ["ausgeschaltet"]})
+        note = redact(body.note.strip())
+
+        def why_not(task: Optional[dict], level: Optional[str]) -> list[str]:
+            if not task:
+                return ["Task fehlt"]
+            return autostart.refusals(task, note, level, body.touches, body.same_topic, body.question)
+
+        refused = why_not(t, body.complexity)
+        if t.get("updated_at") != body.updated_at:
+            refused.append("der Task wurde inzwischen geändert")
+        lead = projects.lead_channel(projects.current().id)
+        if lead is None:
+            refused.append("kein Lead-Kanal für das Protokoll")
+        if refused := refused or autostart.limits(autoclose.audit()):
+            autoclose.record("start_refused", task=task_id, reasons=refused)
+            raise HTTPException(409, {"refused": refused})
+        t = tasks_db.propose_task(task_id, note, body.complexity, redact(body.complexity_reason))
+        if not t:
+            raise HTTPException(409, {"refused": ["der Task ist keine neue Idee mehr"]})
+        from ..chat import web as chat_web  # late: chat.web imports this router's package
+
+        async def not_started(reason: str) -> None:
+            autoclose.record("start_failed", task=task_id, title=t["title"], error=reason[:300])
+            try:
+                await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
+                    "title": f"Doch nicht gestartet: #{task_id}", "source": "lead", "text": f"{reason}."})
+            except HTTPException:
+                pass   # nothing got through, so there is nothing to take back either
+
+        # The record first: nothing runs that the lead chat does not show.
+        autoclose.record("starting", task=task_id, title=t["title"], note=note)
+        try:
+            await chat_web._forward("POST", f"/channels/{lead.id}/alert", autostart.card(t, note, _complexity_text(t)))
+        except HTTPException as e:
+            await not_started("Der Eintrag im Lead-Chat ist nicht bestätigt")
+            raise HTTPException(502, f"Protokoll im Lead-Chat nicht geschrieben — nicht gestartet ({e.detail})")
+        # Posting took a moment: look again, with nothing in between the answer and the start.
+        refused = why_not(tasks_db.get_task(task_id), t.get("complexity"))
+        if not autostart.load():
+            refused.append("Selbst starten ist inzwischen ausgeschaltet")
+        started = None if refused else tasks_db.request_plan(task_id, self_started=True)
+        if not started:
+            await not_started("; ".join(refused) or "Der Task ist inzwischen weiter")
+            raise HTTPException(409, {"refused": refused or ["der Task ist inzwischen weiter"]})
+        autoclose.record("started", task=task_id, title=t["title"])
+        await asyncio.to_thread(_open_chat, started, True)
+        return {"result": "started"}
 
 
 @router.get("/{task_id}/actions")
@@ -1046,6 +1116,8 @@ def close_task(task_id: int, request: Request, body: Optional[CloseBody] = None)
     if not t:
         raise HTTPException(409, f"cannot close in status '{existing['status']}'")
     step("close")
+    if not _is_agent(request):
+        autostart.users_no(existing)
     return t
 
 
@@ -1602,14 +1674,18 @@ def request_plan(task_id: int, request: Request, body: Optional[PlanNoteBody] = 
         step("morestages")
     else:
         step("replannote" if note else "replan", label=f"Neu planen mit Hinweis: {note}" if note else "")
-    _truncate_stream(task_id, "plan")
-    # The task's own chat starts with the approval (Tasks v2).
+    _open_chat(t, first_start)
+    return t
+
+
+def _open_chat(t: dict, first_start: bool) -> None:
+    """The task's own chat starts with the approval (Tasks v2)."""
+    _truncate_stream(t["id"], "plan")
     pid = projects.current().id
     if projects.lead_channel(pid) is not None:
-        ch = projects.register_task_channel(pid, task_id, t["title"])
+        ch = projects.register_task_channel(pid, t["id"], t["title"])
         if first_start:
             mirror._post(ch.id, "alert", mirror.intro(t))
-    return t
 
 
 @router.post("/{task_id}/plan/retry")
@@ -1812,8 +1888,11 @@ def stop_pipeline(task_id: int, request: Request):
     """Mark the pipeline blocked. A live agent cannot be cancelled; its
     callback is rejected because the stage is no longer running."""
     step = decide.before(task_id, _is_agent(request))
+    before = tasks_db.get_task(task_id)
     t = _transition(task_id, tasks_db.stop_pipeline, what="stop")
     step("stop")
+    if not _is_agent(request):
+        autostart.users_no(before)
     return t
 
 

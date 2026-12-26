@@ -181,6 +181,7 @@ def parse_lead(text: str) -> Optional[dict]:
                                   and str(r_.get("note") or "").strip()]):
         r["complexity"] = str(src.get("complexity") or "").strip()
         r["complexity_reason"] = str(src.get("complexity_reason") or "").strip()
+        r["auto"] = src.get("auto") if isinstance(src.get("auto"), dict) else None
     closeout = []
     for c in raw.get("closeout") or []:
         if isinstance(c, dict) and isinstance(c.get("id"), int) and str(c.get("note") or "").strip():
@@ -203,6 +204,21 @@ def parse_lead(text: str) -> Optional[dict]:
     closeout = list(merged.values())
     return {"recommend": recommend, "park": park, "create": create, "watchdog": watchdog,
             "closeout": closeout, "waiting": waiting, "summary": str(raw.get("summary") or "").strip()}
+
+
+def autostart(api_base: str, t: dict, r: dict) -> bool:
+    """Nominate a recommendation for a start without the user's tap. False =
+    refused, switched off or an older web app: the card as usual."""
+    if not r.get("auto"):
+        return False
+    try:
+        out = _post(api_base, f"/api/tasks/{t['id']}/autostart",
+                    {"note": r["note"], **_complexity_fields(r), "updated_at": t.get("updated_at") or "",
+                     **{k: r["auto"].get(k) for k in ("touches", "same_topic", "question")}})
+        return (out or {}).get("result") == "started"
+    except Exception as e:  # noqa: BLE001
+        log.info("[lead] #%s not started by itself: %s", t["id"], e)
+        return False
 
 
 def _waiting_key(t: dict) -> str:
@@ -438,7 +454,17 @@ everywhere. Estimate honestly from the work, not the topic: a config
 change, small fix or clearly scoped feature is low; new logic across a few
 files, or a backtest with known tooling, is medium; new models/strategies,
 data pipelines with subtle correctness risk, architecture or anything
-touching production, live systems or money is high. When unsure, take the higher level. For the just-finished tasks: create an idea for each follow-up
+touching production, live systems or money is high. When unsure, take the higher level.
+Each recommendation also carries "auto": null, or — only when it is clearly
+needed: a real problem you verified again just now, one obvious way to solve
+it, nothing for the user to weigh — {{"touches": every one the work touches out
+of "money" (real money), "live_data" (writes to live data outside its rollout),
+"delete", "legal" (texts with legal meaning), "credentials", "publish" ([] = you
+checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
+checked, none), "question": true when the user must answer something first, else
+false}}. The app may then start it without the user's tap; its rollout stays
+theirs. New features, matters of taste, cost or priority: null.
+For the just-finished tasks: create an idea for each follow-up
 they explicitly name (a "Folgetask", an open point the review left, an
 inventory of remaining work) unless it already exists as an idea — check
 the repo for the details (e.g. an inventory file the task wrote). Tidy the ideas: every entry in "park" needs a
@@ -472,7 +498,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false}}}}, {{"id": 13, "note": "...", "complexity": "high", "complexity_reason": "...", "auto": null}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -822,7 +848,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     by_id = {t["id"]: t for t in ideas}
     parked_ids = {t["id"]: t for t in backlog}
     limit = int(scout.get("max_proposals") or 3)  # new per run; earlier ones may still wait
-    proposed, parked, closed, ticked, kept = [], [], [], [], []
+    proposed, started, parked, closed, ticked, kept = [], [], [], [], [], []
     for r in out["recommend"][:limit]:
         t = by_id.get(r["id"]) or parked_ids.get(r["id"])
         if t is None or t.get("proposed_at"):
@@ -831,6 +857,9 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             if t["id"] in parked_ids:
                 # Back from "later": an idea again, then proposed as usual.
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/restore", {})
+            elif await asyncio.to_thread(autostart, api_base, t, r):   # never one from "later"
+                started.append(t)
+                continue
             await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
                                     {"note": r["note"], **_complexity_fields(r)})
             proposed.append(t)
@@ -902,6 +931,9 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     if proposed:
         lines.append("Zur Freigabe: " + ", ".join(f"#{t['id']}" for t in proposed)
                      + " — Karten mit „Freigeben & starten“ stehen darüber.")
+    if started:
+        lines.append("Selbst gestartet: " + ", ".join(f"#{t['id']}" for t in started)
+                     + " — je ein Eintrag darüber, mit „Task stoppen“.")
     if created:
         lines.append("Neue Folge-Ideen:\n" + "\n".join(f"#{t['id']} {t['title']}" for t in created))
     if closed:
@@ -974,7 +1006,8 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     if not lines:
         lines.append("Nichts Neues zum Starten.")
     lines.append("Antworte hier, um die Vorschläge zu besprechen.")
-    title = (f"Lead: {len(proposed)} zur Freigabe" + (f", {len(closed)} geschlossen" if closed else "")
+    title = (f"Lead: {len(proposed)} zur Freigabe" + (f", {len(started)} selbst gestartet" if started else "")
+             + (f", {len(closed)} geschlossen" if closed else "")
              + (f", {len(ticked)} abgehakt" if ticked else "") + (f", {len(parked)} ins Backlog" if parked else "")
              + (f", {len(created)} neue Folge-Ideen" if created else "")
              + (f", {len(fixes)} Watchdog-Fix" if fixes else ""))

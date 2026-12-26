@@ -1,0 +1,124 @@
+"""Lead autopilot, fourth part — starts ideas that are clearly needed
+(docs/TASKS-V2.md). Own switch, which needs the autopilot's.
+
+The lead nominates one of its recommendations (``POST …/tasks/<id>/autostart``);
+as in ``autoclose.py`` every agent could call that route, so the web app decides
+from what it knows and what it cannot read counts as "no" (``refusals``). A
+refusal is no loss: the idea becomes the usual card with "Freigeben & starten".
+
+A start is what the user's tap does, no more: planner, then the stages in the
+task's own branch. Release stages, questions and "Übernehmen" stay the user's.
+Tasks started here also never enter a live repo without a click, even when a
+later plan adds one (``self_started``, tasks/db.py).
+
+When the user stops, closes, parks or deletes such a task, the switch goes off.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import Any, Optional
+
+from .. import complexity
+from . import autoclose, decide, similar
+from . import db as tasks_db
+
+MAX_PER_DAY = 3
+DAY_S = 24 * 3600.0
+MAX_RUNNING = 2
+LEVELS = ("low", "medium")
+BUSY = ("refining", "planning", "running")
+# Not "Rollout": nearly every task names its own, and that is a release stage.
+_WORDS = tuple((name, rx) for name, rx in decide._WORDS if name != "Rollout")
+TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
+
+
+def load() -> bool:
+    cfg = autoclose.load_config()
+    return cfg["on"] and cfg["start"]
+
+
+def _started(rows: list[dict]) -> list[dict]:
+    """The "starting" records that were not taken back, oldest first."""
+    out: list[dict] = []
+    for r in rows:
+        if r.get("event") == "starting":
+            out.append(r)
+        elif r.get("event") == "start_failed":
+            out = [x for x in out if x.get("task") != r.get("task")]
+    return out
+
+
+def limits(rows: list[dict], now: Optional[float] = None) -> list[str]:
+    now = time.time() if now is None else now
+    ours = _started(rows)
+    if sum(now - float(r.get("ts") or 0) < DAY_S for r in ours) >= MAX_PER_DAY:
+        return [f"schon {MAX_PER_DAY} Starts in 24 Stunden"]
+    busy = [t for t in (tasks_db.get_task(i) for i in {r["task"] for r in ours}) if t and t["status"] in BUSY]
+    if len(busy) >= MAX_RUNNING:
+        return [f"es laufen schon {MAX_RUNNING} selbst gestartete Tasks"]
+    ok, why = tasks_db.budget_gate()
+    return [] if ok else [f"Budget: {why}"]
+
+
+def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, question: Any) -> list[str]:
+    """Why this start stays the user's click. ``level`` is the lead's estimate;
+    the user's own wins."""
+    tid = task["id"]
+    if task["status"] not in ("new", "refined") or task.get("mode") == "pipeline" or tasks_db.list_stages(tid):
+        return ["der Task ist keine neue Idee mehr"]
+    out = []
+    if any(r.get("event") == "users_no" and r.get("task") == tid for r in autoclose.audit()):
+        out.append("du hattest ihn schon weggelegt")
+    out += autoclose._repo_refusals(task)
+    if task.get("complexity_by") == "user":
+        level = task.get("complexity")
+    lv = complexity.normalize(level)
+    if lv not in LEVELS:
+        out.append(f"Aufwand {complexity.LABEL[lv] if lv else 'unbekannt'}")
+    if question is not False:
+        out.append("es gibt noch eine Frage an dich")
+    if not isinstance(touches, list) or any(t not in TOUCHES for t in touches):
+        out.append("unklar, was der Task berührt")
+        touches = []
+    words = "\n".join(str(w or "") for w in (task["title"], task.get("details"), task.get("refined_spec"), note))
+    hit = {TOUCHES[t] for t in touches} | {name for name, rx in _WORDS if re.search(rx, words, re.I)}
+    if hit:
+        out.append(f"betrifft: {', '.join(sorted(hit))}")
+    active = [t for t in tasks_db.list_tasks() if t["id"] != tid and (
+        t["status"] in BUSY or t["status"] in ("plan_ready", "awaiting_input", "blocked", "failed", "limit_reached"))]
+    if not isinstance(same_topic, list):
+        out.append("unklar, ob schon etwas zum selben Thema läuft")
+    elif same_topic or (near := similar.find(task["title"], active)):
+        ids = same_topic or [t["id"] for t in near]
+        out.append("zum selben Thema gibt es schon " + ", ".join(f"#{i}" for i in ids[:3]))
+    return out
+
+
+def card(task: dict, note: str, models: str) -> dict:
+    return {"title": f"Selbst gestartet: #{task['id']} {task['title']}"[:200], "source": "autopilot", "level": "info",
+            "text": f"{note}{models}\n\nRückfragen und der Rollout bleiben bei dir. "
+                    "Stoppst du den Task, startet der Autopilot keine weiteren mehr.",
+            "buttons": [[{"label": "Task stoppen", "data": f"stop:{task['id']}",
+                          "confirm": "Task stoppen? Der Autopilot startet dann keine weiteren Tasks mehr."},
+                         {"label": "Zum Task", "data": f"goto:{task['id']}"}]]}
+
+
+def users_no(task: Optional[dict]) -> None:
+    """The user stopped, closed, parked or deleted ``task`` (as it was before).
+    Never makes that step fail."""
+    try:
+        if not task or task["status"] == "done":
+            return
+        autoclose.record("users_no", task=task["id"])   # an idea put away: never by itself any more
+        if task.get("self_started") and autoclose.load_config()["start"]:
+            autoclose.set_start(False, f"aus, weil du #{task['id']} beendet hast")
+    except Exception:  # noqa: BLE001 — a note about the user's tap, not the tap
+        pass
+
+
+def status(cfg: dict, rows: list[dict]) -> dict:
+    recent = [r for r in _started(rows) if time.time() - float(r.get("ts") or 0) < DAY_S]
+    return {"on": cfg["on"] and cfg["start"], "note": cfg["start_note"], "today": len(recent), "per_day": MAX_PER_DAY,
+            "running": MAX_RUNNING}

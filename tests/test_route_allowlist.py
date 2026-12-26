@@ -265,6 +265,9 @@ CONDITIONAL = {
     ("POST", T + "/{task_id}/close"): ((new, None, 403), (idea, None, 200)),
     # only a finished task that passes every check (tests/test_autoclose.py has them one by one)
     ("POST", T + "/{task_id}/autoclose"): ((done, AUTOCLOSE, 409), (closeable, AUTOCLOSE, 200)),
+    # switched off (tests/test_autostart.py has the checks)
+    ("POST", T + "/{task_id}/autostart"): ((new, {"note": "x", "updated_at": "x"}, 409),
+                                           (new, {"note": "x", "updated_at": "x"}, 409)),
     # not a release stage
     ("POST", T + "/{task_id}/stages/next"): ((before_release, {"seq": 3}, 403), (planned, {"seq": 1}, 200)),
     # not where options are offered (or a release stage asks)

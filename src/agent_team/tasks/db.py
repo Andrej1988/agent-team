@@ -255,6 +255,10 @@ def _ensure_db() -> Path:
             # awaiting_input); wait_count = waits in a row without the user.
             cx.execute("ALTER TABLE task_stages ADD COLUMN wait_until TEXT")
             cx.execute("ALTER TABLE task_stages ADD COLUMN wait_count INTEGER NOT NULL DEFAULT 0")
+        if "self_started" not in cols:
+            # Started by the lead's autopilot (autostart.py), not by a tap:
+            # no implement stage in a live repo without a click.
+            cx.execute("ALTER TABLE tasks ADD COLUMN self_started INTEGER NOT NULL DEFAULT 0")
         if "proposed_at" not in cols:
             # Tasks v2 lead: when the lead recommended the task for start
             # ("Zur Freigabe") and why (lead_note; also the park reason).
@@ -1324,7 +1328,7 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
         # new bot repo) => the user clicks, at every level.
         if not repos or not repos <= agent_roles.KNOWN_REPOS:
             return False
-        if level == "full" and (repos & agent_roles.LIVE_BOT_REPOS):
+        if (level == "full" or task.get("self_started")) and (repos & agent_roles.LIVE_BOT_REPOS):
             return False
     return True
 
@@ -1362,16 +1366,21 @@ def _finish_or_regate(cx: sqlite3.Connection, task: dict, stages: list[dict], no
 
 # ---- User-driven transitions ---------------------------------------------
 
-def request_plan(task_id: int) -> Optional[dict]:
+def request_plan(task_id: int, self_started: bool = False) -> Optional[dict]:
     """Flip into pipeline mode and ask the orchestrator for a plan. From
     plan_ready/blocked this is a re-plan: the orchestrator sees the current
-    pending tail and replaces it (done/failed/skipped stages are history)."""
+    pending tail and replaces it (done/failed/skipped stages are history).
+    ``self_started``: the lead's autopilot starts it, a new idea only."""
     now = _now()
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] not in PLAN_ELIGIBLE_STATUS:
             return None
         extra = {}
+        if self_started:
+            if task["status"] not in ("new", "refined") or task["mode"] == "pipeline":
+                return None
+            extra["self_started"] = 1
         if task["mode"] != "pipeline" and DEFAULT_AUTOPILOT in AUTOPILOT_LEVELS:
             extra["autopilot"] = DEFAULT_AUTOPILOT
         # A new plan replaces a wait: the parked stage must not wake up later.

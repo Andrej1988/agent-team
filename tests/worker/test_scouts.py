@@ -1,5 +1,6 @@
 """Scout helpers (no agent run): proposal parsing, schedule, prompt."""
 
+import json
 import time
 
 import pytest
@@ -461,3 +462,42 @@ def test_lead_takes_from_the_backlog_when_ideas_run_out(tmp_path, monkeypatch):
     assert "## Backlog" in seen["prompt"] and "#50 [prio 2, Scout] Später A" in seen["prompt"]
     assert posts[:3] == [("/api/tasks/50/restore", {}), ("/api/tasks/50/propose", {"note": "jetzt dran"}),
                          ("/api/tasks/51/close", {"reason": "erledigt sich"})]
+
+
+@pytest.mark.parametrize("case", ["started", "refused", "older web app"])
+def test_lead_run_starts_what_the_app_lets_it(tmp_path, monkeypatch, case):
+    import asyncio
+
+    from agent_team.worker import lead
+    team = tmp_path / "team"
+    (team / "scouts").mkdir(parents=True)
+    monkeypatch.setattr(lead.pipeline, "load_role", lambda r: type("R", (), {"body": "LEAD"})())
+    auto = {"touches": [], "same_topic": [], "question": False}
+    ideas = [{"id": i, "status": s, "prio": 2, "title": t, "details": "", "updated_at": "u"}
+             for i, s, t in ((1, "new", "A"), (2, "new", "B"), (3, "backlog", "C"))]
+    monkeypatch.setattr(lead.tasks_api, "list_tasks", lambda *a: ideas)
+    monkeypatch.setattr(lead, "_budget", lambda base: {})
+    posts, notes = [], []
+
+    def post(base, path, body):
+        posts.append((path, body))
+        if path.endswith("/autostart"):
+            if case == "refused":
+                raise OSError("409")
+            return {"result": "started"} if case == "started" else None
+    monkeypatch.setattr(lead, "_post", post)
+    monkeypatch.setattr(lead.scouts, "_notify", lambda base, ch, title, text, src: notes.append((title, text)))
+
+    async def agent(*a, **k):
+        return "# Lead\n```json\n" + json.dumps({"recommend": [
+            {"id": 1, "note": "klar", "complexity": "low", "auto": auto}, {"id": 2, "note": "Geschmack", "auto": None},
+            {"id": 3, "note": "von später", "auto": auto}], "summary": "ok"}) + "\n```", {}
+    monkeypatch.setattr(lead.scouts, "_run_agent", agent)
+    asyncio.run(lead.run_lead({"id": "lead", "channel": "demo-lead", "max_proposals": 3}, team,
+                              tmp_path / "ctl", "x", str(tmp_path), "http://api"))
+    own = [(p, b) for p, b in posts if p.endswith("/autostart")]
+    assert own == [("/api/tasks/1/autostart", {"note": "klar", "complexity": "low", "complexity_reason": "", "updated_at": "u", **auto})]
+    cards = [p for p, _ in posts if p.endswith("/propose")]
+    assert cards == [f"/api/tasks/{i}/propose" for i in ((2, 3) if case == "started" else (1, 2, 3))]
+    title, text = notes[0]
+    assert ("1 selbst gestartet" in title) == ("Selbst gestartet: #1" in text) == (case == "started")

@@ -59,15 +59,16 @@ def root(project: Optional[projects.Project] = None) -> Path:
 # ---- switch and audit ------------------------------------------------------------
 
 def load_config() -> dict:
-    """{on, note, reopened}; missing or unreadable = off."""
+    """{on, note, reopened, start, start_note}; missing or unreadable = off."""
     try:
         raw = json.loads((root() / "config.json").read_text(encoding="utf-8"))
         return {"on": raw["on"] is True, "note": str(raw.get("note") or ""),
-                "reopened": [int(x) for x in raw.get("reopened") or []]}
+                "reopened": [int(x) for x in raw.get("reopened") or []],
+                "start": raw.get("start") is True, "start_note": str(raw.get("start_note") or "")}
     except FileNotFoundError:
-        return {"on": False, "note": "", "reopened": []}
+        return {"on": False, "note": "", "reopened": [], "start": False, "start_note": ""}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {"on": False, "note": "Einstellung nicht lesbar", "reopened": []}
+        return {"on": False, "note": "Einstellung nicht lesbar", "reopened": [], "start": False, "start_note": ""}
 
 
 def _save_config(cfg: dict) -> None:
@@ -81,9 +82,22 @@ def _save_config(cfg: dict) -> None:
 def set_on(on: bool, note: str = "") -> dict:
     with _lock:
         cfg = {**load_config(), "on": bool(on), "note": note}
+        if not on:
+            cfg.update(start=False, start_note="")   # switched on again on its own only
         _save_config(cfg)
     record("switch", on=bool(on), note=note)
     return cfg
+
+
+def set_start(on: bool, note: str = "") -> bool:
+    """The switch of autostart.py. False = refused, the autopilot itself is off."""
+    with _lock:
+        cfg = load_config()
+        if on and not cfg["on"]:
+            return False
+        _save_config({**cfg, "start": bool(on), "start_note": note})
+    record("start_switch", on=bool(on), note=note)
+    return True
 
 
 def record(event: str, **data: Any) -> None:
@@ -411,7 +425,7 @@ def _objected(task_id: int, since: float) -> bool:
 
 
 def status() -> dict:
-    from . import decide  # late: it builds on this module
+    from . import autostart, decide  # late: they build on this module
     cfg, rows = load_config(), audit()
     first: dict[int, float] = {}
     for r in rows:
@@ -423,7 +437,8 @@ def status() -> dict:
             known.add(t)
             record("objection", task=t)   # the chat may move on, the objection stays
     objections = sorted(known)
-    shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest")]
+    shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest", "started", "start_failed",
+                                                "start_switch")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
-            "answers": decide.status(rows), "log": shown[-20:][::-1]}
+            "answers": decide.status(rows), "start": autostart.status(cfg, rows), "log": shown[-20:][::-1]}

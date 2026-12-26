@@ -489,11 +489,15 @@ def lead_autopilot(project: str) -> dict:
 @app.post("/api/lead-autopilot/{project}")
 async def set_lead_autopilot(project: str, request: Request) -> dict:
     p = _autopilot_project(project)
-    on = (await request.json()).get("on")
-    if not isinstance(on, bool):
-        raise HTTPException(400, "body must be {on: true|false}")
+    body = await request.json()
+    key = next((k for k in ("on", "start") if isinstance(body, dict) and isinstance(body.get(k), bool)), None)
+    if key is None or len(body) != 1:
+        raise HTTPException(400, "body must be {on: true|false} or {start: true|false}")
     with projects.use(p):
-        autoclose.set_on(on)
+        if key == "on":
+            autoclose.set_on(body["on"])
+        elif not autoclose.set_start(body["start"]):
+            raise HTTPException(409, "Erst den Autopiloten einschalten")
         return await asyncio.to_thread(autoclose.status)
 
 

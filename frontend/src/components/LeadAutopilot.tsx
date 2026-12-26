@@ -9,6 +9,9 @@ function entry(e: State['log'][number]): string {
   if (e.event === 'reopened') return `#${e.task} von dir wieder geöffnet, Autopilot aus`
   if (e.event === 'failed') return `#${e.task} nicht abgeschlossen: ${e.error ?? 'Fehler'}`
   if (e.event === 'retest') return `#${e.task} ${e.title ?? ''}: Tests neu gestartet (Versuch ${e.n ?? '?'})`
+  if (e.event === 'started') return `#${e.task} ${e.title ?? ''} selbst gestartet`
+  if (e.event === 'start_failed') return `#${e.task} nicht gestartet: ${e.error ?? 'Fehler'}`
+  if (e.event === 'start_switch') return e.on ? 'Selbst starten eingeschaltet' : 'Selbst starten ausgeschaltet'
   return `#${e.task} ${e.title ?? ''} abgeschlossen`
 }
 
@@ -53,6 +56,13 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
     setError('')
     api.leadAutopilot.set(project, !s.on).then(setS, (e) => setError(String(e)))
   }
+  const st = s.start
+  const toggleStart = () => {
+    if (!st) return
+    if (!st.on && !window.confirm(`Klare Tasks selbst starten? Der Lead startet dann ohne deinen Tipp, was klar nötig ist: Aufwand niedrig oder mittel, kein echtes Geld, keine Live-Daten, nichts löschen, keine Rechtstexte. Höchstens ${st.per_day} am Tag und ${st.running} gleichzeitig. Rückfragen und Rollouts bleiben bei dir.`)) return
+    setError('')
+    api.leadAutopilot.setStart(project, !st.on).then(setS, (e) => setError(String(e)))
+  }
   return (
     <div className="border-b border-slate-800 px-3 py-1 text-xs text-slate-400">
       <div className="flex items-center gap-2">
@@ -66,6 +76,16 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
           {s.on ? 'Ausschalten' : 'Einschalten'}
         </button>
       </div>
+      {st && s.on && (
+        <div className="mt-1 flex items-center gap-2">
+          <span className="min-w-0 truncate pl-7">{st.on ? `Klare Tasks startet er selbst (heute ${st.today} von ${st.per_day})`
+            : `Klare Tasks selbst starten: aus${st.note ? ` (${st.note})` : ''}`}</span>
+          <button onClick={toggleStart} className={`ml-auto shrink-0 rounded border px-2 py-0.5 ${st.on
+            ? 'border-amber-500/70 text-amber-200' : 'border-slate-600 text-slate-300 hover:text-white'}`}>
+            {st.on ? 'Ausschalten' : 'Einschalten'}
+          </button>
+        </div>
+      )}
       {error && <div className="mt-1 text-rose-300">{error}</div>}
       {open && (
         <div className="max-h-48 overflow-y-auto py-1">

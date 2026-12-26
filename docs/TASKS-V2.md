@@ -224,6 +224,19 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   echtes Geld, Live-Daten, Löschen, Rechtstexte, Rollouts, Zugangsdaten oder
   eine Veröffentlichung, heißt es „hätte das dir überlassen“. Überspringen,
   Schließen und Abhaken sagt er nie voraus.
+- **Klare Tasks selbst starten** (`tasks/autostart.py`): eigener Schalter,
+  Standard aus, nur bei eingeschaltetem Autopiloten. Der Lead nennt im täglichen
+  Lauf, welche Empfehlung klar nötig ist (`POST …/tasks/<id>/autostart`), die
+  Web-App prüft: neue Idee; Aufwand niedrig oder mittel; Repos bekannt und nicht
+  in `live_repos`; weder der Lead noch der Wortlaut nennt echtes Geld,
+  Live-Daten, Löschen, Rechtstexte, Zugangsdaten oder eine Veröffentlichung;
+  keine Frage an den User; nichts Ähnliches in Arbeit; vom User nicht schon
+  weggelegt. Höchstens 3 Starts in 24 Stunden, 2 gleichzeitig, und nur mit Luft
+  im Budget. Sonst kommt die normale Karte. Zuerst steht der Eintrag „Selbst
+  gestartet“ im Lead-Chat, dann läuft der Planer. Rückfragen und Release-Stufen
+  bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
+  es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
+  oder löscht der User so einen Task, geht der Schalter aus.
 - **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
   Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
   Chat-Dienst nur lesbar).
