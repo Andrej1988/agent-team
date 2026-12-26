@@ -259,6 +259,45 @@ def test_either_account_naming_something_keeps_the_card(env, lists):
     assert point in env.refused(tid)                              # the task chat
 
 
+def follow(tid, title="Rest", status=None):
+    t = db.create_task(title, f"x\n\n(Folge-Task von #{tid}, angelegt vom Lead)", 2, [])["id"]
+    if status:
+        sql("UPDATE tasks SET status=? WHERE id=?", status, t)
+    return t
+
+
+def test_points_with_a_follow_up_do_not_hold_the_task(env):
+    tid = finished()
+    summarized(tid, leftover=["Datenlücke  im Mai"])          # the task chat's words, other spacing
+    stage(tid, 2, findings_json=json.dumps([{"id": "F1", "severity": "medium", "text": "x", "resolved": False}]))
+    lead = {**NOTHING, "check_later": ["ersten Lauf ansehen"]}
+    f = follow(tid)
+    claims = [{"point": p, "task": f} for p in ("Datenlücke im Mai", "ersten Lauf ansehen", "Stufe 2 F1")]
+    for i in range(3):       # each point counts
+        env.refused(tid, open=lead, covered=claims[:i] + claims[i + 1:])
+    assert env.close(tid, open=lead, covered=claims).json() == {"result": "closed"}
+    text = env.cards[0][0]["text"]
+    assert f"ersten Lauf ansehen → #{f} Rest (new)" in text and "jeder offene Punkt hat einen Folge-Task" in text
+    assert text.count("Rest (new)") == 3 and "nennen nichts Offenes" not in text
+
+
+@pytest.mark.parametrize("case", ["decision of the lead", "decision of the chat", "no such task", "itself", "dropped", "finished",
+                                  "high finding"])
+def test_what_a_follow_up_cannot_cover(env, case):
+    tid, lists = finished(), {"leftover": ["Punkt"]}
+    f = {"no such task": 9999, "itself": tid}.get(case) or follow(tid, status={"dropped": "closed", "finished": "done"}.get(case))
+    point = "Punkt"
+    if case.startswith("decision"):
+        lists = {"decision": ["Punkt"]}
+    if case == "decision of the chat":
+        summarized(tid, **lists)
+        lists = {}
+    if case == "high finding":
+        stage(tid, 2, findings_json=json.dumps([{"id": "F1", "severity": "high", "text": "x", "resolved": False}]))
+        lists, point = {}, "Stufe 2 F1"
+    env.refused(tid, open={**NOTHING, **lists}, covered=[{"point": point, "task": f}])
+
+
 def test_the_lead_must_send_all_lists(env):
     tid = finished()
     assert env.close(tid, open={"decision": [], "check_later": []}).status_code == 422

@@ -33,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import autoclose, mirror, similar, stage_result
+from . import autoclose, mirror, retests, similar, stage_result
 
 router = APIRouter()
 
@@ -510,7 +510,13 @@ def closeout():
         if not (chatlog.channel_dir(channel) / "log.jsonl").exists() or chatlog.archived(channel):
             continue
         stages = tasks_db.list_stages(t["id"])
+        try:
+            if retests.pending(t, stages):
+                continue   # the autopilot measures again first; the user's card only when that fails
+        except Exception:  # noqa: BLE001 — in doubt the user's card
+            pass
         findings = [{"stage": s["seq"], "role": s["role"], "id": f.get("id"), "severity": f.get("severity"),
+                     "label": autoclose.finding_label(s["seq"], f),
                      "text": str(f.get("text") or "")[:600]}
                     for s in stages for f in (s.get("findings") or [])
                     if isinstance(f, dict) and not f.get("resolved")
@@ -535,7 +541,10 @@ def closeout():
                 [t.get("updated_at"), wt.get("pending"), wt.get("applied_at"), t.get("user_summary_open"), said,
                  [[s["seq"], s["status"], s.get("verdict")] for s in stages],
                  # Only finished ones: a follow-up made in the lead's own run is no news to it.
-                 [f["id"] for f in row["follow_ups"] if f["status"] in ("done", "closed")]],
+                 [f["id"] for f in row["follow_ups"] if f["status"] in ("done", "closed")],
+                 # An "Übernehmen" that got no test result. Only when there is one:
+                 # every other key stays as it was, or all tasks would be carded again.
+                 *([wt["apply_failed"]] if wt.get("apply_failed") else [])],
                 default=str).encode()).hexdigest()[:16]
         if row["state"] == "waiting":
             row["waits_for"] = _waits_for(t, stages)
@@ -866,10 +875,17 @@ async def offer_actions(task_id: int, body: OfferBody):
     return {"posted": channel, "actions": [a["data"] for a in picked]}
 
 
+class CoveredPoint(BaseModel):
+    """An open point and the task that takes care of it (autoclose.covered)."""
+    point: str = Field(..., min_length=1, max_length=2000)
+    task: int
+
+
 class AutocloseBody(BaseModel):
     did: str = Field(..., min_length=1, max_length=1000)
     why: str = Field(..., min_length=1, max_length=1000)
     open: StillOpen
+    covered: list[CoveredPoint] = Field(default_factory=list, max_length=60)
 
 
 _autoclose_lock = asyncio.Lock()
@@ -886,7 +902,8 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
         if not t:
             raise HTTPException(404, "task not found")
         stages = tasks_db.list_stages(task_id)
-        why_not = autoclose.refusals(t, stages, body.open.model_dump())
+        lead_open, claims = body.open.model_dump(), [c.model_dump() for c in body.covered]
+        why_not = autoclose.refusals(t, stages, lead_open, claims=claims)
         on = autoclose.load_config()["on"]
         if on and not why_not and autoclose.cap_reached(autoclose.audit()):
             why_not = [f"schon {autoclose.MAX_CLOSES} Abschlüsse in diesem Lauf"]
@@ -901,7 +918,7 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
         lead = projects.lead_channel(pid)
         if lead is None:
             raise HTTPException(409, {"refused": ["kein Lead-Kanal für das Protokoll"]})
-        card = autoclose.log_card(t, stages, did, why, tasks_db.follow_ups(task_id))
+        card = autoclose.log_card(t, stages, did, why, tasks_db.follow_ups(task_id), lead_open, claims)
         # The record first: without it the task stays open (user 2026-12-26).
         autoclose.record("closing", task=task_id, title=t["title"], did=did, why=why, text=card["text"])
         from ..chat import log as chatlog, web as chat_web  # late: chat.web imports this router's package
@@ -924,7 +941,8 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
             raise HTTPException(502, "Protokoll im Lead-Chat nicht geschrieben — Task bleibt offen")
         # Posting took a moment: look again, with nothing in between the answer and the marker.
         now = tasks_db.get_task(task_id)
-        why_not = autoclose.refusals(now, tasks_db.list_stages(task_id), body.open.model_dump()) if now else ["Task fehlt"]
+        why_not = (autoclose.refusals(now, tasks_db.list_stages(task_id), lead_open, claims=claims)
+                   if now else ["Task fehlt"])
         if not autoclose.load_config()["on"]:
             why_not.append("Autopilot inzwischen ausgeschaltet")
         if why_not:
@@ -1037,6 +1055,10 @@ def apply_task_branch(task_id: int, request: Request):
         raise HTTPException(404, "task not found")
     if mirror.worktree_state(task_id) is None:
         raise HTTPException(409, "Task hat keinen eigenen Branch")
+    try:
+        autoclose.record("apply_tap", task=task_id)   # what retests.py may repeat, and nothing else
+    except OSError:
+        pass   # then it is not repeated; the tap itself counts
     triggers.request(triggers.web_dir(projects.current()) / "worktrees" / f"{task_id}.apply")
     return {"requested": True}
 

@@ -34,7 +34,7 @@ def world(tmp_path, monkeypatch):
         answer = None
 
         def __init__(self):
-            self.rows, self.gets, self.prompts, self.posts, self.full = [DONE], 0, [], [], 0
+            self.rows, self.gets, self.prompts, self.posts, self.full, self.made = [DONE], 0, [], [], 0, []
             scouts.save_state(ctl, "lead", {"last_run": NOW - 5 * H})
 
         @property
@@ -66,14 +66,16 @@ def world(tmp_path, monkeypatch):
             raise RuntimeError("agent died")
         out = w.answer or {"closeout": [{"id": 1, "note": "Fertig.", "open": ["Preis?"]}],
                            "waiting": [{"id": 2, "note": "Antwort fehlt."}],
-                           "recommend": [{"id": 9, "note": "x"}], "create": [{"from": 1, "title": "Neu", "details": "d"}]}
+                           "recommend": [{"id": 9, "note": "x"}], "create": [{"from": 1, "title": "Neu", "details": "d"},
+                                      {"from": 2, "title": "Nicht fertig", "details": "d"}]}
         return "# Lead\n```json\n" + json.dumps(out) + "\n```", {}
 
     async def full(*a, **k):
         w.full += 1
     monkeypatch.setattr(lead, "_get", get)
     monkeypatch.setattr(lead, "_post", lambda base, path, body: w.posts.append((path, body)))
-    monkeypatch.setattr(lead.tasks_api, "create_task", lambda *a, **k: pytest.fail("a small run creates nothing"))
+    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, prio, repos: w.made.append(details) or {
+        "id": 50 + len(w.made), "title": title, "details": details})
     monkeypatch.setattr(scouts, "_run_agent", agent)
     monkeypatch.setattr(lead, "run_lead", full)
     return w
@@ -87,6 +89,7 @@ def test_finished_and_stopped_tasks_get_their_cards_and_nothing_else(world):
     st = world.state
     assert st["last_run"] == NOW - 5 * H          # the daily run keeps its time
     assert st["closeout_keys"] == {"1": "k1"} and "running_since" not in st and "last_attempt" not in st
+    assert len(world.made) == 1 and "(Folge-Task von #1," in world.made[0]   # only of the finished one
     assert '"recommend"' not in world.prompts[0] and "{follow}" not in world.prompts[0]
 
 
@@ -177,6 +180,6 @@ def test_clean_task_is_nominated(world, monkeypatch):
 
 def test_the_daily_prompt_kept_its_rules():
     p = lead.build_prompt(LEAD, "x", [], [], "", {}, "", "")
-    for part in ('also goes into "create"', '"check_later": anything', "Stopped tasks waiting", "Only report what is still"):
+    for part in ('"create" a follow-up idea', '"check_later": anything', "Stopped tasks waiting", "Only report what is still"):
         assert p.count(part) == 1
     assert "{follow}" not in p and "SITTING_RULES" not in p and '{"recommend"' in p

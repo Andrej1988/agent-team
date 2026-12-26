@@ -359,13 +359,13 @@ export interface ChatAutopilot {
   journal: string
 }
 
-/** The lead's autopilot (closes finished tasks): switch, trial, record. */
+/** The lead's autopilot (closes finished tasks, repeats cut-off test runs): switch, trial, record. */
 export interface LeadAutopilot {
   on: boolean
   note: string
   max_closes: number
   trial: { cases: number; needed: number; objections: number[] }
-  log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch'; task?: number; title?: string; on?: boolean; error?: string }[]
+  log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch' | 'retest'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
 }
 
 export interface ChatLive {

@@ -102,6 +102,18 @@ def test_no_verdict_is_told_as_such(kit):
     assert not live(kit) and "ohne Ergebnis" in n.title and "kein Testfehler" in n.text
     assert n.buttons == ["apply", "askfix"]
     assert any("von selbst wiederholt" in m.text for m in kit.notes[:-1])
+    failed = lambda: test_gate.read_state(kit.ws, 7).get("apply_failed")  # noqa: E731
+    assert failed()["kind"] == "unmeasured" and failed()["at"]     # what the autopilot may repeat
+    kit.suite("exit 0")
+    apply(kit)
+    assert live(kit) and failed() is None
+
+
+def test_red_tests_are_not_noted_as_cut_off(kit):
+    kit.suite("echo 'FAILED t.py::x - boom'; echo '1 failed'; exit 1")
+    change(kit)
+    apply(kit)
+    assert not live(kit) and not test_gate.read_state(kit.ws, 7).get("apply_failed")
 
 
 def test_the_same_time_limit_twice_goes_to_the_lead_first(kit):

@@ -141,9 +141,9 @@ empfehlen, aufräumen, Folge-Ideen, Watchdog, fertige Tasks. Dazwischen startet
 der Worker einen kleinen Lauf (`run_events` in `worker/lead.py`), wenn ein Task
 fertig ist oder auf den User wartet und in seinem Chat eine Stunde Ruhe war.
 
-- Er sieht nur diese Tasks und macht nur ihre Karten (bzw. schlägt sie dem
-  Autopiloten vor). Keine Startempfehlungen, keine neuen Tasks, keine
-  Zusammenfassung.
+- Er sieht nur diese Tasks, legt Folge-Ideen zu ihren offenen Punkten an
+  (höchstens 6) und macht ihre Karten (bzw. schlägt sie dem Autopiloten vor).
+  Keine Startempfehlungen, keine Zusammenfassung.
 - Mindestens zwei Stunden Abstand zum letzten Lauf, egal welchem. Was
   inzwischen fertig wird, kommt gesammelt.
 - Ein Stand eines Tasks löst nur einmal aus, auch wenn der Lauf scheitert; den
@@ -168,14 +168,21 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Zwei Quellen müssen „nichts offen“ sagen:** die Zusammenfassung im Task-Chat
   (`POST …/summary` mit `open`) und der Lead. Beide füllen drei Listen:
   `decision` (Entscheidung für den User), `check_later` (später prüfen),
-  `leftover` (Rest ohne Task). Fehlt eine oder steht etwas darin, gibt es die
-  Karte.
+  `leftover` (Rest ohne Task). Fehlt eine, gibt es die Karte.
+- **Offene Punkte brauchen einen Folge-Task.** Der Lead legt ihn als Idee an
+  (startet nicht von selbst) oder nennt einen vorhandenen, je Punkt wörtlich
+  (`covered`: Punkt und Task-Nummer). Die Web-App prüft, dass jeder Punkt aus
+  `check_later` und `leftover` beider Quellen einen Task hat, der existiert und
+  weder erledigt noch geschlossen ist. Der Eintrag im Lead-Chat zeigt die Zuordnung. Ob der
+  Task inhaltlich passt, beurteilt nur der Lead. Ein Punkt in `decision` bleibt
+  immer die Karte des Users.
 - **Prüfungen in der Web-App**, unbekannt zählt als Nein: alle Stufen fertig und
   bestanden; Branch übernommen; danach eine bestandene Release-Stufe oder
   nichts zu deployen; kein Repo aus `live_repos`; keine offene Frage oder
   Freigabe, auch keine abgelaufene; kein arbeitender Agent und eine Stunde Ruhe
   im Task-Chat; nach der Zusammenfassung ging es dort nicht weiter; keine
-  offenen Befunde ab „medium“ im letzten Review oder danach; nicht vom User
+  offenen Befunde ab „high“ im letzten Review oder danach, „medium“ nur mit
+  Folge-Task; nicht vom User
   pausiert. Direkt vor dem Archivieren prüft sie alles noch einmal.
 - **Grenze:** Agenten eines Projekts sind für die Web-App nicht unterscheidbar,
   und der Stand des Branches kommt aus dem Ordner des Workers. Die Sperren
@@ -185,6 +192,18 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   gemacht wurde, warum abgeschlossen, was geprüft wurde, Folge-Tasks), dann das
   Archivieren. Lässt sich der Eintrag nicht schreiben, bleibt der Task offen.
   Der Eintrag löst keine Push-Nachricht aus.
+- **Abgebrochene Testläufe** (`tasks/retests.py`, macht die Web-App allein):
+  Bringt ein Testlauf auch nach der Wiederholung des Workers kein Ergebnis
+  (Zeitlimit, Speicher, Docker), startet er ihn neu, frühestens nach 30 Minuten
+  und dann nach 2 Stunden, höchstens zweimal, und nur wenn der Rechner Luft hat.
+  Das gilt für eine fertige Stufe, der nur die Messung fehlt, für einen Stopp
+  wegen zweimal Zeitlimit und für „Übernehmen“. Letzteres nur, wenn der User es
+  selbst getippt hatte und seitdem im Task nichts passiert ist. Hat der User
+  inzwischen im Task-Chat geschrieben, übernommen, pausiert oder den Chat
+  archiviert, lässt er den Task in Ruhe. Rote Tests und
+  Release-Stufen (danach würde deployt) wiederholt er nie. Solange er es
+  versucht, gibt es keine Karte; nach dem zweiten Versuch oder 12 Stunden ohne
+  Luft ist der User dran.
 - **Schalter** im Lead-Chat, pro Projekt, Standard aus
   (`/api/lead-autopilot/<projekt>`, für Agenten gesperrt). Höchstens 5
   Abschlüsse pro Stunde, also pro Lauf. „Wieder öffnen“ holt den Chat zurück,

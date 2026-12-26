@@ -1740,6 +1740,8 @@ _applying: set[int] = set()
 
 def _handle_apply(tid: int) -> None:
     try:
+        if test_gate.read_state(WS, tid).get("apply_failed"):
+            test_gate.save(WS, tid, apply_failed=None)
         out = _apply_branch(tid, git_identity.stage(PROJECT_ID, "lead"))
         if out and workspace.APPLY_MODE == "pr":
             _notify_task(tid, "⇢ Draft-PR bereit", "\n".join(out) + "\n\nGepusht, PR als Entwurf. "
@@ -1771,6 +1773,10 @@ def _handle_apply(tid: int) -> None:
                          "den Live-Branch). Der Live-Ordner ist unverändert. Der Lead kann die Reparatur anstoßen; "
                          "danach erneut übernehmen.", [ask, again])
         elif isinstance(e, test_gate.NotMeasured):
+            try:   # the autopilot may repeat the tap (tasks/retests.py)
+                test_gate.save(WS, tid, apply_failed={"at": _now_iso(), "kind": "unmeasured"})
+            except Exception:  # noqa: BLE001 — the user still gets the answer below
+                log.exception("[task %s] cut-off apply not noted", tid)
             hint = ("Zweimal dasselbe Zeitlimit: wahrscheinlich hängt ein Test oder ist viel zu langsam. Der Lead kann "
                     "das klären." if e.hung else
                     "Das ist kein Testfehler, sondern ein Problem der Ausführung (Speicher, Docker, überlasteter "

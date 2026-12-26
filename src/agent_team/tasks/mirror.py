@@ -42,7 +42,8 @@ def _chat_url() -> str:
     return CHAT_URL
 
 
-def _post(channel: str, path: str, body: dict) -> None:
+def _post(channel: str, path: str, body: dict) -> bool:
+    """True when the chat service has it."""
     global _client
     if _client is None:
         _client = httpx.Client(timeout=15)
@@ -50,8 +51,11 @@ def _post(channel: str, path: str, body: dict) -> None:
         r = _client.post(f"{_chat_url()}/channels/{channel}/{path}", json=body, headers=chat_auth.headers())
         if r.status_code >= 400:
             log.warning("mirror %s/%s: HTTP %s %s", channel, path, r.status_code, r.text[:200])
+            return False
+        return True
     except httpx.HTTPError as e:
         log.warning("mirror %s/%s: %s", channel, path, e)
+        return False
 
 
 def _role_label(role: str) -> str:

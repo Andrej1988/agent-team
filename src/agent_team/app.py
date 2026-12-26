@@ -47,7 +47,7 @@ from contextlib import asynccontextmanager
 from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
-from .tasks import autoclose
+from .tasks import autoclose, retests
 from .tasks import db as tasks_db
 from .tasks import mirror as task_mirror
 from .tasks import router as tasks_router
@@ -165,6 +165,20 @@ async def wake_loop() -> None:
         await asyncio.sleep(30)
 
 
+async def retest_loop() -> None:
+    """Lead autopilot: measure again what the machine cut off (tasks/retests.py)."""
+    while True:
+        await asyncio.sleep(300)
+        for p in projects.all_projects():
+            if not p.tasks:
+                continue
+            try:
+                with projects.use(p):
+                    await asyncio.to_thread(retests.tick)
+            except Exception as e:  # one project must not hold up the others
+                log.warning("retest loop %s: %s", p.id, e)
+
+
 async def mirror_loop() -> None:
     """Task chats: post pipeline state changes (tasks/mirror.py)."""
     while True:
@@ -179,7 +193,8 @@ async def mirror_loop() -> None:
 async def lifespan(_app: FastAPI):
     tasks_db.budget_gate = _budget_gate
     budget.adopt_config()
-    loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop())]
+    loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop()),
+             asyncio.create_task(retest_loop())]
     if os.environ.get("AT_INBOX_PUSH", "1") == "1":
         loops.append(asyncio.create_task(inbox.notify_loop()))
     yield

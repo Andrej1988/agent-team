@@ -8,7 +8,10 @@ The lead run only nominates (``POST …/tasks/<id>/autoclose``). Every agent on
 the internal network could call that route, so nothing depends on who calls:
 ``refusals`` decides from what the web app knows itself, and what it cannot
 read counts as "no". Two accounts have to say that nothing is open — the task
-chat's (the lists saved with its summary) and the lead's.
+chat's (the lists saved with its summary) and the lead's. A point for later
+("check_later", "leftover", a medium finding) may instead have a follow-up
+task: the lead names point and task, ``covered`` checks that the task exists.
+A "decision" never can. The other half of the autopilot is ``retests.py``.
 
 Switched off (default) the same checks run and are recorded, so the lead's
 card can say "Autopilot hätte abgeschlossen" (the trial, ``status``).
@@ -150,6 +153,33 @@ def open_points(fields: Any) -> Optional[list[str]]:
     return out
 
 
+def _norm(point: Any) -> str:
+    return " ".join(str(point or "").split())
+
+
+def covered(task_id: int, claims: Iterable[dict]) -> dict[str, dict]:
+    """point -> the task that takes care of it, for the lead's claims
+    ({point, task}) whose task is really there and still to be done (a finished or dropped
+    one will not look at the point any more)."""
+    out = {}
+    for c in claims:
+        t = tasks_db.get_task(int(c["task"])) if _norm(c.get("point")) else None
+        if t and t["id"] != task_id and t["status"] not in ("closed", "done"):
+            out[_norm(c["point"])] = t
+    return out
+
+
+def _uncovered(fields: dict, tasks: dict[str, dict]) -> list[str]:
+    """Like ``open_points``, without the points for later that have a task."""
+    return open_points({"decision": fields["decision"],
+                        **{k: [x for x in fields[k] if _norm(x) not in tasks] for k in ("check_later", "leftover")}}) or []
+
+
+def finding_label(seq: int, finding: dict) -> str:
+    """How the lead names an open finding as a point."""
+    return f"Stufe {seq} {finding.get('id') or '?'}"
+
+
 def _starts_turn(ev: dict) -> bool:
     return ev.get("type") == "busy" and bool(ev.get("busy"))
 
@@ -221,14 +251,16 @@ def _chat_refusals(channel: str, summary_at: Optional[float], now: float) -> lis
     return out
 
 
-def _finding_refusals(stages: list[dict]) -> list[str]:
+def _finding_refusals(stages: list[dict], tasks: dict[str, dict]) -> list[str]:
     """What the last review, or a stage after it, still names as unresolved.
-    Older findings are the review's business: it passed knowing them."""
+    Older findings are the review's business: it passed knowing them. A
+    medium one may have a follow-up task, a worse one stays the user's."""
     gates = [s["seq"] for s in stages if s["status"] == "done" and s["role"] in agent_roles.GATE_ROLES]
     last = max(gates, default=0)
     n = sum(1 for s in stages if s["status"] == "done" and s["seq"] >= last for f in s.get("findings") or []
             if isinstance(f, dict) and not f.get("resolved")
-            and str(f.get("severity") or "").lower() in ("medium", "high", "critical"))
+            and (str(f.get("severity") or "").lower() in ("high", "critical")
+                 or (str(f.get("severity") or "").lower() == "medium" and finding_label(s["seq"], f) not in tasks)))
     return [f"offene Befunde im letzten Review oder danach ({n})"] if n else []
 
 
@@ -268,8 +300,10 @@ def _repo_refusals(task: dict) -> list[str]:
     return [f"betrifft ein Live-Repo ({', '.join(hit)})"] if hit else []
 
 
-def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = None) -> list[str]:
-    """Why this task stays the user's decision ([] = may be closed)."""
+def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = None,
+             claims: Iterable[dict] = ()) -> list[str]:
+    """Why this task stays the user's decision ([] = may be closed).
+    ``claims``: the lead's {point, task} pairs, see ``covered``."""
     now = time.time() if now is None else now
     tid = task["id"]
     if task["status"] != "done":
@@ -277,12 +311,13 @@ def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = 
     if tid in load_config()["reopened"]:
         return ["du hast diesen Task schon einmal wieder geöffnet"]
     out = []
+    tasks = covered(tid, claims)
     # "done" alone proves nothing: it can be set by hand at any point.
     unfinished = [s for s in stages if s["status"] not in ("done", "skipped")]
     ok, _ = tasks_db._finish_rule(stages) if stages else (False, "")
     if unfinished or not ok:
         out.append("nicht alle Stufen sind fertig und bestanden")
-    out += _finding_refusals(stages)
+    out += _finding_refusals(stages, tasks)
     out += _repo_refusals(task)
     out += _branch_refusals(tid, stages)
     if (triggers.web_dir(projects.current()) / "worktrees" / f"{tid}.apply").exists():
@@ -297,12 +332,12 @@ def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = 
         out.append("die Zusammenfassung im Task-Chat sagt nicht eindeutig, dass nichts offen ist")
         at = None
     else:
-        out += [f"Task-Chat nennt „{x}“" for x in named]
+        out += [f"Task-Chat nennt „{x}“" for x in _uncovered(own, tasks)]
     named = open_points(lead)
     if named is None:
         out.append("der Lead sagt nicht eindeutig, dass nichts offen ist")
     else:
-        out += [f"Lead nennt „{x}“" for x in named]
+        out += [f"Lead nennt „{x}“" for x in _uncovered(lead, tasks)]
     out += _chat_refusals(projects.task_channel_id(projects.current().id, tid), at, now)
     return out
 
@@ -315,7 +350,7 @@ def cap_reached(rows: Iterable[dict], now: Optional[float] = None) -> bool:
 
 # ---- what the user reads --------------------------------------------------------------
 
-def checked_text(task: dict, stages: list[dict]) -> str:
+def checked_text(task: dict, stages: list[dict], with_tasks: bool = False) -> str:
     """The checks in words — from the data, not from the lead."""
     st = mirror.worktree_state(task["id"]) or {}
     release = next((s for s in reversed(stages) if s["status"] == "done"
@@ -325,13 +360,28 @@ def checked_text(task: dict, stages: list[dict]) -> str:
              "übernommen (" + ", ".join(str(x) for x in st.get("applied") or []) + ")",
              f"Release-Stufe {release['seq']} bestanden" if release and st.get("deploy_all") != []
              else "nichts zu deployen",
-             "Task-Chat und Lead nennen nichts Offenes"]
+             "jeder offene Punkt hat einen Folge-Task" if with_tasks else "Task-Chat und Lead nennen nichts Offenes"]
     return ", ".join(parts)
 
 
-def log_card(task: dict, stages: list[dict], did: str, why: str, follow_ups: list[dict]) -> dict:
+def _points(task: dict, stages: list[dict], lead: dict) -> set[str]:
+    """Every point for later that somebody named for this task."""
+    own = task.get("user_summary_open") or {}
+    return {_norm(x) for src in (own, lead) for k in ("check_later", "leftover") for x in src.get(k) or []} | {
+        finding_label(s["seq"], f) for s in stages for f in s.get("findings") or []
+        if isinstance(f, dict) and not f.get("resolved")}
+
+
+def log_card(task: dict, stages: list[dict], did: str, why: str, follow_ups: list[dict],
+             lead: Optional[dict] = None, claims: Iterable[dict] = ()) -> dict:
     tid = task["id"]
-    lines = [f"Gemacht: {did}", f"Warum abgeschlossen (Lead): {why}", f"Geprüft: {checked_text(task, stages)}."]
+    named = _points(task, stages, lead or {})
+    taken = {p: t for p, t in covered(tid, claims).items() if p in named}
+    lines = [f"Gemacht: {did}", f"Warum abgeschlossen (Lead): {why}", f"Geprüft: {checked_text(task, stages, bool(taken))}."]
+    if taken:
+        lines.append("Offene Punkte, je mit Folge-Task:\n" + "\n".join(
+            f"· {p} → #{t['id']} {t['title']} ({t['status']})" for p, t in taken.items()))
+        follow_ups = [f for f in follow_ups if f["id"] not in {t["id"] for t in taken.values()}]
     if follow_ups:
         lines.append("Folge-Tasks: " + ", ".join(f"#{f['id']} {f['title']} ({f['status']})" for f in follow_ups))
     return {"title": f"Automatisch abgeschlossen: #{tid} {task['title']}"[:200], "text": "\n\n".join(lines),
@@ -368,7 +418,7 @@ def status() -> dict:
             known.add(t)
             record("objection", task=t)   # the chat may move on, the objection stays
     objections = sorted(known)
-    shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch")]
+    shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
             "log": shown[-20:][::-1]}

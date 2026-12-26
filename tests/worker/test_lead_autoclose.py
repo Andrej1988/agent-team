@@ -18,11 +18,38 @@ CLEAN = {"id": 1, "note": "Fertig.", "did": "Umlaute repariert.", "why": "Live g
     {"open": None}, {"open": "nichts"}, {"open": ["x"]}, {"discuss": None}, {"discuss": True}, {"decision": None},
     {"check_later": ["Dienstag"]}, {"leftover": "Rest"}, {"did": ""}, {"why": None}])
 def test_only_a_complete_empty_entry_is_nominated(change):
-    assert lead.nomination(CLEAN) == {"did": CLEAN["did"], "why": CLEAN["why"],
+    assert lead.nomination(CLEAN) == {"did": CLEAN["did"], "why": CLEAN["why"], "covered": [],
                                       "open": {"decision": [], "check_later": [], "leftover": []}}
     entry = {**CLEAN, **change}
     assert lead.nomination(entry) is None
     assert lead.nomination({k: v for k, v in entry.items() if v is not None}) is None
+
+
+def test_points_with_a_task_are_nominated():
+    entry = {**CLEAN, "open": ["Doku  fehlt"], "check_later": ["Dienstag"], "leftover": ["Rest"],
+             "covered": [{"point": "Dienstag", "task": 7}, {"point": "x"}, "kaputt", {"point": "Rest", "task": True}]}
+    made = [{"point": "Doku fehlt", "task": 8}, {"point": "Rest", "task": 8}]
+    out = lead.nomination(entry, made)
+    assert out["open"] == {"decision": [], "check_later": ["Dienstag"], "leftover": ["Rest", "Doku  fehlt"]}
+    assert out["covered"] == [{"point": "Dienstag", "task": 7}, *made]
+    assert lead.nomination(entry, made[:1]) is None and lead.nomination(entry) is None
+    assert lead.nomination({**entry, "decision": ["Preis?"]}, [*made, {"point": "Preis?", "task": 8}]) is None
+
+
+def test_follow_up_is_created_first_and_a_failed_one_keeps_the_card(run, monkeypatch):
+    run.entries = [{**CLEAN, "check_later": ["Dienstag"]}]
+    run.create = [{"from": 1, "title": "Lauf ansehen", "details": "d", "covers": ["Dienstag"]}]
+    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, *a: {
+        "id": 50, "title": title, "details": details})
+    run()
+    assert run.asked[0][1]["covered"] == [{"point": "Dienstag", "task": 50}] and not run.cards
+
+    def fail(*a):
+        raise lead.tasks_api.TasksApiError("409", 409, {"similar": [{"id": 33}]})
+    monkeypatch.setattr(lead.tasks_api, "create_task", fail)
+    run.rows = [{**run.rows[0], "key": "k2"}]
+    run()
+    assert len(run.asked) == 1 and "Lauf ansehen (sehr ähnlich: #33)" in run.cards[0]["text"]
 
 
 def test_lists_reach_the_card_uncut_in_meaning():
@@ -44,6 +71,7 @@ def run(tmp_path, monkeypatch):
     class Run:
         rows = [{"id": 1, "title": "Export", "state": "done", "key": "k1", "summary": "x" * 1300 + " Offen: Rest"}]
         entries = [CLEAN]
+        create: list = []
         answer = ("closed", [])
         broken = False
         asked, cards, notes, prompts = [], [], [], []
@@ -67,7 +95,7 @@ def run(tmp_path, monkeypatch):
 
     async def agent(prompt, *a, **k):
         r.prompts.append(prompt)
-        return "# Lead\n```json\n" + json.dumps({"closeout": r.entries, "summary": "ok"}) + "\n```", {}
+        return "# Lead\n```json\n" + json.dumps({"closeout": r.entries, "create": r.create, "summary": "ok"}) + "\n```", {}
     monkeypatch.setattr(scouts, "_run_agent", agent)
     return r
 
