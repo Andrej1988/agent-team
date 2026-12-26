@@ -211,6 +211,16 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Probe:** Solange er aus ist, laufen dieselben Prüfungen. Die Karte sagt dann
   „Autopilot hätte abgeschlossen, weil …“, und der Schalter zeigt, wie viele
   Fälle es gab und wo der User danach im Task-Chat noch etwas wollte.
+- **Entscheidungen, nur zur Probe** (`tasks/decide.py`): Zu einem gestoppten
+  Task sagt der Lead voraus, welchen Knopf der User tippen wird. Die Karte zeigt
+  „Autopilot hätte geantwortet: …“, und der nächste Schritt des Users wird
+  daneben gespeichert. Der Schalter im Lead-Chat zeigt, wie oft beides gleich
+  war; eigene Texte vergleicht nur der User selbst. **Ausgeführt wird davon
+  nichts**, auch nicht bei eingeschaltetem Autopiloten. Keine Vorhersage gibt es
+  für Release-Stufen und Repos aus `live_repos`. Nennt der Lead oder der Wortlaut
+  echtes Geld, Live-Daten, Löschen, Rechtstexte, Rollouts, Zugangsdaten oder
+  eine Veröffentlichung, heißt es „hätte das dir überlassen“. Überspringen,
+  Schließen und Abhaken sagt er nie voraus.
 - **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
   Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
   Chat-Dienst nur lesbar).

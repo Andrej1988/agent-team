@@ -93,6 +93,29 @@ def test_finished_and_stopped_tasks_get_their_cards_and_nothing_else(world):
     assert '"recommend"' not in world.prompts[0] and "{follow}" not in world.prompts[0]
 
 
+@pytest.mark.parametrize("case", ["taken", "refused", "none", "no buttons", "malformed"])
+def test_the_card_shows_the_prediction_when_there_is_one(world, monkeypatch, case):
+    row = {**WAIT, "choices": [{"data": "retry:2:1", "label": "Stufe 1 erneut versuchen"}]}
+    if case == "no buttons":
+        row["choices"] = []
+    answer = {"none": None, "malformed": "ja"}.get(case, {"data": "retry:2:1", "why": "w", "touches": []})
+    world.rows = [row]
+    world.answer = {"waiting": [{"id": 2, "note": "Antwort fehlt.", "answer": answer}]}
+
+    def post(base, path, body):
+        if path.endswith("/would_answer"):
+            if case == "refused":
+                raise OSError("409")
+            assert body["updated_at"] == "u1" and body["text"] == ""
+            return {"line": "Autopilot hätte geantwortet: x"}
+        world.posts.append((path, body))
+    monkeypatch.setattr(lead, "_post", post)
+    world.tick()
+    (_, card), = world.posts
+    assert card["text"] == "Antwort fehlt." + ("\n\nAutopilot hätte geantwortet: x" if case == "taken" else "")
+    assert ("retry:2:1" in world.prompts[0]) == (case != "no buttons")
+
+
 @pytest.mark.parametrize("quiet", [None, 0, H - 1])
 def test_waits_for_a_quiet_chat(world, quiet):
     world.rows = [{**DONE, "quiet_s": quiet}]

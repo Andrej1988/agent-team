@@ -190,7 +190,7 @@ def parse_lead(text: str) -> Optional[dict]:
                 points = [*points[:6], f"… und {len(points) - 6} weitere, siehe Task"]
             closeout.append({"id": c["id"], "note": str(c["note"]).strip(), "open": points,
                              "discuss": bool(c.get("discuss")), "raw": c})
-    waiting = [{"id": c["id"], "note": str(c["note"]).strip()} for c in raw.get("waiting") or []
+    waiting = [{"id": c["id"], "note": str(c["note"]).strip(), "answer": c.get("answer")} for c in raw.get("waiting") or []
                if isinstance(c, dict) and isinstance(c.get("id"), int) and str(c.get("note") or "").strip()]
     # Two entries for one task: every point counts, and it is the user's card.
     merged: dict[int, dict] = {}
@@ -226,13 +226,16 @@ def _closeout_line(t: dict) -> str:
 
 def _waiting_line(t: dict) -> str:
     return (f"- #{t['id']} {t['title']}\n  waits for: {t.get('waits_for') or '?'}\n  so far: "
-            + " ".join(str(t.get("last_stage") or t.get("summary") or "").split())[:800])
+            + " ".join(str(t.get("last_stage") or t.get("summary") or "").split())[:800]
+            + ("\n  questions in full: " + " ".join(t["questions"].split()) if len(t.get("questions") or "") > 800 else "")
+            + ("\n  the user's buttons: " + json.dumps(t["choices"], ensure_ascii=False) if t.get("choices") else ""))
 
 
-def waiting_card(t: dict, r: dict) -> dict:
+def waiting_card(t: dict, r: dict, autopilot: str = "") -> dict:
     """The card for a task that stopped and needs the user: what is missing,
     and the way into its chat (nothing is decided on the card itself)."""
-    return {"title": f"Wartet auf dich: #{t['id']} {t['title']}"[:200], "text": r["note"], "source": "lead",
+    return {"title": f"Wartet auf dich: #{t['id']} {t['title']}"[:200], "source": "lead",
+            "text": r["note"] + (f"\n\n{autopilot}" if autopilot else ""),
             "buttons": [[{"label": "Zum Task – dort klären", "data": f"goto:{t['id']}"}]]}
 
 
@@ -338,7 +341,19 @@ above. "note" = two or three German sentences the user understands without
 opening the task: what is done so far, what exactly is missing from them
 (which go-ahead, which answer, which decision) and, if you have one, what
 you would do. You decide nothing here and start nothing; the card only
-leads the user into the task chat."""
+leads the user into the task chat.
+Where a task lists "the user's buttons", also predict their answer: "answer"
+= {{"data": the button's data copied exactly, "text": for "own" and
+"replannote" the German text you would send, else "", "why": one plain German
+sentence with what you checked, "touches": every one that the step or what
+follows directly from it touches, out of "money" (real money), "live_data"
+(writes to live data), "delete", "legal" (texts with legal meaning),
+"rollout"; [] = you checked, none}}. This is a trial: nothing is carried out,
+the prediction is only compared with what the user then does. Predict only
+what is clear from facts you verified now (a cause outside the task that is
+gone, one option that the code, the task or an earlier decision of the user
+already settles). "answer": null when it is a matter of taste, cost, priority
+or risk, or when you are not sure; a wrong prediction is worse than none."""
 
 FOLLOW = """  Work or a later check that somebody should really do needs a task, so that
   this one can be closed. This holds for every point in "open", "check_later"
@@ -456,7 +471,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "..."}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "..."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -608,10 +623,25 @@ async def _post_closeouts(api_base: str, channel: str, sitting: Sitting, closeou
     return auto_closed
 
 
+def would_answer(api_base: str, t: dict, answer: Any) -> str:
+    """Trial: hand in the lead's prediction, back comes the line for the card
+    ("" when there is none or anything is wrong with it)."""
+    if not isinstance(answer, dict) or not t.get("choices"):
+        return ""
+    body = {k: answer.get(k) for k in ("data", "why", "touches")}
+    body.update(text=str(answer.get("text") or "")[:2000], updated_at=t.get("updated_at"))
+    try:
+        return str(_post(api_base, f"/api/tasks/{t['id']}/would_answer", body).get("line") or "")
+    except Exception as e:  # noqa: BLE001 — only the trial misses a case, the card goes out
+        log.info("[lead] prediction for #%s not taken: %s", t["id"], e)
+        return ""
+
+
 async def _post_waitings(api_base: str, channel: str, sitting: Sitting, waitings: list) -> None:
     for t, r in waitings:
         try:
-            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r))
+            line = await asyncio.to_thread(would_answer, api_base, t, r.get("answer"))
+            await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r, line))
             sitting.carded(t)
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] waiting card #%s failed: %s", sitting.sid, t["id"], e)
@@ -692,7 +722,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"waiting": [{{"id": 8, "note": "..."}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}]}}
+{{"waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}]}}
 ```
 """
 

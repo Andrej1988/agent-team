@@ -12,6 +12,28 @@ function entry(e: State['log'][number]): string {
   return `#${e.task} ${e.title ?? ''} abgeschlossen`
 }
 
+type Answers = NonNullable<State['answers']>
+
+/** The trial with decisions: its guess beside my own step. It never acts. */
+function AnswersTrial({ a }: { a: Answers }) {
+  const judged = a.same + a.different
+  return (
+    <div className="mt-2 border-t border-slate-800 pt-1">
+      <p>Entscheidungen, nur zur Probe: {judged ? `${a.same} von ${judged} wie du` : 'noch kein Vergleich'}
+        {a.unclear > 0 && `, ${a.unclear} mit eigenem Text (bitte selbst vergleichen)`}
+        {a.open > 0 && `, ${a.open} noch ohne Schritt von dir`}
+        {a.left > 0 && `. ${a.left} hätte er dir überlassen`}. Er führt davon nichts aus, auch nicht eingeschaltet.</p>
+      <ul className="mt-1 space-y-1">
+        {a.log.map((e) => (
+          <li key={`${e.ts}-${e.task}`}>
+            <span className="text-slate-500">{when(e.ts)}</span> #{e.task} {e.did === null ? '…' : e.same === null ? '?' : e.same ? '✓' : '✗'} Er: „{e.guess}“
+            {e.did !== null && !e.same && <> · Du: „{e.did}“</>}
+          </li>))}
+      </ul>
+    </div>
+  )
+}
+
 /** Switch of the lead's autopilot, how its trial went and what it closed.
     The list comes from the web app's own record, not from the chat. */
 export default function LeadAutopilot({ project, refresh }: { project: string; refresh: string }) {
@@ -53,6 +75,7 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
             {s.log.map((e, i) => <li key={`${e.ts}-${i}`}><span className="text-slate-500">{when(e.ts)}</span> {entry(e)}</li>)}
             {!s.log.length && <li>Noch kein Eintrag.</li>}
           </ul>
+          {s.answers && <AnswersTrial a={s.answers} />}
         </div>
       )}
     </div>
