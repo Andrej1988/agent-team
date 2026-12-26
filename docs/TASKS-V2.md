@@ -274,14 +274,15 @@ Fest eingebaut und nicht einstellbar:
 
 ## Reihenfolge am Ende, Schleifen, Deploy-Hinweise
 
-- **Reihenfolge am Ende:** Hat der Task Dateien geändert, kommt der Prüfer immer
-  vor den Deploy, auch wenn der Plan es andersherum nennt. Folgt auf den letzten
-  Prüfer noch eine Umsetzung, kommt vor dem abschließenden Deploy ein weiterer
-  dazu. Reine Betriebs-Arbeit
-  (keine Umsetzungs-Stufe gelaufen oder geplant, jede Deploy-Stufe braucht den
-  Klick) behält „Deploy, dann Prüfer“: Vorher gäbe es nichts zu prüfen. Liegen im
-  Arbeitsordner trotzdem Änderungen, lehnt der Worker das Übernehmen ab, bis ein
-  Prüfer bestanden hat.
+- **Reihenfolge am Ende:** Hat der Task Dateien geändert, kommt der Prüfer vor
+  den abschließenden Deploy, auch wenn der Plan es andersherum nennt. Folgt auf
+  den letzten Prüfer noch eine Umsetzung, kommt davor ein weiterer dazu. Ein
+  Deploy mitten im Plan (z. B. für einen Probebetrieb, danach weitere Stufen)
+  bleibt, wo er steht. Reine Betriebs-Arbeit (keine Umsetzungs-Stufe gelaufen
+  oder geplant, jede Deploy-Stufe braucht den Klick) behält „Deploy, dann
+  Prüfer“: Vorher gäbe es nichts zu prüfen. Liegen im Arbeitsordner trotzdem
+  Änderungen, lehnt der Worker das Übernehmen ab, bis ein Prüfer bestanden hat
+  und danach keine andere Stufe mehr lief.
 - **Schleifen:** Scheitert dieselbe Rolle erneut am selben offenen Befund, stoppt
   der Task: bei `high` nach zwei gescheiterten Läufen in Folge, bei `med` nach
   drei. `low` stoppt nie, und was ein bestandener Lauf durchgelassen hat, zählt

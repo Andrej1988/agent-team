@@ -153,6 +153,21 @@ def test_only_a_passed_review_releases_them(kit, before):
     assert _deploy_after(kit, before) == "x = 1\n" and kit.runs == []
 
 
+@pytest.mark.parametrize("later", [
+    {"role": REVIEW, "verdict": "fail"}, {"role": "quant"}, {"role": "quant", "status": "failed"},
+    {"role": "quant", "status": "skipped", "started_at": "2026-01-01T00:00:00"}])
+def test_a_pass_is_outdated_once_something_ran_after_it(kit, later):
+    _leave(kit)
+    assert _deploy_after(kit, {"role": REVIEW}, later) == "x = 1\n"
+    assert kit.runs == [] and "niemand geprüft" in kit.failed[0]
+
+
+@pytest.mark.parametrize("later", [{"role": RELEASE}, {"role": "quant", "status": "skipped"}])
+def test_a_pass_still_counts_after_a_deploy_or_a_stage_that_never_ran(kit, later):
+    _leave(kit)
+    assert _deploy_after(kit, {"role": REVIEW}, later) == "x = 999\n" and kit.failed == []
+
+
 def test_a_deploy_with_nothing_to_apply_or_a_passed_review_runs(kit):
     workspace.ensure(kit.ws, 7, ["app", "lib"])
     assert _deploy_after(kit, {"role": "quant"}) == "x = 1\n" and len(kit.runs) == 1

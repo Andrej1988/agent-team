@@ -1570,6 +1570,15 @@ def _last_implement(tid: int, seq: int) -> bool:
         return True
 
 
+def _just_reviewed(before: list[dict]) -> bool:
+    """The last stage that ran, deploys aside, is a passed final review. One
+    that failed or was skipped after its start may have left files too."""
+    ran = [s for s in before if s.get("role") not in CONFIRM_ROLES
+           and (s.get("status") != "skipped" or s.get("started_at"))]
+    last = max(ran, key=lambda s: int(s["seq"]), default={})
+    return (last.get("role"), last.get("status"), last.get("verdict")) == (FINAL_ROLE, "done", "pass")
+
+
 def _refuse_unreviewed(tid: int, stages: list[dict], seq: int) -> None:
     """Operations work may deploy before its review (tasks/db._only_operations),
     because no implementation stage ran. Any other stage can still leave files
@@ -1578,8 +1587,7 @@ def _refuse_unreviewed(tid: int, stages: list[dict], seq: int) -> None:
     before = [s for s in stages if int(s["seq"]) < seq]
     if (FINAL_ROLE is None
             or any(s.get("kind") == pipeline.KIND_IMPLEMENT and s.get("role") not in CONFIRM_ROLES for s in before)
-            or any(s.get("role") == FINAL_ROLE and s.get("status") == "done" and s.get("verdict") == "pass"
-                   for s in before)):
+            or _just_reviewed(before)):
         return
     repos = workspace.state(WS, tid)["repos"]
     found = [f"{name} ({r['error']})" if r.get("error") else name for name, r in repos.items()
