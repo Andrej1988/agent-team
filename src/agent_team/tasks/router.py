@@ -470,9 +470,6 @@ def task_board(done_days: int = 7):
             "lead_channel": lead.id if lead else None}
 
 
-CLOSEOUT_OPEN_SEVERITIES = ("med", "medium", "high", "critical")
-
-
 WAITING_STATUS = ("plan_ready", "awaiting_input", "blocked", "failed")
 
 
@@ -514,7 +511,7 @@ def closeout():
                      "text": str(f.get("text") or "")[:600]}
                     for s in stages for f in (s.get("findings") or [])
                     if isinstance(f, dict) and not f.get("resolved")
-                    and str(f.get("severity") or "").lower() in CLOSEOUT_OPEN_SEVERITIES]
+                    and str(f.get("severity") or "").lower() in autoclose.OPEN_SEVERITIES]
         last = next((s for s in reversed(stages) if s["status"] == "done"), None)
         events = list(chatlog.iter_tail(channel))
         wt = mirror.worktree_state(t["id"]) or {}

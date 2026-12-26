@@ -275,7 +275,9 @@ Fest eingebaut und nicht einstellbar:
 ## Reihenfolge am Ende, Schleifen, Deploy-Hinweise
 
 - **Reihenfolge am Ende:** Hat der Task Dateien geändert, kommt der Prüfer immer
-  vor den Deploy, auch wenn der Plan es andersherum nennt. Reine Betriebs-Arbeit
+  vor den Deploy, auch wenn der Plan es andersherum nennt. Folgt auf den letzten
+  Prüfer noch eine Umsetzung, kommt vor dem abschließenden Deploy ein weiterer
+  dazu. Reine Betriebs-Arbeit
   (keine Umsetzungs-Stufe gelaufen oder geplant, jede Deploy-Stufe braucht den
   Klick) behält „Deploy, dann Prüfer“: Vorher gäbe es nichts zu prüfen. Liegen im
   Arbeitsordner trotzdem Änderungen, lehnt der Worker das Übernehmen ab, bis ein

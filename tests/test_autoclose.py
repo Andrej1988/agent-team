@@ -214,6 +214,8 @@ LOCKS = {
     "live repo deployed": (lambda t: state(t, deploy_all=["demo-monitoring", "demo-swing"]), "Live-Repo"),
     "open finding in the last review": (lambda t: stage(t, 2, findings_json=json.dumps(
         [{"id": "F1", "severity": "high", "text": "x", "resolved": False}])), "offene Befunde"),
+    "open medium finding, as stages store it": (lambda t: stage(t, 2, findings_json=json.dumps(
+        [{"id": "F1", "severity": "med", "text": "x", "resolved": False}])), "offene Befunde"),
     "agent woke up later": (lambda t: say(t, (2, "busy", {"busy": True}), (2, "assistant", {"text": "Soll ich?"}),
                                           (2, "busy", {"busy": False})), "ging es nach der Zusammenfassung weiter"),
     "question ran out": (lambda t: say(t, (3, "question", {"req_id": "q", "questions": []}),

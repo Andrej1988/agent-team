@@ -960,6 +960,17 @@ def test_a_deploy_never_overtakes_the_review_of_changed_code(db):
     assert _order(db, [IMPL, OPS, REVIEW], [OPS, REVIEW])[-2:] == [REVIEW, OPS]
 
 
+def test_code_changed_after_the_review_gets_one_more_before_the_deploy(db):
+    assert _order(db, [REVIEW, IMPL, OPS]) == [REVIEW, IMPL, REVIEW, OPS]
+    assert _order(db, [REVIEW, OPS, IMPL, OPS]) == [REVIEW, OPS, IMPL, REVIEW, OPS]
+    assert _order(db, [REVIEW, "backtest-engineer", OPS]) == [
+        REVIEW, "backtest-engineer", "backtest-auditor", REVIEW, OPS]
+    # nothing changed since the review: no second one
+    assert _order(db, [IMPL, REVIEW, "quant", OPS]) == [IMPL, REVIEW, "quant", OPS]
+    assert _order(db, [IMPL, REVIEW, OPS, "paper-reviewer", "live-release"]) == [
+        IMPL, REVIEW, OPS, "paper-reviewer", "live-release"]
+
+
 def test_a_follow_role_that_needs_no_click_stays_behind_the_review(db, monkeypatch):
     import dataclasses
     cat = dataclasses.replace(agent_roles.current(), CONFIRM_ROLES=frozenset({"live-release"}))

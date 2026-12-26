@@ -1126,9 +1126,11 @@ def _normalise_stages(stages: list[dict], history: Iterable[dict] = ()) -> list[
         follow_ok = agent_roles.FINAL_MAY_FOLLOW
         if tail[-1] in follow_ok:
             # e.g. … reviewer → release-manager: the review must come before
-            # the first trailing stage.
+            # the first trailing stage, and after the last one that changes files.
             first = next(i for i in range(len(tail)) if all(r in follow_ok for r in tail[i:]))
-            if final.role not in tail[:first]:
+            changed = max((i for i, s in enumerate(out[:first])
+                           if s["kind"] == "implement" and s["role"] not in follow_ok), default=0)
+            if final.role not in tail[changed:first]:
                 r = by_id[final.role]
                 out.insert(first, {"role": r.id, "kind": r.kind, "goal": final.goal, "model": None})
         elif tail[-1] != final.role:
