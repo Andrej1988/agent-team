@@ -43,7 +43,24 @@ test('real questions route to the answer field and keep the stage summary', () =
   assert.equal(result.target, 'answer')
   assert.equal(result.stageSeq, 4)
   assert.equal(result.problem, 'Live oder Demo?')
-  assert.match(result.next, /Answer/)
+  assert.match(result.input, /Welche Umgebung/)
+  assert.match(result.next, /Antwort senden/)
+})
+
+test('a question shows its background in full and what each answer does', () => {
+  const background = 'Es geht um die Umgebung.\n\n' + 'Lang. '.repeat(100)
+  const result = taskHelp(task({ status: 'awaiting_input' }), [stage({
+    status: 'awaiting_input', summary: 'kurz', background, questions: ['Welche Umgebung?'],
+    options: ['Demo', 'Live'], option_details: ['Ohne Risiko.', ''],
+  })])
+  assert.equal(result.problem, background.trim())
+  assert.match(result.input, /1\. Demo\nOhne Risiko\.\n2\. Live$/)
+  assert.match(result.next, /Task-Chat/)
+})
+
+test('a stage from before the explanations still gets its options listed', () => {
+  const result = taskHelp(task({ status: 'awaiting_input' }), [stage({ status: 'awaiting_input', questions: ['A?'], options: ['ja'] })])
+  assert.match(result.input, /1\. ja$/)
 })
 
 test('a missing question is explicitly diagnosed rather than invented', () => {

@@ -131,13 +131,18 @@ def _green_today(lay: workspace.Layout, key: str, path: Path, rec: Optional[dict
 
 
 def stage_output(verdict: str, summary: str, questions: Optional[list[str]] = None,
-                 options: Optional[list[str]] = None) -> str:
+                 options: Optional[list[str]] = None, background: str = "",
+                 option_details: Optional[list[str]] = None) -> str:
     """A ``# Stage result`` the worker writes itself (no agent ran)."""
     obj: dict = {"verdict": verdict, "summary": summary}
     if questions:
         obj["questions"] = questions
     if options:
         obj["options"] = options
+    if background:
+        obj["background"] = background
+    if option_details:
+        obj["option_details"] = option_details
     return "# Stage result\n```json\n" + json.dumps(obj, ensure_ascii=False) + "\n```"
 
 
@@ -312,13 +317,19 @@ def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.
     if not answer:
         red = ", ".join(k for k, v in (base.get("repos") or {}).items() if not v.get("ok"))
         why = "; ".join(f"{k}: {v}" for k, v in (base.get("why") or {}).items())
-        question = (f"Der Ausgangsstand ist schon rot ({red}), bevor dieser Task etwas geändert hat:\n\n"
-                    f"{base.get('report') or ''}\n\nEinzelne rote Tests würden den Task nicht aufhalten, hier kann der "
-                    "Worker am Ende aber nicht nachweisen, dass die Fehler alt sind"
-                    + (f" ({why})" if why else "") + ". Der Task kann nur durch, wenn diese Suiten am Ende "
-                    "grün sind. Soll er das mitreparieren, oder hältst du ihn an?")
-        return "ask", stage_output("needs_input", f"Ausgangsstand rot: {red}", [question],
-                                   [REPAIR_OPTION, STOP_OPTION])
+        background = (
+            f"Schon bevor dieser Task etwas geändert hat, bestehen die Tests nicht ({red}). Einzelne rote Tests "
+            "würden ihn nicht aufhalten. Hier lässt sich am Ende aber nicht nachweisen, dass die Fehler alt sind"
+            + (f" ({why})" if why else "") + ". Deshalb kommt der Task nur durch, wenn diese Tests am Ende alle "
+            "bestehen. Die Stufe hat noch nicht angefangen und beginnt ohne deine Antwort nicht."
+            + (f"\n\nTestbericht, zum Nachsehen:\n{base['report']}" if base.get("report") else ""))
+        return "ask", stage_output(
+            "needs_input", f"Ausgangsstand rot: {red}",
+            ["Soll dieser Task die schon vorher roten Tests mitreparieren, oder hältst du ihn an?"],
+            [REPAIR_OPTION, STOP_OPTION], background,
+            ["Der Task läuft los und behebt die alten Fehler zusätzlich zu seiner Aufgabe. Das kostet mehr Zeit und "
+             "Nutzung und ändert auch Code, der nicht zur Aufgabe gehört.",
+             "Der Task bleibt stehen, bis die Tests repariert sind und du die Stufe neu startest."])
     low = answer.lower()
     if "anhalten" in low and "mitreparier" not in low:
         return "stop", stage_output("blocked", "Ausgangsstand rot — vom Nutzer angehalten, er repariert ihn selbst.")

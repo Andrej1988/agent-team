@@ -40,11 +40,24 @@ AGENT_ANSWER_MARK = "[Answer passed on by an agent, not typed or tapped by the u
 # gate on the finished stage, no agent runs (worker.stage_one).
 RETEST_OPTION = "Tests noch einmal messen (der Agent läuft nicht noch einmal)"
 
-UNPARSEABLE_QUESTION = (
-    "The stage did not end with a parseable `# Stage result` JSON block. "
-    "Review its log, then answer with guidance (the stage resumes with your "
-    "answer and must re-emit the result block) — or skip the stage."
+# Answers to a question about waiting (tasks/db.py); the second one only where
+# the stage named no valid time.
+WAIT_OPTION_NOW = "Nicht länger warten, jetzt weitermachen"
+WAIT_OPTION_NEW_TIME = "Noch einmal starten und einen gültigen Zeitpunkt nennen"
+
+# Questions the app asks itself: German, for somebody who did not follow the
+# task. They say what happened, what an answer does and what happens without.
+UNPARSEABLE_QUESTION = "Das Ergebnis dieser Stufe konnte die App nicht lesen. Wie soll es weitergehen?"
+UNPARSEABLE_BACKGROUND = (
+    "Der Agent dieser Stufe hat aufgehört, aber sein Abschluss fehlt oder hat nicht die vorgeschriebene "
+    "Form. Die App weiß deshalb nicht, ob die Arbeit fertig ist, und startet nichts Weiteres. "
+    "Was der Agent gemacht hat, steht in seinen Nachrichten in diesem Task.\n\n"
+    "Mit einer eigenen Antwort läuft die Stufe weiter und muss ihr Ergebnis neu aufschreiben. Es reicht zum "
+    "Beispiel: „Bitte das Ergebnis noch einmal vollständig aufschreiben.“ „Überspringen“ (falls angeboten) "
+    "lässt die Stufe unfertig liegen; die nächste startet erst, wenn du sie danach freigibst. Ohne Antwort bleibt der Task hier stehen."
 )
+NO_QUESTION = ("Die Stufe braucht eine Entscheidung von dir, hat aber keine Frage dazu aufgeschrieben. "
+               "Was soll sie tun?")
 
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)```", re.S)
 
@@ -57,6 +70,14 @@ class StageResult:
     questions: list[str] = field(default_factory=list)
     # needs_input: ready-made answers the user can tap (first = recommendation).
     options: list[str] = field(default_factory=list)
+    # needs_input: the matter in simple words, and per option what happens then
+    # (parallel to ``options``, "" = nothing said; [] = nothing said at all).
+    background: str = ""
+    option_details: list[str] = field(default_factory=list)
+    # needs_input: the card explains itself; else the task chat's lead does.
+    explained: bool = False
+    # Set by db._check_wait: the first option keeps the stage waiting until then.
+    keep_until: Optional[datetime] = None
     artifacts: list[str] = field(default_factory=list)
     # Numbers a metric gate checks (team.yaml metric_gates), e.g.
     # {"oos_sharpe": 1.3, "max_drawdown_pct": 18.0}. Non-numeric values dropped.
@@ -173,6 +194,40 @@ def _str_list(v: Any) -> list[str]:
     return [str(v)]
 
 
+def _options(raw: Any, details: Any) -> tuple[list[str], list[str]]:
+    """The answers and what each one does. Details count only as a list exactly
+    as long as the raw options: otherwise nobody knows which belongs to which."""
+    if not isinstance(raw, (list, tuple)):
+        raw = [raw]
+        details = [details] if isinstance(details, str) else details
+    known = isinstance(details, (list, tuple)) and len(details) == len(raw)
+    pairs = [(texts[0], " ".join(_str_list([details[i]])) if known else "")
+             for i, item in enumerate(raw) if (texts := _str_list([item] if isinstance(item, (str, dict)) else item))]
+    pairs = pairs[:4]
+    return [o for o, _ in pairs], [d for _, d in pairs] if any(d for _, d in pairs) else []
+
+
+def with_summary(text: str, summary: str) -> str:
+    """An explanation of the app plus what the stage itself reported."""
+    return f"{text}\n\nDie Stufe selbst schreibt dazu:\n{summary.strip()}" if summary.strip() else text
+
+
+def unusable_wait(res: "StageResult", why: str) -> None:
+    """The stage wants to wait, but not until a time the app can use."""
+    res.verdict = "needs_input"
+    res.questions = ["Die Stufe will warten, aber ihr Zeitpunkt fehlt oder ist ungültig. Wie soll es weitergehen?"]
+    res.background = with_summary(
+        f"Diese Stufe will mit dem Rest ihrer Arbeit warten. Dafür braucht die App Datum und Uhrzeit, {why}. "
+        "Ohne gültigen Zeitpunkt kann die App sie nicht von selbst wieder starten. Ohne Antwort bleibt der "
+        "Task hier stehen.", res.summary)
+    res.options = [WAIT_OPTION_NEW_TIME, WAIT_OPTION_NOW]
+    res.option_details = [
+        "Empfohlen: Die Stufe startet kurz, nennt Datum und Uhrzeit und wartet dann. Mehr soll sie dabei nicht tun.",
+        "Die Stufe startet sofort und soll den Rest gleich erledigen, obwohl sie selbst noch warten wollte. "
+        "Das kann zu früh sein, und was sie dann tut, lässt sich vielleicht nicht zurücknehmen."]
+    res.explained = True
+
+
 def _normalise_findings(v: Any, role_prefix: str = "F") -> list[dict]:
     """Findings need stable ids so a gate can notice the same unresolved
     issue being raised twice. Strings get synthetic ids; dicts keep theirs."""
@@ -207,42 +262,52 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
     obj = _last_json_object(text or "", STAGE_RESULT_MARKER)
     if obj is None:
         return StageResult(
-            verdict="needs_input", summary="(no parseable stage result)",
-            questions=[UNPARSEABLE_QUESTION], parsed=False,
+            verdict="needs_input", summary="(kein lesbares Ergebnis)",
+            questions=[UNPARSEABLE_QUESTION], background=UNPARSEABLE_BACKGROUND, parsed=False,
         )
     verdict = str(obj.get("verdict") or "").strip().lower()
     if verdict not in VERDICTS:
+        summary = str(obj.get("summary") or "").strip()
         return StageResult(
             verdict="needs_input",
-            summary=str(obj.get("summary") or "(unknown verdict)").strip(),
+            summary=summary or "(unbekanntes Urteil)",
             findings=_normalise_findings(obj.get("findings"), role_prefix),
-            questions=[
-                f"Stage reported an unknown verdict {verdict!r} (expected one of "
-                f"{', '.join(VERDICTS)}). " + UNPARSEABLE_QUESTION
-            ],
+            questions=[f"Die Stufe meldet ein Urteil, das die App nicht kennt ({verdict or 'leer'}). "
+                       "Wie soll es weitergehen?"],
+            background=with_summary(UNPARSEABLE_BACKGROUND, summary),
             artifacts=_str_list(obj.get("artifacts")),
             parsed=False,
         )
+    summary = str(obj.get("summary") or "").strip()
     questions = _str_list(obj.get("questions"))
+    options, details, background, explained = [], [], "", False
     wait_until = _datetime(obj.get("wait_until")) if verdict == "wait" else None
-    if verdict == "wait" and wait_until is None:
-        verdict = "needs_input"
-        questions = [f"Die Stufe will warten, nennt aber keine gültige Uhrzeit "
-                     f"(wait_until={obj.get('wait_until')!r}). Wie soll es weitergehen?"]
-    if verdict == "needs_input" and not questions:
-        questions = ["The stage asked for input but listed no questions — review its log and answer."]
-    return StageResult(
+    if verdict == "needs_input":
+        options, details = _options(obj.get("options"), obj.get("option_details"))
+        raw = obj.get("background")
+        background = "\n".join(_str_list(raw)) if isinstance(raw, (str, list)) else ""
+        # Bare answers explain nothing: then the lead does.
+        explained = bool(background and questions and len(details) == len(options) and all(details))
+        questions = questions or [NO_QUESTION]
+    res = StageResult(
         verdict=verdict,
-        summary=str(obj.get("summary") or "").strip(),
+        summary=summary,
         findings=_normalise_findings(obj.get("findings"), role_prefix),
         questions=questions,
-        options=_str_list(obj.get("options"))[:4] if verdict == "needs_input" else [],
+        options=options,
+        option_details=details,
+        background=background,
+        explained=explained,
         artifacts=_str_list(obj.get("artifacts")),
         next_hint=str(obj.get("next_hint") or "").strip(),
         parsed=True,
         metrics=_metrics(obj.get("metrics")),
         wait_until=wait_until,
     )
+    if verdict == "wait" and wait_until is None:
+        raw = str(obj.get("wait_until") or "")[:60]
+        unusable_wait(res, f"genannt hat sie „{raw}“" if raw else "sie hat keinen genannt")
+    return res
 
 
 def _datetime(raw: Any) -> Optional[datetime]:

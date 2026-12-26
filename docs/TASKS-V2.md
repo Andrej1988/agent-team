@@ -287,8 +287,40 @@ Pro Task gibt es zwei Stufen:
 und `wait_until` (Europe/Berlin, höchstens 7 Tage voraus). Der Task steht dann
 auf „Pausiert: Wartet bis …“, und genau diese Stufe macht zur Uhrzeit von
 selbst weiter, auch eine schon freigegebene Deploy-Stufe. Früher weitermachen,
-überspringen oder stoppen geht jederzeit. Nach 5 Wartezeiten in Folge oder wenn
-die Uhrzeit um mehr als 12 Stunden verpasst wurde, fragt die Stufe den User.
+überspringen oder stoppen geht jederzeit.
+
+Gefragt wird der User, damit nichts unbemerkt hängen bleibt:
+- nach 5 Wartezeiten in Folge oder wenn der Zeitpunkt mehr als 7 Tage voraus
+  liegt. Die Karte sagt, worauf die Stufe wartet, bis wann und warum die App
+  fragt. „Weiter warten bis …“ parkt die Stufe wieder, ohne einen Agenten zu
+  starten, und erlaubt 5 weitere Wartezeiten; ist der Zeitpunkt schon vorbei,
+  macht sie sofort weiter. „Nicht länger warten, jetzt weitermachen“ startet
+  sie gleich. Beides wählt nur der User. Welche Antwort das Weiterwarten ist
+  und bis wann, ist gespeichert (`keep_waiting`), nicht aus dem Text gelesen.
+  Parken zählt als neuer Versuch, damit ein Knopf auf der alten Karte nichts
+  anderes auslöst (409).
+- wenn der Zeitpunkt um mehr als 12 Stunden verpasst wurde
+- wenn die Stufe keinen gültigen Zeitpunkt nennt oder einen, der schon mehr als
+  12 Stunden zurückliegt
+- wenn ein Stopp oder ein neuer Plan das Warten aufhebt: Die Stufe macht dann
+  nicht mehr von selbst weiter. Die Karte kommt, sobald sie beantwortbar ist.
+
+**Fragekarten:** Wer antwortet, hat den Task meist nicht verfolgt. Deshalb
+liefert eine Stufe mit `needs_input` neben `questions` und `options` auch
+`background` (worum es geht, was bisher herauskam, warum sie nicht selbst
+entscheidet, was ohne Antwort passiert) und `option_details` (je Antwort, was
+dann passiert, Risiko oder Kosten, ob es sich zurücknehmen lässt). Der Worker
+verlangt das in jedem Stufen-Prompt, unabhängig vom Team. Passt die Anzahl der
+`option_details` nicht zu den `options`, werden sie weggelassen statt falsch
+zugeordnet. Die gespeicherte Erklärung gilt nur für genau die Frage und
+Antworten, zu denen sie geschrieben wurde. Die Karte (`mirror.question_text`) zeigt: Worum es geht, die Frage,
+die Antworten mit ihren Folgen. Fehlt der Hintergrund, stehen dort das Ergebnis
+der Stufe und ihre offenen Befunde. Fehlt er oder die Folge einer Antwort,
+erklärt der Lead die Frage direkt danach im Task-Chat; er beantwortet sie nicht. Fragen, die die App selbst stellt
+(Warten, Tests ohne Ergebnis), erklären sich auf der Karte.
+Fragen, die beim Update von einer Version ohne diese Erklärungen offen sind,
+kommen einmal neu als Karte; eine Frage an der Wartegrenze wird dabei mit
+Erklärung und „Weiter warten“ neu gestellt.
 
 Fest eingebaut und nicht einstellbar:
 - Freigabe-Rollen (`confirm_roles`, z. B. Deploy) starten nur per Klick.

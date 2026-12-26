@@ -50,6 +50,8 @@ message** (nothing after it):
   ],
   "questions": ["only when verdict is needs_input — precise, answerable, in German"],
   "options": ["needs_input only: 2-4 complete answers the user can tap, your recommendation first (German)"],
+  "background": "needs_input only, in German: 3-8 short sentences for someone who has not followed the task",
+  "option_details": ["needs_input only, one per option, same order: what then happens, risk/cost, can it be undone"],
   "artifacts": ["repo-relative paths you produced"],
   "next_hint": "one line for the orchestrator / the next stage"
 }
@@ -59,7 +61,9 @@ Verdict semantics:
 - `pass` — my part is done and the work so far holds.
 - `fail` — the work so far does not hold; the findings say why.
 - `needs_input` — I cannot proceed without a human decision; `questions`
-  lists exactly what to decide, `options` the ready answers to tap.
+  lists exactly what to decide, `options` the ready answers to tap,
+  `background` what it is about, what you found, why you cannot decide it and
+  what happens without an answer. No unexplained terms or internal ids.
 - `blocked` — impossible or unsafe as specified; explain in `summary`.
 
 A missing or unparseable block is treated as `needs_input`. Never emit more

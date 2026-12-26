@@ -344,3 +344,8 @@ def test_answer_passed_on_by_an_agent_is_not_a_user_decision():
         text = pipeline.build_resume_prompt(stage, relayed, fresh=fresh)
         assert "nimm B" in text and "User answer" not in text and "not the user's own decision" in text
         assert "User answer" in pipeline.build_resume_prompt(stage, "nimm B", fresh=fresh)
+
+
+def test_every_stage_is_told_how_to_ask_the_user():
+    prompt = pipeline.build_stage_prompt(_task(), _stage(1, "quant", "running"), [], pipeline.load_role("quant"))
+    assert '"background"' in prompt and '"option_details"' in prompt and '"verdict": "wait"' in prompt

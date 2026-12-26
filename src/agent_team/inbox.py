@@ -44,6 +44,10 @@ _INBOX_STATUS: dict[str, tuple[str, str]] = {
 USER_PAUSED = "von dir pausiert"  # task held by the container pause button (user_paused_at)
 
 
+def _cut(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1].rstrip() + "…"
+
+
 def _detail(task: dict) -> Optional[str]:
     status = task["status"]
     if status in ("blocked",):
@@ -52,14 +56,15 @@ def _detail(task: dict) -> Optional[str]:
         return task.get("error")
     if status in ("awaiting_input", "plan_ready") and task.get("mode") == "pipeline":
         stages = tasks_db.list_stages(task["id"])
-        if status == "awaiting_input":
-            for s in stages:
-                if s["status"] == "awaiting_input":
-                    qs = s.get("questions") or []
-                    return f"{s['role']}: " + (" · ".join(qs) if qs else (s.get("summary") or ""))
+        for s in stages:
+            if s["status"] == "awaiting_input":
+                # The question first: a push shows only the first words.
+                parts = [*(s.get("questions") or []), s.get("background") or s.get("summary") or ""]
+                return " · ".join(" ".join(str(p).split()) for p in parts if p)
         nxt = next((s for s in stages if s["status"] == "pending"), None)
         if nxt is not None:
-            return f"nächste Stage {nxt['seq']}: {nxt['role']} ({nxt['kind']})"
+            goal = " ".join((nxt.get("goal") or "").split())
+            return f"Als Nächstes Stufe {nxt['seq']} ({nxt['role']})" + (f": {goal}" if goal else "")
     return None
 
 
@@ -94,8 +99,8 @@ def items_for(project: projects.Project) -> list[dict[str, Any]]:
                 "status": t["status"],
                 "kind": kind,
                 "reason": reason,
-                "detail": (" · ".join(x for x in (USER_PAUSED if t.get("user_paused_at") else "", _detail(t)) if x)
-                           [:500] or None),
+                "detail": _cut(" · ".join(
+                    x for x in (USER_PAUSED if t.get("user_paused_at") else "", _detail(t)) if x), 500) or None,
                 "updated_at": t["updated_at"],
                 "prio": t["prio"],
             })
@@ -303,7 +308,7 @@ def check_and_notify() -> list[dict[str, Any]]:
         title = f"{i['project_name']}: {i['reason']}"
         body = f"#{i['task_id']} {i['title']}" if i.get("task_id") else i["title"]
         if i.get("detail"):
-            body += f"\n{i['detail'][:200]}"
+            body += f"\n{_cut(i['detail'], 200)}"
         try:
             results = push.send_all(title, body, i["link"])
             log.info("push %s -> %s", i["key"], [r.get("ok") for r in results])

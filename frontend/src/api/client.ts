@@ -702,6 +702,11 @@ export interface TaskStage {
   summary: string | null
   findings: StageFinding[]
   questions: string[]
+  options?: string[]
+  // What explains the question: the matter in plain words, and per option
+  // (same order) what happens then; empty when the stage did not say.
+  background?: string
+  option_details?: string[]
   pending_answer: string | null
   cost_usd: number
   // true when the run carried a $ figure (Claude always; Codex only with a

@@ -16,6 +16,15 @@ function short(text: string | null | undefined, max = 240): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line
 }
 
+function optionList(stage: TaskStage): string {
+  const options = stage.options ?? []
+  if (!options.length) return ''
+  return '\n\nMögliche Antworten:\n' + options.map((o, i) => {
+    const detail = stage.option_details?.[i]
+    return `${i + 1}. ${o}${detail ? `\n${detail}` : ''}`
+  }).join('\n')
+}
+
 // Use concrete recorded evidence. Unknown causes keep their original detail;
 // we never invent a fix or infer a credential failure from a generic error.
 function evidence(stage?: TaskStage): string | undefined {
@@ -96,9 +105,10 @@ export function taskHelp(task: Task, stages: TaskStage[]): TaskHelp | null {
       next: 'Die Stufe macht von selbst weiter. Soll es anders laufen, im Antwortfeld schreiben oder die Stufe überspringen.',
       target: 'answer', stageSeq: waiting.seq, context: undefined, details: waiting.summary || undefined }
     return { ...base, title: `Antwort für Stufe ${waiting.seq} benötigt`,
-      problem: questions.length ? short(waiting.summary) || 'Der Agent kann ohne deine Antwort nicht weiterarbeiten.' : 'Der Agent verlangt eine Antwort, hat aber keine konkrete Frage angegeben.',
-      input: questions.length ? 'Die Fragen im Antwortfeld unten beantworten.' : 'Den Agenten bitten, die fehlende Information konkret zu benennen.',
-      next: questions.length ? 'Antwort eingeben und „Answer“ klicken. Nur diese Stufe wird mit deiner Antwort fortgesetzt.' : 'Im Antwortfeld nachfragen: „Welche konkrete Information brauchst du von mir?“',
+      // In full: this is what the answer is decided on.
+      problem: questions.length ? waiting.background?.trim() || waiting.summary?.trim() || 'Der Agent kann ohne deine Antwort nicht weiterarbeiten.' : 'Der Agent verlangt eine Antwort, hat aber keine konkrete Frage angegeben.',
+      input: questions.length ? questions.join('\n') + optionList(waiting) : 'Den Agenten bitten, die fehlende Information konkret zu benennen.',
+      next: questions.length ? `${waiting.options?.length ? 'Im Task-Chat eine Antwort antippen, oder unten' : 'Unten'} eine eigene Antwort eingeben und „Antwort senden“ klicken. Nur diese Stufe wird mit deiner Antwort fortgesetzt.` : 'Im Antwortfeld nachfragen: „Welche konkrete Information brauchst du von mir?“',
       target: 'answer', stageSeq: waiting.seq, context: undefined, details: waiting.summary || undefined }
   }
   if (task.status === 'limit_reached') {

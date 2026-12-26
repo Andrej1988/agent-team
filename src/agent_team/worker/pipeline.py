@@ -128,9 +128,25 @@ If the only thing in the way is the clock (a rule allows the rest only later,
 e.g. a restart after closing time), do not ask the user. Finish what can be
 done now, then end with `"verdict": "wait"` and one extra key
 `"wait_until": "YYYY-MM-DDTHH:MM"` (Europe/Berlin, at most 7 days ahead, the
-start of the next allowed window); say in `summary` what is done and what
-follows. This stage then resumes by itself at that time. Use `needs_input`
+start of the next allowed window); say in `summary`, in plain German for
+somebody who has not followed the task, what is done, what you are waiting for
+(with progress and expected end if you know them) and what follows. After
+several waits in a row the user is asked with this text. This stage then resumes by itself at that time. Use `needs_input`
 only for a real decision."""
+
+
+QUESTION_RULES = """### Asking the user (`needs_input`)
+The user decides on the phone and has not followed the task. Besides
+`questions` and `options` the result block then carries two more keys, all of
+it in German and plain words:
+- `"background"`: 3 to 8 short sentences: what this is about, what was done and
+  found so far, why you cannot decide it yourself, what happens if nobody
+  answers and how urgent it is.
+- `"option_details"`: a list exactly as long as `options`, in the same order:
+  per answer one or two sentences on what then happens, its risk or cost and
+  whether it can be undone. The first option is your recommendation: say why.
+Explain terms, abbreviations and internal ids or leave them out; numbers with
+what they mean. Each question must be understandable from this text alone."""
 
 
 _RELEASE_COMMIT_RULES = """### You are the release stage — commit the task's work
@@ -546,7 +562,7 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [_RELEASE_DOCKER_RULES.format(root=f" (`{root}`)" if root else ""), ""]
     elif confirm_roles:
         lines += [DEPLOY_SCRIPT_RULE, ""]
-    lines += [WAIT_RULES, ""]
+    lines += [WAIT_RULES, "", QUESTION_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "
         f"`{STAGE_RESULT_MARKER}` followed by the JSON block from the output contract.",

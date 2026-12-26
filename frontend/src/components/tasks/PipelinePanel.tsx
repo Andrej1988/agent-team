@@ -572,11 +572,30 @@ export default function PipelinePanel({
       {awaiting && (status === 'awaiting_input' || status === 'plan_ready') && (
         <div id={`task-answer-${task.id}`} className="rounded border border-violet-900/60 bg-slate-950 p-2">
           <div className="mb-1 text-[10px] uppercase tracking-wider text-violet-300">
-            Stage {awaiting.seq} ({roleById.get(awaiting.role)?.label ?? awaiting.role}) {task.paused_reason ? 'is waiting for a time' : 'needs your input'}
+            Stufe {awaiting.seq} ({roleById.get(awaiting.role)?.label ?? awaiting.role}) {task.paused_reason ? 'wartet auf eine Uhrzeit' : 'braucht deine Antwort'}
           </div>
+          {(awaiting.background || awaiting.summary) && (
+            <div className="mb-2 text-[12px] text-slate-300">
+              <div className="font-medium text-slate-100">{awaiting.background ? 'Worum es geht' : 'Stand'}</div>
+              <div className="whitespace-pre-wrap break-words">{awaiting.background || awaiting.summary}</div>
+            </div>
+          )}
           <ul className="mb-1 flex flex-col gap-0.5 text-[12px] text-slate-200">
-            {awaiting.questions.map((q, i) => <li key={i}>• {q}</li>)}
+            {awaiting.questions.map((q, i) => <li key={i} className="whitespace-pre-wrap break-words">• {q}</li>)}
           </ul>
+          {(awaiting.options ?? []).length > 0 && (
+            <div className="mb-2 text-[12px] text-slate-200">
+              <div className="font-medium text-slate-100">Mögliche Antworten (zum Antippen im Task-Chat)</div>
+              <ol className="flex flex-col gap-1">
+                {(awaiting.options ?? []).map((o, i) => (
+                  <li key={i} className="break-words">
+                    {i + 1}. {o}
+                    {awaiting.option_details?.[i] && <div className="whitespace-pre-wrap pl-4 text-slate-400">{awaiting.option_details[i]}</div>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
           <textarea
             value={answer}
             onChange={(e) => setAnswer(e.target.value)}
@@ -588,13 +607,13 @@ export default function PipelinePanel({
             }}
             rows={3}
             disabled={disabled}
-            placeholder="Your answer — the stage resumes with it (Cmd/Ctrl+Enter to send)"
+            placeholder="Eigene Antwort: die Stufe startet sofort damit (Cmd/Strg+Enter sendet)"
             className={`${INPUT} w-full`}
           />
           <div className="mt-1 flex items-center justify-end">
             <button onClick={sendAnswer} disabled={disabled || !answer.trim()} className={`${BTN} border-violet-700 bg-violet-900/30 text-violet-200 hover:bg-violet-900/50`}>
               <Send size={13} />
-              Answer
+              Antwort senden
             </button>
           </div>
         </div>

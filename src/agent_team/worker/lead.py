@@ -243,7 +243,8 @@ def _closeout_line(t: dict) -> str:
 def _waiting_line(t: dict) -> str:
     return (f"- #{t['id']} {t['title']}\n  waits for: {t.get('waits_for') or '?'}\n  so far: "
             + " ".join(str(t.get("last_stage") or t.get("summary") or "").split())[:800]
-            + ("\n  questions in full: " + " ".join(t["questions"].split()) if len(t.get("questions") or "") > 800 else "")
+            + ("\n  questions in full: " + " ".join(t["questions"].split())
+               if (t.get("questions") or "") not in (t.get("waits_for") or "") else "")
             + ("\n  the user's buttons: " + json.dumps(t["choices"], ensure_ascii=False) if t.get("choices") else ""))
 
 

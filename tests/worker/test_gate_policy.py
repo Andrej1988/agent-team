@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_team.tasks import stage_result
 from agent_team.worker import suites, test_gate, workspace
 
 from test_workspace import ENV, git, make_repo
@@ -192,6 +193,8 @@ def test_a_start_that_cannot_be_compared_still_asks(system):
     workspace.ensure(system, 12, ["app"])
     action, out = test_gate.baseline(system, 12, {"repos": ["app"]}, CFG, "")
     assert action == "ask" and test_gate.REPAIR_OPTION in out and "Sammeln oder Import" in out
+    asked = stage_result.parse_stage_result(out)
+    assert asked.explained and len(asked.option_details) == 2 and "Sammeln oder Import" in asked.background
 
 
 def test_a_stored_question_of_an_older_worker_can_still_be_answered(system):

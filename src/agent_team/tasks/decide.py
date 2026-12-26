@@ -101,22 +101,27 @@ def always_yours(task: dict, stages: list[dict]) -> str:
 
 
 def choices(task: dict, stages: list[dict]) -> list[dict]:
-    """The buttons the lead may name: {data, label} with the options uncut."""
+    """The buttons the lead may name: {data, label} with the options uncut, and
+    what an option does (``detail``) where the question says so."""
     if always_yours(task, stages):
         return []
     asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
     opts = [str(o) for o in (asking or {}).get("options") or []]
+    details = (asking or {}).get("option_details") or []
     out = []
     for a in mirror.available_actions(task, stages):
         kind = _kind(a["data"])
         if kind in KINDS and not _release(_stage_of(a["data"], stages)):
-            out.append({"data": a["data"], "label": opts[int(a["data"].rsplit(":", 1)[1])] if kind == "opt" else a["label"]})
+            i = int(a["data"].rsplit(":", 1)[1]) if kind == "opt" else -1
+            c = {"data": a["data"], "label": opts[i] if kind == "opt" else a["label"]}
+            out.append({**c, "detail": details[i]} if kind == "opt" and i < len(details) and details[i] else c)
     return out
 
 
 def questions(stages: list[dict]) -> str:
     asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
-    return "\n".join(str(q) for q in (asking or {}).get("questions") or [])[:4000]
+    texts = [*((asking or {}).get("questions") or []), (asking or {}).get("background")]
+    return "\n".join(str(t) for t in texts if t)[:8000]
 
 
 def refusals(task: dict, stages: list[dict], data: str, text: str, touches: Any, why: str = "") -> list[str]:
@@ -134,7 +139,7 @@ def refusals(task: dict, stages: list[dict], data: str, text: str, touches: Any,
     # The other buttons' labels are ours ("ohne Deploy"), an option is the stage's.
     stage = _stage_of(data, stages) or _at(task, stages) or {}
     words = "\n".join(str(w or "") for w in (
-        task["title"], questions(stages), pick["label"] if _kind(data) == "opt" else "", text, why,
+        task["title"], questions(stages), pick["label"] if _kind(data) == "opt" else "", pick.get("detail"), text, why,
         stage.get("goal"), task.get("stop_reason"), task.get("error")))
     hit |= {name for name, rx in _WORDS if re.search(rx, words, re.I)}
     return [f"betrifft: {', '.join(sorted(hit))}"] if hit else []

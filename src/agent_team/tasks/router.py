@@ -1857,8 +1857,12 @@ def stage_answer_option(task_id: int, seq: int, body: OptionBody, request: Reque
     if body.index >= len(opts):
         raise HTTPException(409, "no such option")
     step = decide.before(task_id, _is_agent(request))
-    t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
-                    what="answer", expect_attempt=body.attempt)
+    if (stage["keep_waiting"] or {}).get("index") == body.index:
+        # "Weiter warten": the stage stays parked, no agent starts.
+        t = _transition(task_id, tasks_db.keep_waiting, seq, what="answer", expect_attempt=body.attempt)
+    else:
+        t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
+                        what="answer", expect_attempt=body.attempt)
     decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — gewählt: {opts[body.index]}",
                      task_id=task_id)
     step("opt", f":{seq}:{body.attempt}:{body.index}", opts[body.index])
