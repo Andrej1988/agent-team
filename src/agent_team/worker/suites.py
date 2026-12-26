@@ -120,7 +120,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 log = logging.getLogger("agent-team")
 
@@ -391,6 +391,9 @@ def slow_files(suite: Suite, changed: list[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+_SUITE_NAME_RE = re.compile(r"task-(live|\d+)-suite-")
+
+
 def container_name(scope: str, repo: str) -> str:
     """Names the docker proxy accepts for throwaway containers (``task-…``)."""
     slug = _SLUG_RE.sub("-", (repo if repo != "." else "root").lower()).strip("-") or "repo"
@@ -560,6 +563,58 @@ def _kill(name: str) -> None:
         pass
 
 
+PROJECT = ""                 # set by the worker
+
+
+def _suite_labels(inherited: str) -> str:
+    """Labels for the containers of a suite run: marked as such, with the
+    task, but without the stage in whose environment the gate runs."""
+    keep = [p for p in inherited.split(",") if p.startswith(("at.project=", "at.task="))]
+    if PROJECT and not any(p.startswith("at.project=") for p in keep):
+        keep.append(f"at.project={PROJECT}")
+    return ",".join([*keep, "at.suite=1"])
+
+
+def own_leftovers(containers: Iterable, project: str) -> list:
+    """Containers of this project's suite runs (``container_name``, also their
+    helpers ``…-pg``). Only for a worker that just started: it has no run
+    yet, so whatever is there belongs to one that was cut off (KILL, power).
+    What a stage or a chat started itself lacks ``at.suite`` and stays."""
+    return [c for c in containers if _SUITE_NAME_RE.match(c.name) and c.labels.get("at.project") == project
+            and "at.suite" in c.labels]
+
+
+def remove(ids: list[str]) -> bool:
+    r = subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True, text=True, timeout=120)
+    return r.returncode == 0
+
+
+# The worker is shutting down: whoever waits for a suite waits until the
+# process ends. A run started now would lose its script a moment later and
+# leave its containers behind (seen 2026-12-26: a test database ran for hours).
+STOPPING = threading.Event()
+
+_active = 0
+_active_lock = threading.Lock()
+
+
+def active() -> int:
+    """Suite runs asked for and not finished, the waiting ones included."""
+    return _active
+
+
+@contextmanager
+def _counted() -> Iterator[None]:
+    global _active
+    with _active_lock:
+        _active += 1
+    try:
+        yield
+    finally:
+        with _active_lock:
+            _active -= 1
+
+
 # One suite at a time per worker (tasks' gates and the daily run alike):
 # parallel runs — several tasks checking their starting point at once, each
 # with a big ML suite — filled the shared memory slice, the kernel killed test
@@ -596,7 +651,7 @@ class _Queue:
             self._n += 1
             me = (priority, self._n, since, what)
             self._waiting.append(me)
-            free = self._running is None and self._next() is me
+            free = not STOPPING.is_set() and self._running is None and self._next() is me
             ahead = [] if free else ([self._running] if self._running else []) + [
                 t[3] for t in sorted(self._waiting, key=lambda t: t[:2]) if t[:2] < me[:2]]
             if free:
@@ -609,7 +664,7 @@ class _Queue:
                 log.warning("queue note failed: %s", e)
             with self._cond:
                 try:
-                    while self._running is not None or self._next() is not me:
+                    while STOPPING.is_set() or self._running is not None or self._next() is not me:
                         self._cond.wait(5)
                 except BaseException:
                     self._waiting.remove(me)
@@ -681,6 +736,12 @@ def run(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     normal run only, the slow files keep their first result. ``full_only``:
     only the slow files — not queued, tasks go on meanwhile (each container
     waits for its own memory), and never repeated."""
+    with _counted():
+        return _run(suite, path, name, env, coverage, full, full_only)
+
+
+def _run(suite: Suite, path: Path, name: str, env: Optional[dict], coverage: bool, full: bool,
+         full_only: bool) -> Result:
     me = _CALLER.get()
     full = (full or full_only) and suite.timeout_full_s is not None
     full_only = full_only and full
@@ -981,6 +1042,7 @@ def _run_once(suite: Suite, path: Path, name: str, env: Optional[dict] = None,
     # What the worker decides per run never leaks in from its own environment.
     run_env = {k: v for k, v in os.environ.items() if k not in ("AT_PYTEST_ARGS", "AT_SLOW_FILES")}
     run_env.update(env or {})
+    run_env["AT_DOCKER_LABELS"] = _suite_labels(run_env.get("AT_DOCKER_LABELS", ""))
     for k in ("AT_SUITE_MEMORY", "AT_COVERAGE", "AT_FULL", "AT_FULL_ONLY"):
         run_env.pop(k, None)
     if coverage:

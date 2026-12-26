@@ -396,3 +396,59 @@ def test_wrapper_adds_chat_label():
     spec = gc.chat_label_env("demo", "demo-research", None)["AT_DOCKER_LABELS"]
     out = wrapper().rewrite(["run", "x"], spec)
     assert out == ["run", "--label", "at.project=demo", "--label", "at.chat=demo-research", "x"]
+
+
+# ---- what still runs: a stage's test database, a scout's leftovers -----------
+
+PG = gc.Image("sha256:pg", ["postgres:16-alpine"], 1, {})
+
+
+def aged(c, days=2.0):
+    c.created = NOW - days * DAY
+    return c
+
+
+def test_a_forgotten_test_database_goes_other_running_containers_stay():
+    def run(cid, days=2.0, image="sha256:pg", **kw):
+        return aged(ctr(cid, state="running", image=image, task=7, **kw), days)
+    compose, chat, unknown_age = run("compose"), run("chat"), run("age")
+    compose.labels[gc.L_COMPOSE] = "shop"
+    del chat.labels[gc.L_STAGE]
+    unknown_age.created = None
+    i = inv([run("pg"), run("fresh", 0.5), run("backtest", image="sha256:img"), run("live", stage="ops"),
+             run("other", project="x"), compose, chat, unknown_age], images=[PG])
+    plan = gc.task_plan(i, P, 7, confirm_roles={"ops"}, now=NOW)
+    assert ids(plan) == ["pg"] and plan.actions[0].cmds == [["docker", "rm", "-f", "-v", "pg"]]
+
+
+def test_scout_leftovers_go_after_a_day():
+    def scout(cid, days=2.0, state="running", **labels):
+        c = aged(ctr(cid, state=state, networks=["scout-net"] if cid == "old" else []), days)
+        c.labels.update({gc.L_SCOUT: "tests", **labels})
+        return c
+    nets = [gc.Network("n1", "scout-net", {gc.L_PROJECT: P, gc.L_SCOUT: "tests"}, 1, NOW - 2 * DAY),
+            gc.Network("n3", "just-made", {gc.L_PROJECT: P, gc.L_SCOUT: "tests"}, 0, NOW - 60),
+            gc.Network("n2", "net-2", {gc.L_PROJECT: P}, 0)]
+    foreign = scout("foreign")
+    foreign.labels[gc.L_PROJECT] = "x"
+    i = inv([scout("old"), scout("done", state="exited"), scout("fresh", 0.2), foreign, aged(ctr("plain")),
+             scout("svc", **{gc.L_COMPOSE: "shop"}),
+             # run by a chat / a stage on an image a scout built: the label is only inherited
+             scout("chat-run", **{gc.L_CHAT: "lead"}), scout("stage-run", **{gc.L_STAGE: "ops", gc.L_TASK: "7"}),
+             # a scout's plain run on a Compose-built image
+             scout("inherited", **{"com.docker.compose.project": "shop"})], networks=nets)
+    assert ids(gc.scout_plan(i, P, now=NOW)) == ["old", "done", "inherited", "n1"]
+    assert gc.scout_label_env(P, "tests") == {gc.LABELS_ENV: "at.project=shop,at.scout=tests"}
+
+
+def test_docker_ps_time():
+    assert gc._created("2027-01-15 08:00:00 +0000 UTC") == NOW and gc._created("") is None
+    assert gc._created(gc._ISO_RE.sub(r"\1 \2 ", "2027-01-15T08:00:00.123456789Z")) == NOW
+    assert gc._created(gc._ISO_RE.sub(r"\1 \2 ", "2027-01-15T09:00:00.1+01:00")) == NOW
+
+
+def test_a_scouts_image_does_not_carry_its_label():
+    spec = "at.project=shop,at.scout=tests"
+    assert "at.scout=tests" in wrapper().rewrite(["run", "x"], spec)
+    built = wrapper().rewrite(["build", "."], spec)
+    assert "at.project=shop" in built and "at.scout=tests" not in built

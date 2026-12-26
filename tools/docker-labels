@@ -51,8 +51,12 @@ def insert_at(args):
 
 
 def rewrite(args, spec):
+    at = insert_at(args) if labels(spec) else None
+    if at is not None and args[at - 1] == "build":
+        # Containers inherit an image's labels; a later run of it by someone
+        # else must not count as the scout's leftover (docker_gc.scout_plan).
+        spec = ",".join(p for p in spec.split(",") if not p.strip().startswith("at.scout="))
     extra = labels(spec)
-    at = insert_at(args) if extra else None
     return list(args) if at is None else [*args[:at], *extra, *args[at:]]
 
 

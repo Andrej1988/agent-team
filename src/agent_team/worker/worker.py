@@ -1760,7 +1760,7 @@ def _live_untouched(e: Exception) -> bool:
     return isinstance(e, workspace.GitError) and not isinstance(e, workspace.GitTimeout)
 
 
-def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -> None:
+def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -> bool:
     body = {"title": title[:200], "text": text[:3500] or title, "source": "pipeline"}
     if buttons:
         body["buttons"] = buttons
@@ -1769,14 +1769,47 @@ def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -
                                  headers={"Content-Type": "application/json"})
     try:
         urllib.request.urlopen(req, timeout=20).close()
+        return True
     except Exception as e:  # noqa: BLE001
         log.warning("[task %s] chat notice failed: %s", tid, e)
+        return False
 
 
 _applying: set[int] = set()
+_cut_off_tried: dict[int, float] = {}
+
+
+def _apply_marker(tid: int) -> Path:
+    """Exists while "Übernehmen" of the task runs. Still there without a run:
+    a restart cut it off."""
+    return WS.control / "worktrees" / f"{tid}.applying"
+
+
+def _report_cut_off_applies() -> None:
+    """Tell the user when their "Übernehmen" died with the worker. It is never
+    resumed: stage agents can write the control dir, so a marker proves no
+    click (triggers.py)."""
+    for f in sorted((WS.control / "worktrees").glob("*.applying")):
+        if not re.fullmatch(r"[0-9]{1,9}", f.stem) or int(f.stem) in _applying or f.is_symlink() or not f.is_file():
+            continue
+        tid, now = int(f.stem), time.time()
+        if now - _cut_off_tried.get(tid, 0.0) < 60:
+            continue
+        _cut_off_tried[tid] = now
+        told = _notify_task(tid, "✗ Übernehmen durch einen Neustart abgebrochen",
+                            "Der Worker wurde neu gestartet, bevor „Übernehmen“ fertig war. Bitte tippe noch einmal "
+                            "darauf. Was schon übernommen ist, wird dabei übersprungen.",
+                            [[{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]])
+        if told or now - f.stat().st_mtime > 86400:
+            f.unlink(missing_ok=True)
 
 
 def _handle_apply(tid: int) -> None:
+    try:
+        _apply_marker(tid).parent.mkdir(parents=True, exist_ok=True)
+        _apply_marker(tid).touch()
+    except OSError as e:
+        log.warning("[task %s] apply marker: %s", tid, e)
     try:
         if test_gate.read_state(WS, tid).get("apply_failed"):
             test_gate.save(WS, tid, apply_failed=None)
@@ -1833,6 +1866,10 @@ def _handle_apply(tid: int) -> None:
                          "angekommen ist, weiß ich nicht. Bitte erst prüfen lassen, dann erneut übernehmen (was schon "
                          "übernommen ist, wird dabei übersprungen).", [ask, again])
     finally:
+        try:
+            _apply_marker(tid).unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("[task %s] apply marker: %s", tid, e)
         _applying.discard(tid)
 
 
@@ -1845,6 +1882,7 @@ def _workspace_tick() -> None:
     global _ws_sweep_last
     if WS is None or WS.control is None:
         return
+    _guarded("cut-off applies", _report_cut_off_applies)
     for f in (WS.control / "worktrees").glob("*.apply") if triggers.WORKER_DIR else []:
         if triggers.drop_stale(f) and f.stem.isdigit():
             threading.Thread(target=_notify_task, daemon=True, name=f"apply-dropped-{f.stem}", args=(
@@ -1980,6 +2018,7 @@ def _gc_run(tids: set[int], daily: bool) -> None:
         removed += len(docker_gc.execute(plan, GC.mode, glog))
     if not daily:
         return
+    removed += len(docker_gc.execute(docker_gc.scout_plan(inv, PROJECT_ID), GC.mode, glog))
     plan = docker_gc.Plan()
     if GC.images != "off":
         plan = docker_gc.image_plan(inv, PROJECT_ID, usage, protect, _gc_task_open, keep_s=GC.keep_s)
@@ -2429,6 +2468,38 @@ def draining() -> bool:
         return False
 
 
+def _in_flight_file() -> Path:
+    return monitor_control.CONTROL_DIR / "in-flight.json"
+
+
+def _write_in_flight() -> None:
+    """For the deployer while a deploy waits: what this worker still has to
+    finish. Containers alone do not show it: between two queued suites none
+    runs. Written only while draining, so the file also says "drain seen"."""
+    work = (len(_in_flight_stage_tasks) + len(_in_flight_plans) + len(_in_flight_refines) + len(_in_flight_advise)
+            + len(_applying))
+    try:
+        tmp = _in_flight_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "work": work, "suites": suites.active()}))
+        tmp.replace(_in_flight_file())
+    except OSError as e:
+        log.warning("in-flight file: %s", e)
+
+
+def _remove_cut_off_suites() -> None:
+    """At the start, before any suite runs (suites.own_leftovers)."""
+    if not _suites():
+        return
+    try:
+        left = suites.own_leftovers(docker_gc.containers(docker_gc._run), PROJECT_ID)
+        if left:
+            ok = suites.remove([c.id for c in left])
+            log.warning("leftovers of suite runs cut off by a restart %s: %s", "removed" if ok else "NOT removed",
+                        ", ".join(c.name for c in left))
+    except Exception as e:  # noqa: BLE001 — never stop the start over this
+        log.warning("leftover suite containers not checked: %s", e)
+
+
 _tick_errors: dict[str, str] = {}      # job -> its last error
 
 
@@ -2480,10 +2551,13 @@ async def poll_loop() -> None:
     global _cli_refresh_last
     _cli_refresh_last = loop.time()
     monitor_control.write_env()
-    try:
-        _drain_file().unlink(missing_ok=True)
-    except OSError:
-        pass
+    for f in (_drain_file(), _in_flight_file()) if monitor_control.CONTROL_DIR else ():
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            pass
+    suites.PROJECT = PROJECT_ID
+    await asyncio.to_thread(_remove_cut_off_suites)
     was_draining = False
     while not stop.is_set():
         # Reap finished background tasks.
@@ -2498,7 +2572,10 @@ async def poll_loop() -> None:
             log.info("deploy waiting: starting nothing new, %d running" % len(bg) if drain
                      else "deploy wait lifted: back to normal")
             was_draining = drain
+            if not drain:
+                _guarded("in-flight file", lambda: _in_flight_file().unlink(missing_ok=True))
         if drain:
+            _write_in_flight()
             try:
                 await asyncio.wait_for(stop.wait(), timeout=POLL_INTERVAL_S)
             except asyncio.TimeoutError:
@@ -2619,6 +2696,7 @@ async def poll_loop() -> None:
         except asyncio.TimeoutError:
             pass
 
+    suites.STOPPING.set()
     log.info("worker stopping (%d background tasks in flight)", len(bg))
     if bg:
         # Give in-flight work a chance to finish so we don't leave half-

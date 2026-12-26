@@ -178,6 +178,12 @@ Arbeitsordners) und einmal täglich für Verpasstes (`worker/docker_gc.py`).
 
 **Entfernt wird nur:**
 - beendete Container des Tasks (`docker rm -v`, mit ihren anonymen Volumes),
+- vergessene Test-Datenbanken des Tasks, auch wenn sie noch laufen: Image
+  `postgres`, `redis`, `valkey`, `mysql` oder `mariadb`, von einer Stufe ohne
+  Freigabe-Rolle gestartet, nicht über Compose, älter als ein Tag. Andere
+  laufende Container bleiben und werden gemeldet,
+- Container von Scouts (Label `at.scout`, laufend oder beendet) nach einem Tag
+  und ihre Netze (nur im Tageslauf),
 - Netze des Tasks, die kein Container nutzt,
 - Test-Images des Tasks: in einer Stufe gebaut (keine `confirm_roles`-Stufe),
   ungetaggt oder `task-…` benannt; andere Namen werden nur gemeldet,
@@ -388,6 +394,15 @@ Je Repo stehen dort `ok`, `default_ok` (nur Phase 1), `kind`, alle roten Tests,
 wechselte sein Commit während des Laufs (`moved`), steht das in der Meldung und
 kein Task übernimmt das Ergebnis als Ausgangsstand. Ein fehlender Ordner ist rot.
 Kommt die Meldung nicht an, wird sie später noch einmal geschickt.
+
+**Neustart während eines Laufs:** Beim Start entfernt der Worker Container
+eigener Suite-Läufe, die ein Neustart abgeschnitten hat (`task-…-suite-…` mit
+dem `at.project` des Projekts und `at.suite`, das nur der Worker setzt). Beim
+Beenden beginnt kein wartender Lauf mehr. Solange `<control>/drain` liegt,
+schreibt der Worker `<control>/in-flight.json` (`at`, `work` = Stufen, Pläne und
+„Übernehmen“, `suites` = laufende und wartende Läufe); ein Deployer wartet, bis
+beides 0 ist. Ein trotzdem abgebrochenes „Übernehmen“ wird im Task-Chat gemeldet
+und nie von selbst wiederholt.
 
 **Verlauf:** `<control>/suites/history.jsonl` bekommt je Suite-Lauf eine Zeile
 (Anlass, Task, Repo, Commit, Art, Dauer, Wartezeiten, Zahlen, rote Tests; keine

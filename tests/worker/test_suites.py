@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_team.worker import suites, test_gate, workspace
+from agent_team.worker import docker_gc, suites, test_gate, workspace
 
 from test_workspace import ENV, git, make_repo
 
@@ -1123,3 +1123,59 @@ def test_the_weekly_report_gets_what_the_runs_recorded(tmp_path, monkeypatch):
                         tests=suites.week_stats(suites.read_history(tmp_path), cutoff))
     assert "- shop: 2 Läufe, 1 rot (50 %); mal rot, mal grün auf demselben Commit: t.py::test_a" in text
     assert suites.read_history(tmp_path / "missing") == []
+
+
+def test_nothing_starts_from_the_queue_while_the_worker_stops(monkeypatch):
+    """The restart would kill the run's script and leave its containers."""
+    monkeypatch.setattr(suites, "STOPPING", threading.Event())
+    q, ran = suites._Queue(), []
+
+    def work():
+        with q.turn("late"):
+            ran.append(1)
+    with q.turn("first"):
+        suites.STOPPING.set()
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+    with q._cond:
+        q._cond.notify_all()
+    t.join(0.3)
+    assert t.is_alive() and not ran
+    suites.STOPPING.clear()
+    with q._cond:
+        q._cond.notify_all()
+    t.join(10)
+    assert ran == [1]
+
+
+def test_active_counts_waiting_runs_too(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(suites, "_run", lambda *a: seen.append(suites.active()))
+    suites.run(None, tmp_path, "x")
+    assert seen == [1] and suites.active() == 0
+
+
+def test_only_the_workers_own_suite_containers_are_leftovers():
+    def c(name, **labels):
+        return docker_gc.Container(name, name, "running", "i", {k.replace("_", "."): v for k, v in labels.items()},
+                                   [], [], [])
+    own = [c("task-175-suite-data-pg", at_project="shop", at_suite="1"),
+           c("task-live-suite-app", at_project="shop", at_suite="1", at_task="3")]
+    others = [c("task-175-suite-data", at_project="other", at_suite="1"), c("task-175-suite-data", at_suite="1"),
+              c("task-175-pg", at_project="shop", at_suite="1"), c("task-9-suite-x", at_project="shop", at_stage="dev")]
+    assert suites.own_leftovers(own + others, "shop") == own
+
+
+def test_a_gate_in_a_stage_marks_its_containers_as_suite(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "PROJECT", "shop")
+    stage = docker_gc.label_env("shop", 9, "dev")["AT_DOCKER_LABELS"]
+    assert suites._suite_labels(stage) == "at.project=shop,at.task=9,at.suite=1"
+    assert suites._suite_labels("") == "at.project=shop,at.suite=1"
+    seen = {}
+
+    def execute(cmd, env, *a):
+        seen.update(env)
+        raise OSError("enough")
+    monkeypatch.setattr(suites, "_execute", execute)
+    suites._run_once(suites.load({"test_suites": {"app": {"run": "true"}}})["app"], tmp_path, "x", {"AT_DOCKER_LABELS": stage})
+    assert seen["AT_DOCKER_LABELS"].endswith("at.suite=1") and "at.stage" not in seen["AT_DOCKER_LABELS"]

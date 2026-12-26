@@ -69,6 +69,13 @@ Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 
 LABELS_ENV = "AT_DOCKER_LABELS"
 L_PROJECT, L_TASK, L_STAGE, L_CHAT = "at.project", "at.task", "at.stage", "at.chat"
+L_SCOUT = "at.scout"
+# Compose sets this on containers only; its other labels are on the images it
+# built too, and a plain ``docker run`` inherits them.
+L_COMPOSE = "com.docker.compose.config-hash"
+# Test databases a stage starts beside its tests and forgets. Only these go
+# while they still run: any other running container may be work in progress.
+THROWAWAY_IMAGES = {"postgres", "redis", "valkey", "mysql", "mariadb"}
 MODES = ("off", "dry-run", "on")
 DAY = 86400.0
 GAP_S = 6 * 3600          # collector silent longer than this: coverage starts over
@@ -137,6 +144,11 @@ def label_env(project: str, tid: int, stage: str) -> dict:
     return {LABELS_ENV: f"{L_PROJECT}={_clean(project)},{L_TASK}={int(tid)},{L_STAGE}={_clean(stage)}"}
 
 
+def scout_label_env(project: str, scout: str) -> dict:
+    """Scout env: what a scout starts is a throwaway (``scout_plan``)."""
+    return {LABELS_ENV: (f"{L_PROJECT}={_clean(project)}," if project else "") + f"{L_SCOUT}={_clean(scout)}"}
+
+
 def chat_label_env(project: str, channel: str, task_id: Optional[int]) -> dict:
     """Chat env: containers a chat session starts carry ``at.chat`` (and ``at.task`` for task chats)."""
     spec = f"{L_PROJECT}={_clean(project)},{L_CHAT}={_clean(channel)}"
@@ -202,6 +214,18 @@ class Container:
     volumes: list[str]     # names of mounted volumes
     anon_volumes: list[str]
     networks: list[str]    # network names
+    created: Optional[float] = None
+
+
+_ISO_RE = re.compile(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(?:\.\d+)?")   # docker network inspect
+
+
+def _created(raw: str) -> Optional[float]:
+    """``2026-12-25 20:47:24 +0000 UTC`` (docker ps) -> epoch"""
+    try:
+        return datetime.strptime(" ".join(raw.split()[:3]), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -224,6 +248,7 @@ class Network:
     name: str
     labels: dict
     attached: int          # endpoints of running containers
+    created: Optional[float] = None
 
 
 @dataclass
@@ -298,7 +323,8 @@ def containers(run: Runner, refs: Optional[dict[str, str]] = None) -> list[Conta
             state=str(c.get("State") or "").lower(), image=_resolve(str(c.get("Image") or ""), refs),
             labels=_labels(str(c.get("Labels") or "")), volumes=mounts,
             anon_volumes=[m for m in mounts if re.fullmatch(r"[0-9a-f]{64}", m)],
-            networks=[n for n in str(c.get("Networks") or "").split(",") if n]))
+            networks=[n for n in str(c.get("Networks") or "").split(",") if n],
+            created=_created(str(c.get("CreatedAt") or ""))))
     return out
 
 
@@ -319,7 +345,7 @@ def inventory(run: Runner = _run) -> Inventory:
     nets = _call(run, ["docker", "network", "ls", "-q", "--no-trunc"]).split()
     for n in _inspect(run, ["network"], nets) if nets else []:
         inv.networks.append(Network(n.get("Id", ""), str(n.get("Name") or ""), n.get("Labels") or {},
-                                    len(n.get("Containers") or {})))
+                                    len(n.get("Containers") or {}), _created(_ISO_RE.sub(r"\1 \2 ", str(n.get("Created") or "")))))
     return inv
 
 
@@ -525,6 +551,45 @@ def _rmi(img: Image) -> list[list[str]]:
     return [["docker", "rmi", t] for t in img.tags] + ([["docker", "rmi", img.id]] if not img.tags else [])
 
 
+def _older(c: Container | Network, now: float, than_s: float) -> bool:
+    return c.created is not None and now - c.created >= than_s
+
+
+def _forgotten_db(c: Container, inv: Inventory, confirm: set[str], now: float) -> bool:
+    """Running, but only a stage's test database: started by a stage that
+    deploys nothing, not by Compose, over a day ago."""
+    stage = c.labels.get(L_STAGE)
+    tags = [t for i in inv.images if i.id == c.image for t in i.tags]
+    return (c.state not in STOPPED and bool(stage) and stage not in confirm and L_COMPOSE not in c.labels
+            and any(_repo_tag(t)[0].rsplit("/", 1)[-1] in THROWAWAY_IMAGES for t in tags) and _older(c, now, DAY))
+
+
+def _scouts_own(labels: dict, project: str) -> bool:
+    """Started by a scout. With a stage's or chat's label it is theirs, and
+    ``at.scout`` only inherited from the image."""
+    return (labels.get(L_PROJECT) == project and bool(labels.get(L_SCOUT))
+            and not any(k in labels for k in (L_STAGE, L_CHAT, L_TASK, L_COMPOSE)))
+
+
+def scout_plan(inv: Inventory, project: str, now: Optional[float] = None) -> Plan:
+    """What scouts left behind a day ago, running or not: they work
+    unattended and deploy nothing."""
+    now = _now() if now is None else now
+    plan = Plan()
+    gone: set[str] = set()
+    for c in inv.containers:
+        if _scouts_own(c.labels, project) and _older(c, now, DAY):
+            gone.add(c.id)
+            plan.actions.append(Action("container", c.id, c.name, None, "Rest eines Scouts",
+                                       [["docker", "rm", "-f", "-v", c.id]]))
+    used = {n for c in inv.containers if c.id not in gone for n in c.networks}
+    for n in inv.networks:
+        if _scouts_own(n.labels, project) and n.name not in used and _older(n, now, DAY):
+            plan.actions.append(Action("network", n.id, n.name, None, "Netz eines Scouts, ohne Container",
+                                       [["docker", "network", "rm", n.id]]))
+    return plan
+
+
 def task_plan(inv: Inventory, project: str, tid: int, confirm_roles: Iterable[str] = (),
               protect: Optional[Protect] = None, now: Optional[float] = None, keep_s: float = 7 * DAY) -> Plan:
     """What to remove for a finished task (the caller checked its status and
@@ -535,6 +600,11 @@ def task_plan(inv: Inventory, project: str, tid: int, confirm_roles: Iterable[st
     gone: set[str] = set()
     for c in inv.containers:
         if not _of(c.labels, project, tid):
+            continue
+        if _forgotten_db(c, inv, set(confirm_roles), now):
+            gone.add(c.id)
+            plan.actions.append(Action("container", c.id, c.name, tid, "vergessene Test-Datenbank des Tasks",
+                                       [["docker", "rm", "-f", "-v", c.id]]))
             continue
         if c.state not in STOPPED:
             plan.notes.append(f"Container {c.name} läuft noch ({c.state}) — bleibt")

@@ -48,7 +48,7 @@ from typing import Any, Optional
 import tasks_api
 
 from .. import budget, decisions, guard, mcp_guard, triggers, untrusted
-from . import pipeline, suites, usage
+from . import docker_gc, pipeline, suites, usage
 
 log = logging.getLogger("tasks-worker")
 
@@ -271,7 +271,7 @@ def browser_mcp_config(output_dir: str, viewport: str = "390x844") -> dict:
 
 
 async def _run_agent(prompt: str, model: Optional[str], cwd: str,
-                     mcp_config: Optional[Path] = None) -> tuple[str, dict[str, int]]:
+                     mcp_config: Optional[Path] = None, scout_id: str = "") -> tuple[str, dict[str, int]]:
     """Run one headless session; returns (final text, tool-use counts)."""
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
            "--disallowedTools", "Write", "Edit", "NotebookEdit", *pipeline.HEADLESS_DISALLOWED_TOOLS]
@@ -290,6 +290,9 @@ async def _run_agent(prompt: str, model: Optional[str], cwd: str,
     # No account connectors; of the MCP tools only the run's own server (the
     # browser above) and the project's pass the hook (mcp_guard.py).
     env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", **mcp_guard.headless_env(own)}
+    if scout_id:      # its containers are throwaways: docker_gc.scout_plan
+        env.update(docker_gc.scout_label_env(
+            os.environ.get("TASKS_API_URL", "").rstrip("/").rpartition("/p/")[2], scout_id))
     proc = await asyncio.create_subprocess_exec(
         *cmd, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -399,7 +402,7 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
                    f"reference them by path in your proposals.\n")
     log.info("[scout %s] starting (model=%s, browser=%s)", sid, scout.get("model") or "<default>",
              bool(scout.get("browser")))
-    text, tools = await _run_agent(prompt, scout.get("model"), cwd, mcp_path)
+    text, tools = await _run_agent(prompt, scout.get("model"), cwd, mcp_path, str(scout["id"]))
     browser_uses = sum(n for t, n in tools.items() if t.startswith(("mcp__playwright__", "mcp__browser__")))
     log.info("[scout %s] tools used: %s", sid, dict(sorted(tools.items(), key=lambda x: -x[1])))
     state["last_tools"] = tools

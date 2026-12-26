@@ -177,3 +177,63 @@ def test_pull_request_mode(kit, monkeypatch):
     change(kit)
     n = apply(kit)
     assert n.title == "⇢ Draft-PR bereit" and seen["title"] == "Aufgabe" and seen["check"]
+
+
+# ---- cut off by a restart ------------------------------------------------------
+
+def test_a_finished_apply_leaves_no_marker(kit, monkeypatch):
+    change(kit)
+    seen = []
+    real = worker._apply_branch
+    monkeypatch.setattr(worker, "_apply_branch", lambda *a: (seen.append(worker._apply_marker(7).exists()), real(*a))[1])
+    apply(kit)
+    assert seen == [True] and live(kit) and not worker._apply_marker(7).exists()
+
+
+def test_a_cut_off_apply_is_reported_until_the_message_arrives_and_never_resumed(kit, monkeypatch):
+    change(kit)
+    answers, sent = [False, True], []
+    monkeypatch.setattr(worker, "_applying", set())
+    monkeypatch.setattr(worker, "_cut_off_tried", {})
+    monkeypatch.setattr(worker, "_notify_task", lambda tid, title, text, b=None: sent.append((tid, title, b))
+                        or answers.pop(0))
+    worker._apply_marker(7).parent.mkdir(parents=True, exist_ok=True)
+    worker._apply_marker(7).touch()
+    worker._report_cut_off_applies()
+    worker._report_cut_off_applies()                     # not every poll
+    assert len(sent) == 1 and worker._apply_marker(7).exists()
+    worker._cut_off_tried.clear()
+    worker._report_cut_off_applies()
+    assert not worker._apply_marker(7).exists() and not live(kit)
+    assert sent[1][0] == 7 and "Neustart" in sent[1][1] and sent[1][2][0][0]["data"] == "apply:7"
+
+
+def test_a_running_apply_is_not_reported(kit, monkeypatch):
+    monkeypatch.setattr(worker, "_notify_task", lambda *a: pytest.fail("still running"))
+    worker._apply_marker(7).parent.mkdir(parents=True, exist_ok=True)
+    worker._apply_marker(7).touch()
+    worker._report_cut_off_applies()
+
+
+def test_what_is_in_flight_is_written_for_the_deployer(kit, monkeypatch, tmp_path):
+    import json
+    monkeypatch.setattr(worker.monitor_control, "CONTROL_DIR", tmp_path)
+    monkeypatch.setattr(worker, "_in_flight_stage_tasks", {3})
+    monkeypatch.setattr(worker.suites, "active", lambda: 2)
+    worker._write_in_flight()
+    got = json.loads((tmp_path / "in-flight.json").read_text())
+    assert (got["work"], got["suites"]) == (2, 2) and got["at"] > 1e9      # stage 3 and the apply of 7
+
+
+def test_odd_files_in_the_control_dir_stop_nothing(kit, monkeypatch):
+    """Stage agents can write there."""
+    d = worker._apply_marker(7).parent
+    (d / "7.applying").mkdir(parents=True)
+    (d / "\u00b2.applying").touch()
+    monkeypatch.setattr(worker, "_applying", set())
+    monkeypatch.setattr(worker, "_notify_task", lambda *a: pytest.fail("no apply was cut off"))
+    worker._report_cut_off_applies()
+    worker._applying.add(7)
+    monkeypatch.setattr(worker, "_notify_task", kit._notify)
+    change(kit)
+    assert apply(kit).title == "⇢ Übernommen"
