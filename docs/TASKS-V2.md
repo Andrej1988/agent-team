@@ -134,6 +134,23 @@ bearbeiten, Stufe wiederholen oder überspringen.
   Jede Meldung wird dem Lead nur einmal gezeigt.
 - **Folge-Tasks:** Aus erledigten Tasks legt der Lead Folge-Ideen an.
 
+## Kleiner Lead-Lauf bei Ereignissen
+
+Der Lead läuft im Takt aus `team.yaml` (`every_hours`) mit allen Aufgaben:
+empfehlen, aufräumen, Folge-Ideen, Watchdog, fertige Tasks. Dazwischen startet
+der Worker einen kleinen Lauf (`run_events` in `worker/lead.py`), wenn ein Task
+fertig ist oder auf den User wartet und in seinem Chat eine Stunde Ruhe war.
+
+- Er sieht nur diese Tasks und macht nur ihre Karten (bzw. schlägt sie dem
+  Autopiloten vor). Keine Startempfehlungen, keine neuen Tasks, keine
+  Zusammenfassung.
+- Mindestens zwei Stunden Abstand zum letzten Lauf, egal welchem. Was
+  inzwischen fertig wird, kommt gesammelt.
+- Ein Stand eines Tasks löst nur einmal aus, auch wenn der Lauf scheitert; den
+  Rest holt der große Lauf nach.
+- Budget-Bremse und Pause gelten wie sonst. Abschalten: `events: false` beim
+  Lead in `team.yaml`.
+
 ## Lead-Autopilot: fertige Tasks selbst abschließen
 
 Der Lead legt zu jedem fertigen Task eine Karte vor („Abschließen“ oder „Noch

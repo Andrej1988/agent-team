@@ -154,6 +154,21 @@ def _starts_turn(ev: dict) -> bool:
     return ev.get("type") == "busy" and bool(ev.get("busy"))
 
 
+def working(events: list[dict]) -> Optional[bool]:
+    """Is an agent (or its background work) busy in this chat? None = unknown."""
+    busy = next((e for e in reversed(events) if e.get("type") == "busy"), None)
+    background = next((e for e in reversed(events) if e.get("type") == "bg" and isinstance(e.get("running"), int)), None)
+    if busy is None:
+        return None
+    return bool(busy.get("busy") or (background and background["running"] > 0))
+
+
+def quiet_s(events: list[dict], now: Optional[float] = None) -> Optional[float]:
+    """Seconds since anything happened in the chat; None = busy or unknown."""
+    last = _when(events[-1].get("ts")) if events else None
+    return None if last is None or working(events) else max(0.0, (time.time() if now is None else now) - last)
+
+
 def accept_lists(task: dict, new: Optional[dict]) -> Optional[dict]:
     """The lists to store with a summary. Any agent can call that route, so:
     they count only while the task chat is working (it is what saves them), and
@@ -185,11 +200,10 @@ def _chat_refusals(channel: str, summary_at: Optional[float], now: float) -> lis
     out = []
     if chatlog.open_requests(channel):
         out.append("offene Frage oder Freigabe im Task-Chat")
-    busy = next((e for e in reversed(events) if e.get("type") == "busy"), None)
-    background = next((e for e in reversed(events) if e.get("type") == "bg" and isinstance(e.get("running"), int)), None)
-    if busy is None:
+    at_work = working(events)
+    if at_work is None:
         out.append("unklar, ob im Task-Chat noch ein Agent arbeitet")
-    elif busy.get("busy") or (background and background["running"] > 0):
+    elif at_work:
         out.append("im Task-Chat arbeitet noch ein Agent")
     last = _when(events[-1].get("ts"))
     if last is None or now - last < QUIET_S:

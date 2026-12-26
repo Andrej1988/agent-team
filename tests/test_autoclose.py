@@ -441,6 +441,18 @@ def test_summary_prompt_asks_for_the_lists_only_when_done():
     assert "check_later" not in mirror.summary_prompt({"id": 1, "status": "blocked"}, [])
 
 
+def test_closeout_says_how_long_the_chat_was_quiet(env):
+    tid = finished()
+    quiet = lambda: env.client.get("/p/demo/api/tasks/closeout").json()[0]["quiet_s"]  # noqa: E731
+    assert 2.7 * 3600 < quiet() < 2.9 * 3600
+    say(tid, (2, "bg", {"running": 1}))
+    assert quiet() is None
+    say(tid, (1.5, "bg", {"running": 0}))
+    assert 1.4 * 3600 < quiet() < 1.6 * 3600
+    say(tid, (0.1, "busy", {"busy": True}))
+    assert quiet() is None
+
+
 def test_closeout_key_changes_with_the_task(env):
     tid = finished()
     row = lambda: env.client.get("/p/demo/api/tasks/closeout").json()[0]  # noqa: E731
