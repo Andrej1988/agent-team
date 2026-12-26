@@ -68,6 +68,19 @@ def test_an_upgrade_is_answered_once_and_refreshes_the_catalog(control):
     assert (res["id"], res["exit_code"], res["log"]) == ("a1", 3, [f"line {n}" for n in range(10, 20)])
 
 
+def test_the_upgrade_log_shown_in_the_browser_holds_no_secret(control):
+    control.answers["upgrade"] = (1, "", "npm error token=sk-ant-api03-" + "x" * 40)
+
+    async def go():
+        _ask(control, "cli-upgrade.request", {"id": "a1"})
+        mc.tick()
+        await _settle()
+
+    asyncio.run(go())
+    text = (control.dir / "cli-upgrade.result.json").read_text()
+    assert "npm error" in text and "sk-ant-api03-xxxx" not in text
+
+
 def test_one_background_job_at_a_time_and_the_login_does_not_wait_for_it(control):
     async def go():
         control.gate = asyncio.Event()
