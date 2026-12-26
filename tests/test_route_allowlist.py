@@ -239,6 +239,9 @@ AGENT_OK = {
     ("POST", T + "/{task_id}/stages/{seq}/fail"): (running, {"attempt": 1, "error": "x"}, 200),
     ("POST", T + "/{task_id}/stages/{seq}/session"): (running, {"attempt": 1, "session_id": "s"}, 204),
     ("POST", T + "/{task_id}/stop"): (running, None, 200),
+    # records a guess, changes no task (tests/test_decide.py)
+    ("POST", T + "/{task_id}/would_answer"): (
+        asking, {"data": "x", "why": "y", "touches": [], "updated_at": "older stop"}, 409),
     ("GET", "/p/{project}/api/scouts"): (None, None, 200),
     ("POST", "/p/{project}/api/scouts/{sid}/run/taken"): (None, {"stamp": "1.0"}, 409),   # no tap is waiting
     ("GET", "/p/{project}/api/watchdog"): (None, None, 200),

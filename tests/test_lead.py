@@ -367,7 +367,7 @@ def test_lead_waiting_entries_and_card():
  "summary": "ok"}
 ```
 """)
-    assert out["waiting"] == [{"id": 5, "note": "Wartet auf deine Freigabe."}]
+    assert out["waiting"] == [{"id": 5, "note": "Wartet auf deine Freigabe.", "answer": None}]
     card = lead.waiting_card({"id": 5, "title": "Titel"}, out["waiting"][0])
     assert card["title"] == "Wartet auf dich: #5 Titel" and card["text"] == "Wartet auf deine Freigabe."
     assert card["buttons"] == [[{"label": "Zum Task – dort klären", "data": "goto:5"}]]
