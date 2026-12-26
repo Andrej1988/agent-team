@@ -122,6 +122,49 @@ def test_only_finished_implementation_work_lets_the_test_stage_be_skipped(kit, m
     assert len(kit.runs) == 1
 
 
+# ---- a deploy without a review before it (operations work) ----------------------------
+
+def _leave(kit, repo="app", commit=False):
+    ws = workspace.ensure(kit.ws, 7, ["app", "lib"])
+    path = (ws or kit.ws.ws(7)) / repo
+    (path / "a.py").write_text("x = 999\n")
+    if commit:
+        git(path, "commit", "-qam", "left by an advise stage")
+
+
+def _deploy_after(kit, *before):
+    st = kit.plan(*[b["role"] for b in before], RELEASE, REVIEW, running=len(before) + 1)
+    for s, b in zip(kit.stages, before):
+        s.update({"kind": "advise", "verdict": "pass", **b})
+    run(kit, st)
+    return (kit.live / "app" / "a.py").read_text()
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_files_an_advise_stage_left_are_not_deployed_unseen(kit, commit):
+    _leave(kit, commit=commit)
+    assert _deploy_after(kit, {"role": "quant"}) == "x = 1\n"
+    assert kit.runs == [] and "niemand geprüft" in kit.failed[0] and "nicht übernommen" in kit.failed[0]
+
+
+@pytest.mark.parametrize("before", [{"role": REVIEW, "verdict": "fail"}, {"role": REVIEW, "status": "skipped"}])
+def test_only_a_passed_review_releases_them(kit, before):
+    _leave(kit)
+    assert _deploy_after(kit, before) == "x = 1\n" and kit.runs == []
+
+
+def test_a_deploy_with_nothing_to_apply_or_a_passed_review_runs(kit):
+    workspace.ensure(kit.ws, 7, ["app", "lib"])
+    assert _deploy_after(kit, {"role": "quant"}) == "x = 1\n" and len(kit.runs) == 1
+    _leave(kit)
+    assert _deploy_after(kit, {"role": "quant"}, {"role": REVIEW}) == "x = 999\n" and len(kit.runs) == 2
+
+
+def test_a_paper_deploy_of_implemented_work_stays_possible(kit):
+    _leave(kit)
+    assert _deploy_after(kit, {"role": IMPL, "kind": "implement"}) == "x = 999\n" and kit.failed == []
+
+
 # ---- the starting point -------------------------------------------------------------
 
 def test_a_starting_point_that_cannot_be_compared_asks_before_the_agent(kit):

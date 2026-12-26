@@ -135,8 +135,8 @@ export function taskHelp(task: Task, stages: TaskStage[]): TaskHelp | null {
         input: 'Entscheiden, ob weitere Korrekturversuche erlaubt werden sollen.',
         next: 'Bei Zustimmung „max rounds“ erhöhen und „Save plan“ klicken, dann „Re-plan“ für Korrektur, Tests und Abschlussprüfung. „Resume“ allein behebt den Fehler nicht.', target: 'plan' }
     }
-    if (/same unresolved finding.*twice/i.test(reason)) return { ...base, title: 'Derselbe Fehler besteht weiterhin',
-      problem: 'Die Prüfung hat denselben offenen Fehler zweimal gemeldet; die automatische Korrektur wurde angehalten.',
+    if (/same unresolved finding/i.test(reason)) return { ...base, title: 'Derselbe Fehler besteht weiterhin',
+      problem: 'Dieselbe Rolle ist mehrmals in Folge am selben offenen Fehler gescheitert; die automatische Korrektur wurde angehalten.',
       input: 'Keine fachliche Antwort erforderlich. Die bisherige Korrektur muss geprüft werden.',
       next: 'Den aktuellen Befund prüfen lassen und einen gezielten Korrekturschritt in den Plan aufnehmen. Danach „Re-plan“ oder den geänderten Plan speichern und fortsetzen.', target: 'plan' }
     const known = errorHelp(reason, true)

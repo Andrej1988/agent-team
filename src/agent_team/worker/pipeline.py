@@ -500,13 +500,14 @@ RELEASE_NOTES_TITLE = "### Deploy notes of the earlier stages"
 
 def release_notes(stage: dict, stages: list[dict]) -> list[str]:
     """What earlier stages wrote into ``next_hint`` (hands-off stages list their
-    deploy steps there), since this role last deployed successfully. The history
-    above shows the full result only of the last stages."""
+    deploy steps there), from the last passed run of this same role on: its own
+    note counts too (what it left for the next deploy), older ones it had seen.
+    The history above shows the full result only of the last stages."""
     before = [s for s in stages if s["seq"] < stage["seq"] and s.get("status") == "done"]
     since = max((s["seq"] for s in before if s["role"] == stage["role"] and s.get("verdict") == "pass"), default=0)
     notes = []
     for s in before:
-        hint = parse_stage_result(s.get("output") or "").next_hint if s["seq"] > since else ""
+        hint = parse_stage_result(s.get("output") or "").next_hint if s["seq"] >= since else ""
         if hint:
             notes.append(f"- Stage {s['seq']} {s['role']} ({s.get('verdict')}): {' '.join(hint.split())}")
     if not notes:

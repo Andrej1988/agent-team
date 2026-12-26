@@ -277,13 +277,15 @@ Fest eingebaut und nicht einstellbar:
 - **Reihenfolge am Ende:** Hat der Task Dateien geändert, kommt der Prüfer immer
   vor den Deploy, auch wenn der Plan es andersherum nennt. Reine Betriebs-Arbeit
   (keine Umsetzungs-Stufe gelaufen oder geplant, jede Deploy-Stufe braucht den
-  Klick) behält „Deploy, dann Prüfer“: Vorher gäbe es nichts zu prüfen.
+  Klick) behält „Deploy, dann Prüfer“: Vorher gäbe es nichts zu prüfen. Liegen im
+  Arbeitsordner trotzdem Änderungen, lehnt der Worker das Übernehmen ab, bis ein
+  Prüfer bestanden hat.
 - **Schleifen:** Scheitert dieselbe Rolle erneut am selben offenen Befund, stoppt
   der Task: bei `high` nach zwei gescheiterten Läufen in Folge, bei `med` nach
   drei. `low` stoppt nie, und was ein bestandener Lauf durchgelassen hat, zählt
   nicht mit. `max_rounds` begrenzt weiterhin alles.
 - **Deploy-Hinweise:** Eine Freigabe-Stufe bekommt die `next_hint`-Zeilen aller
-  Stufen seit dem letzten erfolgreichen Lauf derselben Rolle. Sie sind Information,
+  Stufen ab dem letzten bestandenen Lauf derselben Rolle. Sie sind Information,
   keine Erlaubnis.
 
 ## Infos sind keine Tasks

@@ -31,8 +31,9 @@ parseable result block (see "Output contract").
 
 Use stable ids `<PREFIX>-<n>` (e.g. `REV-3`, `SEC-1`). When you raise an issue
 an earlier run of *your* role already raised and it is still unresolved, reuse
-its id. The backend blocks the pipeline when the same role cites the same
-unresolved finding twice — that is the intended stop.
+its id. The backend blocks the pipeline
+when the same role fails again over the same unresolved finding (`high`: second
+failed run in a row, `med`: third, `low`: never) — that is the intended stop.
 
 ## Output contract
 

@@ -281,7 +281,9 @@ def test_release_stage_sees_the_deploy_notes_of_every_stage():
 def test_release_notes_start_after_the_last_deploy_of_the_same_role():
     history = [_hint(1, "implementation-engineer", "first change"), _hint(2, "integration-ops", "watch it", verdict="pass"),
                _hint(3, "implementation-engineer", "second change"), _hint(4, "reviewer", "ok")]
-    assert "first change" not in _notes(_release_prompt(history)) and "second change" in _notes(_release_prompt(history))
+    notes = _notes(_release_prompt(history))
+    assert "first change" not in notes and "second change" in notes
+    assert "watch it" in notes               # what the last deploy left for the next one
     # going live after the paper deploy needs all of them
     live = _notes(_release_prompt(history, "live-release"))
     assert "first change" in live and "second change" in live

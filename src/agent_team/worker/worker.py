@@ -1295,6 +1295,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         try:
             if role.id in CONFIRM_ROLES and workspace.APPLY_MODE != "pr":
                 if WS.ws(tid).exists():
+                    await asyncio.to_thread(_refuse_unreviewed, tid, stages, seq)
                     err = await _sync_live(task, stages, kind, identity,
                                            "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.")
                     if err:
@@ -1567,6 +1568,26 @@ def _last_implement(tid: int, seq: int) -> bool:
         return test_gate.last_implement(tasks_api.list_stages(tid), seq, is_impl)
     except Exception:  # noqa: BLE001 — cannot tell: run them (never skip by mistake)
         return True
+
+
+def _refuse_unreviewed(tid: int, stages: list[dict], seq: int) -> None:
+    """Operations work may deploy before its review (tasks/db._only_operations),
+    because no implementation stage ran. Any other stage can still leave files
+    in the worktree, and the release would commit and apply them unseen: look
+    at the worktree itself. Raises GitError; nothing has moved then."""
+    before = [s for s in stages if int(s["seq"]) < seq]
+    if (FINAL_ROLE is None
+            or any(s.get("kind") == pipeline.KIND_IMPLEMENT and s.get("role") not in CONFIRM_ROLES for s in before)
+            or any(s.get("role") == FINAL_ROLE and s.get("status") == "done" and s.get("verdict") == "pass"
+                   for s in before)):
+        return
+    repos = workspace.state(WS, tid)["repos"]
+    found = [f"{name} ({r['error']})" if r.get("error") else name for name, r in repos.items()
+             if r.get("error") or r.get("ahead") or r.get("unsaved")]
+    if found:
+        raise workspace.GitError(
+            f"Im Arbeitsordner liegen Änderungen, die niemand geprüft hat: {', '.join(found)}. "
+            f"Bitte neu planen, mit {FINAL_ROLE} vor dieser Stufe.")
 
 
 def _work_before(stages: list[dict], seq: int) -> bool:
