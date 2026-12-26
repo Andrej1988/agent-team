@@ -13,7 +13,7 @@
 
 The worker collects the facts (tasks finished / running / waiting, new and
 parked ideas, cost of the week's agent runs, commits per author in the team's
-repos, the budget) and a read-only session turns them into a short German
+repos, the week's test runs, the budget) and a read-only session turns them into a short German
 report: ``# Wochenbericht`` … posted to the lead channel, kept under
 ``<control>/reports/<date>.md``.
 """
@@ -34,7 +34,7 @@ import tasks_api
 import yaml
 
 from .. import untrusted
-from . import lead, pipeline, scouts
+from . import lead, pipeline, scouts, suites
 
 log = logging.getLogger("tasks-worker")
 
@@ -150,7 +150,8 @@ def role_lines(stats: list[dict]) -> str:
 
 def facts(active: list[dict], done: list[dict], backlog: list[dict], costs: dict[int, float],
           commits: dict, budget: dict, cutoff: datetime, closed: Optional[list[dict]] = None,
-          roles: Optional[list[dict]] = None, stale: Optional[list[dict]] = None) -> str:
+          roles: Optional[list[dict]] = None, stale: Optional[list[dict]] = None,
+          tests: Optional[list[dict]] = None) -> str:
     def line(t: dict, with_summary: bool = False) -> str:
         s = f"- #{t['id']} [{t['status']}] {t['title']}"
         if t.get("stop_reason"):
@@ -192,6 +193,9 @@ def facts(active: list[dict], done: list[dict], backlog: list[dict], costs: dict
 ## Rollen diese Woche (Stufen, Urteile, Kosten, Dauer)
 {role_lines(roles or [])}
 
+## Test-Suiten diese Woche (Läufe des Workers: Tasks, Übernehmen, Nachtlauf)
+{suites.week_lines(tests or [])}
+
 ## Alte Nebenzweige mit Arbeitsbaum (≥ {STALE_DAYS} Tage alt oder ≥ {STALE_BEHIND} hinter dem Hauptzweig)
 {worktree_lines(stale or [])}
 
@@ -213,7 +217,7 @@ but change nothing.
 {untrusted.block(facts_text)}
 
 # Report
-German, for the phone, at most ~25 lines, plain language, no test-name lists:
+German, for the phone, at most ~25 lines, plain language, no long test-name lists:
 1. Two or three sentences: how the week went.
 2. What was finished and what it brings (one line each, most important first).
 3. What is stuck or waits for the user — and what the user should do.
@@ -221,6 +225,9 @@ German, for the phone, at most ~25 lines, plain language, no test-name lists:
    Then one line on the roles, only if something stands out: a gate that
    passes nearly everything in very little time (too lenient?), a role that
    fails or is retried a lot, or one that costs far more than the others.
+   Then one line on the test suites, only if one is often red, often ends
+   without a result, or has tests that are red and green on the same commit
+   (name them: they need a repair, not a rerun).
    If old side branches are listed: one line naming them and what to do —
    merge (after bringing the live branch in) or remove; never build from them.
 5. Next week: the 2-3 things you would do, in order.
@@ -255,9 +262,10 @@ async def run_report(scout: dict, team_dir: Path, control: Path, label: str, cwd
     if not isinstance(roles, list):
         roles = []
     stale = await asyncio.to_thread(stale_worktrees, _repo_dirs(team_dir, cwd), now)
+    tests = await asyncio.to_thread(lambda: suites.week_stats(suites.read_history(control), cutoff))
     week = now.strftime("%V")
     prompt = build_prompt(label, persona, facts(active, done, backlog, costs, commits, budget, cutoff, closed,
-                                                roles, stale), week)
+                                                roles, stale, tests), week)
     log.info("[report %s] starting (KW %s)", sid, week)
     text, tools = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
     i = (text or "").find(MARKER)

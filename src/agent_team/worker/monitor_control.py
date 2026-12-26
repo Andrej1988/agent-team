@@ -96,6 +96,17 @@ async def _job(coro) -> None:
         log.warning("monitor control failed: %r", exc)
 
 
+def _take(path: Path) -> dict:
+    """Read a request and remove it first: a broken one must not come back on
+    every tick and hold up what comes after it."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    path.unlink()
+    request = json.loads(text)
+    if not isinstance(request, dict):
+        raise ValueError(f"{path.name}: not an object")
+    return request
+
+
 def tick() -> None:
     """Start at most one catalog refresh / CLI upgrade in the background."""
     global _busy, _auth_busy
@@ -104,11 +115,10 @@ def tick() -> None:
     auth_req = CONTROL_DIR / "claude-login.request"
     try:
         if (_auth_busy is None or _auth_busy.done()) and auth_req.exists():
-            request = json.loads(auth_req.read_text(encoding="utf-8"))
-            auth_req.unlink()
+            request = _take(auth_req)
             if time.time() - float(request.get("at", 0)) < 30:
                 _auth_busy = asyncio.create_task(claude_login.login(CONTROL_DIR, str(request["id"])))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         log.warning("monitor control: could not consume Claude login request")
     if _busy is not None and not _busy.done():
         return
@@ -116,8 +126,7 @@ def tick() -> None:
     catalog_req = CONTROL_DIR / "catalog.request"
     try:
         if upgrade_req.exists():
-            request_id = str(json.loads(upgrade_req.read_text(encoding="utf-8")).get("id", ""))
-            upgrade_req.unlink()
+            request_id = str(_take(upgrade_req).get("id", ""))
             log.info("monitor control: CLI upgrade %s requested from the Tasks UI", request_id)
             _busy = asyncio.create_task(_job(_upgrade(request_id)))
         elif catalog_req.exists() or time.monotonic() - _catalog_at >= CATALOG_EVERY_S:

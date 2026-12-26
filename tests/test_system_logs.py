@@ -142,3 +142,79 @@ def test_host_metrics_need_the_collector(client, monkeypatch):
     monkeypatch.delenv("AT_SYSMON_URL", raising=False)
     assert c.get("/api/system/host").status_code == 503
     assert c.get("/api/system/host/unknown").status_code == 404
+
+
+def _follow(monkeypatch, *items):
+    """docker_ro.follow that gives these lines; an exception is raised."""
+    state = {"closed": False}
+
+    async def follow(name, tail=0):
+        try:
+            for x in items:
+                if isinstance(x, Exception):
+                    raise x
+                yield x
+        finally:
+            state["closed"] = True
+    monkeypatch.setattr(docker_ro, "follow", follow)
+    return state
+
+
+def _events(client):
+    r = client[1].get("/api/system/logs/web/stream")
+    return r, [tuple(ln.split(": ", 1)[1] for ln in e.splitlines()) for e in r.text.split("\n\n") if e]
+
+
+def test_the_live_log_masks_secrets_and_ends_with_the_container(client, monkeypatch):
+    state = _follow(monkeypatch, "2026-11-24T10:00:00Z hallo\nwelt", "2026-11-24T10:00:01Z token=sk-ant-api03-" + "x" * 40)
+    r, ev = _events(client)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    assert [e[0] for e in ev] == ["line", "line", "end"]
+    assert json.loads(ev[0][1]) == "2026-11-24 11:00:00 hallo\nwelt"     # one event, however many lines
+    assert "sk-ant-api03-xxxx" not in r.text
+    assert state["closed"]
+
+
+def test_the_live_log_reports_an_error_and_ends(client, monkeypatch):
+    state = _follow(monkeypatch, "2026-11-24T10:00:00Z eins", LookupError("Container web nicht gefunden"))
+    _, ev = _events(client)
+    assert [e[0] for e in ev] == ["line", "error"] and "nicht gefunden" in json.loads(ev[1][1])
+    assert state["closed"]
+
+
+def test_the_live_log_refuses_other_paths_and_a_missing_setup(client, monkeypatch):
+    _follow(monkeypatch, "2026-11-24T10:00:00Z geheim")
+    assert client[1].get("/api/system/logs/a%20b/stream").status_code == 400
+    monkeypatch.delenv("AT_DOCKER_RO_URL")
+    assert client[1].get("/api/system/logs/web/stream").status_code == 503
+
+
+def test_container_list_joins_the_numbers_and_survives_a_dead_container(monkeypatch):
+    import asyncio
+
+    from agent_team.system import docker_metrics as m
+    monkeypatch.setenv("AT_DOCKER_RO_URL", "http://docker.invalid")
+    raw = [{"Names": ["/web"], "State": "running", "Status": "Up 2 hours", "Image": "demo:1",
+            "Labels": {"com.docker.compose.project": "demo", "com.docker.compose.service": "web",
+                       "at.project": "demo", "secret.note": "x"}},
+           {"Names": ["/gone"], "State": "running", "Status": "Up 1 second"},
+           {"Names": ["/old"], "State": "exited", "Status": "Exited (0) 3 days ago"}]
+    asked = []
+
+    def handler(request):
+        asked.append(request.url.path)
+        if request.url.path == "/containers/json":
+            return httpx.Response(200, json=raw)
+        if "gone" in request.url.path:
+            return httpx.Response(404)
+        return httpx.Response(200, json={
+            "cpu_stats": {"cpu_usage": {"total_usage": 300}, "system_cpu_usage": 2000, "online_cpus": 2},
+            "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000},
+            "memory_stats": {"usage": 3 << 20, "limit": 8 << 20, "stats": {"inactive_file": 1 << 20}}})
+    monkeypatch.setattr(docker_ro, "_client", lambda timeout=10.0: httpx.AsyncClient(
+        base_url="http://docker.invalid", transport=httpx.MockTransport(handler)))
+    web, gone, old = asyncio.run(m._containers_with_stats())
+    assert (web["name"], web["service"], web["cpu_pct"], web["mem_mb"], web["mem_pct"]) == ("web", "web", 40.0, 2.0, 25.0)
+    assert web["labels"] == {"com.docker.compose.project": "demo", "at.project": "demo"}
+    assert (gone["status"], gone["mem_mb"], old["mem_mb"], old["started_at"]) == ("running", 0.0, 0.0, "")
+    assert "/containers/old/stats" not in asked
