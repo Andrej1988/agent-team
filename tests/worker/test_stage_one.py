@@ -104,6 +104,24 @@ def test_a_skipped_code_only_stage_still_gates(kit, monkeypatch):
     assert kit.done[1].ev["suites"]["ran"] == ["app"]
 
 
+def test_a_test_task_without_work_before_it_runs_its_agent(kit, monkeypatch):
+    """Writing the tests is the task itself: nothing changed yet is no reason to skip."""
+    monkeypatch.setattr(worker, "CODE_ONLY_ROLES", {TESTS})
+    run(kit, kit.plan(TESTS, REVIEW, running=1))
+    assert len(kit.runs) == 1 and "Übersprungen" not in kit.done[0].text
+
+
+@pytest.mark.parametrize("before", [
+    {"role": "quant", "kind": "advise"}, {"role": RELEASE}, {"role": IMPL, "status": "skipped"}, {"role": TESTS}])
+def test_only_finished_implementation_work_lets_the_test_stage_be_skipped(kit, monkeypatch, before):
+    monkeypatch.setattr(worker, "CODE_ONLY_ROLES", {TESTS})
+    st = kit.plan(before["role"], TESTS, REVIEW, running=2)
+    kit.stages[0].update(before)
+    workspace.ensure(kit.ws, 7, ["app", "lib"])      # the task has its own worktree since stage 1
+    run(kit, st)
+    assert len(kit.runs) == 1
+
+
 # ---- the starting point -------------------------------------------------------------
 
 def test_a_starting_point_that_cannot_be_compared_asks_before_the_agent(kit):

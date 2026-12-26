@@ -347,7 +347,8 @@ GC = docker_gc.config(TEAM, LIVE_SUITES["channel"] or next(
      and s.get("channel")), ""))
 COVERAGE_DIFF_MIN = suites.diff_min(TEAM)
 # Roles that only run when the task changed code (``code_only_roles: [test-engineer]``):
-# otherwise the worker passes the stage itself, no agent.
+# otherwise the worker passes the stage itself, no agent (after finished
+# implementation work, see _work_before).
 CODE_ONLY_ROLES = {str(r) for r in TEAM.get("code_only_roles") or []}
 # The plan's closing role (team.yaml final, e.g. reviewer): before it runs the
 # task branch is brought up to date with the live branch (_sync_live), so the
@@ -1337,7 +1338,7 @@ async def stage_one(task: dict, stage: dict) -> None:
             except Exception:  # noqa: BLE001 — already completed, or the web app is down
                 log.exception("[task %s] failed to mark %s failed", tid, kind)
         return
-    if isolated and role.id in CODE_ONLY_ROLES and not answer:
+    if isolated and role.id in CODE_ONLY_ROLES and not answer and _work_before(stages, seq):
         try:
             changed = await asyncio.to_thread(test_gate.code_changed, WS, tid)
         except Exception:  # noqa: BLE001 — cannot tell: let the stage run
@@ -1566,6 +1567,14 @@ def _last_implement(tid: int, seq: int) -> bool:
         return test_gate.last_implement(tasks_api.list_stages(tid), seq, is_impl)
     except Exception:  # noqa: BLE001 — cannot tell: run them (never skip by mistake)
         return True
+
+
+def _work_before(stages: list[dict], seq: int) -> bool:
+    """Did an implementation stage finish before this one? Only then does "no
+    code changed" mean there is nothing to test. A task that starts with its
+    test stage asks for the tests themselves."""
+    return any(s.get("kind") == pipeline.KIND_IMPLEMENT and s.get("status") == "done" and int(s["seq"]) < seq
+               and s.get("role") not in CONFIRM_ROLES and s.get("role") not in CODE_ONLY_ROLES for s in stages)
 
 
 def _queue_note(tid: int, kind: str):

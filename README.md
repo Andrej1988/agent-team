@@ -125,7 +125,7 @@ Agenten und Backend.</sub>
 | `metric_gates` / `metric_files` | Kennzahlen müssen Schwellen erreichen, wahlweise aus Rohdateien nachgerechnet. |
 | `confirm_roles` | Die Stufe (Deploy, Veröffentlichen …) startet nur per Klick. |
 | `wait_roles` | Mindestwartezeit vor einer Stufe, z. B. 14 Tage Beobachtung. |
-| wiederholte Findings | Nennt dieselbe Rolle dasselbe offene Problem zweimal, wird der Task gestoppt. |
+| wiederholte Findings | Scheitert dieselbe Rolle erneut am selben offenen Problem, wird der Task gestoppt: bei `high` nach zwei gescheiterten Läufen in Folge, bei `med` nach drei, bei `low` nie. |
 
 ---
 
