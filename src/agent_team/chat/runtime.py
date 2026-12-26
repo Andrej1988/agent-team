@@ -380,7 +380,9 @@ explain and steer for the user:
   task + stages   GET  {api}/{id}   and   GET {api}/{id}/stages
   stage log       /data/projects/<project>/sessions/{id}/stage_<seq>.jsonl
   save summary    POST {api}/{id}/summary {{"text": "..."}}  (shown in the status
-                  bar and task details; when an automatic message asks for one)
+                  bar and task details; when an automatic message asks for one,
+                  it names the full body). Done task and something open got
+                  settled here: save it again the same way, with "open".
   answer a stage question (the user tells you the answer)
                   POST {api}/{id}/stages/<seq>/answer {{"text": "..."}}
                   The stage gets it marked as passed on by you, not as the

@@ -142,6 +142,14 @@ def rated_by_user():
     return tid
 
 
+AUTOCLOSE = {"did": "x", "why": "y", "open": {"decision": [], "check_later": [], "leftover": []}}
+
+
+def closeable():
+    from test_autoclose import finished
+    return finished()
+
+
 # ---- the groups --------------------------------------------------------------
 
 # Agents: 403 from the handler. (state, body) of a call the user may make.
@@ -175,7 +183,8 @@ OUTSIDE_THE_PROJECT_API = {
     ("GET", "/api/system/docker/containers"), ("GET", "/api/system/docker/disk"),
     ("GET", "/api/system/host"), ("GET", "/api/system/host/{kind}"),
     ("GET", "/api/browser"), ("GET", "/browser/{project}/{path:path}"),
-    ("GET", "/api/projects"), ("GET", "/api/budget"), ("POST", "/api/budget/config"), ("POST", "/api/budget/probe"),
+    ("GET", "/api/projects"), ("GET", "/api/lead-autopilot/{project}"), ("POST", "/api/lead-autopilot/{project}"),
+    ("GET", "/api/budget"), ("POST", "/api/budget/config"), ("POST", "/api/budget/probe"),
     ("GET", "/api/inbox"), ("GET", "/api/inbox/channels"), ("POST", "/api/inbox/channels/{channel}"),
     ("GET", "/{path:path}"),
     ("MOUNT", "/static"),
@@ -251,6 +260,8 @@ CONDITIONAL = {
     # only ideas of agents, not the user's tasks
     ("POST", T + "/{task_id}/merge"): ((new, {"into": 1}, 403), (idea, {"into": 1}, 200)),
     ("POST", T + "/{task_id}/close"): ((new, None, 403), (idea, None, 200)),
+    # only a finished task that passes every check (tests/test_autoclose.py has them one by one)
+    ("POST", T + "/{task_id}/autoclose"): ((done, AUTOCLOSE, 409), (closeable, AUTOCLOSE, 200)),
     # not a release stage
     ("POST", T + "/{task_id}/stages/next"): ((before_release, {"seq": 3}, 403), (planned, {"seq": 1}, 200)),
     # not where options are offered (or a release stage asks)

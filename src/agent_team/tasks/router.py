@@ -14,6 +14,7 @@ the control dir is the project's.
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -32,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import mirror, similar, stage_result
+from . import autoclose, mirror, similar, stage_result
 
 router = APIRouter()
 
@@ -521,6 +522,17 @@ def closeout():
                "summary": t.get("user_summary") or t.get("execute_summary") or "",
                "last_stage": (last or {}).get("summary") or "",
                "open_findings": findings, "unmerged": bool(wt.get("pending")), "channel": channel}
+        if row["state"] == "done":
+            row["still_open"] = t.get("user_summary_open")
+            row["follow_ups"] = [{k: f[k] for k in ("id", "title", "status")} for f in tasks_db.follow_ups(t["id"])]
+            # Changes when there is something new to judge: the lead looks again.
+            said = max((e["seq"] for e in chatlog.iter_tail(channel) if e.get("type") == "user"), default=0)
+            row["key"] = hashlib.sha1(json.dumps(
+                [t.get("updated_at"), wt.get("pending"), wt.get("applied_at"), t.get("user_summary_open"), said,
+                 [[s["seq"], s["status"], s.get("verdict")] for s in stages],
+                 # Only finished ones: a follow-up made in the lead's own run is no news to it.
+                 [f["id"] for f in row["follow_ups"] if f["status"] in ("done", "closed")]],
+                default=str).encode()).hexdigest()[:16]
         if row["state"] == "waiting":
             row["waits_for"] = _waits_for(t, stages)
         out.append(row)
@@ -677,7 +689,7 @@ def request_refine(task_id: int):
 
 
 @router.post("/{task_id}/reopen")
-def reopen_task(task_id: int):
+def reopen_task(task_id: int, request: Request):
     """Reopen a terminal task (done/failed) — flip back to 'new' so the
     user can edit details and re-refine. refined_spec / execute_summary
     are kept as historical reference until the next cycle overwrites
@@ -688,6 +700,8 @@ def reopen_task(task_id: int):
     t = tasks_db.reopen_task(task_id)
     if not t:
         raise HTTPException(409, f"cannot reopen in status '{existing['status']}'")
+    if not _is_agent(request):
+        autoclose.reopened(task_id)
     return t
 
 
@@ -778,14 +792,23 @@ def task_actions(task_id: int):
     return {"task": t, "actions": mirror.available_actions(t, stages) + mirror.summary_action(t, stages)}
 
 
+class StillOpen(BaseModel):
+    """What is left, as lists (autoclose.OPEN_FIELDS); [] = checked, nothing."""
+    decision: list[str] = Field(..., max_length=20)
+    check_later: list[str] = Field(..., max_length=20)
+    leftover: list[str] = Field(..., max_length=20)
+
+
 class SummaryBody(BaseModel):
     text: str = Field(..., min_length=1, max_length=4000)
+    open: Optional[StillOpen] = None
 
 
 @router.post("/{task_id}/summary")
 def save_summary(task_id: int, body: SummaryBody):
     """The lead saves its plain-language summary; status bar and details show it."""
-    t = tasks_db.set_user_summary(task_id, redact(body.text))
+    still_open = {k: [redact(x) for x in v] for k, v in body.open.model_dump().items()} if body.open else None
+    t = tasks_db.set_user_summary(task_id, redact(body.text), still_open)
     if not t:
         raise HTTPException(404, "task not found")
     return t
@@ -834,6 +857,62 @@ async def offer_actions(task_id: int, body: OfferBody):
         "title": f"Vorschlag zu #{task_id}: {t['title']}"[:200], "text": redact(body.text), "source": "lead",
         "buttons": mirror.button_rows(picked)})
     return {"posted": channel, "actions": [a["data"] for a in picked]}
+
+
+class AutocloseBody(BaseModel):
+    did: str = Field(..., min_length=1, max_length=1000)
+    why: str = Field(..., min_length=1, max_length=1000)
+    open: StillOpen
+
+
+_autoclose_lock = asyncio.Lock()
+
+
+@router.post("/{task_id}/autoclose")
+async def autoclose_task(task_id: int, body: AutocloseBody):
+    """The lead's autopilot: file a finished task away (archive its chat) and
+    say so in the lead channel. Agents may ask, the checks decide
+    (autoclose.py): 409 with ``refused`` = the user's card as usual. Switched
+    off it closes nothing and answers ``would_close``."""
+    async with _autoclose_lock:
+        t = tasks_db.get_task(task_id)
+        if not t:
+            raise HTTPException(404, "task not found")
+        stages = tasks_db.list_stages(task_id)
+        why_not = autoclose.refusals(t, stages, body.open.model_dump())
+        on = autoclose.load_config()["on"]
+        if on and not why_not and autoclose.cap_reached(autoclose.audit()):
+            why_not = [f"schon {autoclose.MAX_CLOSES} Abschlüsse in diesem Lauf"]
+        if why_not:
+            autoclose.record("refused", task=task_id, on=on, reasons=why_not)
+            raise HTTPException(409, {"refused": why_not})
+        did, why = redact(body.did.strip()), redact(body.why.strip())
+        if not on:
+            autoclose.record("would_close", task=task_id, title=t["title"], did=did, why=why)
+            return {"result": "would_close"}
+        pid = projects.current().id
+        lead = projects.lead_channel(pid)
+        if lead is None:
+            raise HTTPException(409, {"refused": ["kein Lead-Kanal für das Protokoll"]})
+        card = autoclose.log_card(t, stages, did, why, tasks_db.follow_ups(task_id))
+        # The record first: without it the task stays open (user 2026-12-26).
+        autoclose.record("closing", task=task_id, title=t["title"], did=did, why=why, text=card["text"])
+        from ..chat import log as chatlog, web as chat_web  # late: chat.web imports this router's package
+        try:
+            await chat_web._forward("POST", f"/channels/{lead.id}/alert", card)
+        except HTTPException as e:
+            autoclose.record("failed", task=task_id, title=t["title"], error=str(e.detail)[:300])
+            raise HTTPException(502, "Protokoll im Lead-Chat nicht geschrieben — Task bleibt offen")
+        try:
+            chatlog.set_archived(projects.task_channel_id(pid, task_id), True, by="autopilot")
+        except OSError as e:
+            autoclose.record("failed", task=task_id, title=t["title"], error=str(e)[:300])
+            await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
+                "title": f"Doch nicht abgeschlossen: #{task_id}", "source": "lead",
+                "text": "Der Task-Chat ließ sich nicht archivieren, der Task bleibt offen."})
+            raise HTTPException(500, "Task-Chat nicht archiviert")
+        autoclose.record("closed", task=task_id, title=t["title"])
+        return {"result": "closed"}
 
 
 class MergeBody(BaseModel):

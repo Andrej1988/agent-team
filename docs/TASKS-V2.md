@@ -134,6 +134,49 @@ bearbeiten, Stufe wiederholen oder überspringen.
   Jede Meldung wird dem Lead nur einmal gezeigt.
 - **Folge-Tasks:** Aus erledigten Tasks legt der Lead Folge-Ideen an.
 
+## Lead-Autopilot: fertige Tasks selbst abschließen
+
+Der Lead legt zu jedem fertigen Task eine Karte vor („Abschließen“ oder „Noch
+offen“). Mit dem Autopiloten erledigt er die eindeutigen Fälle selbst. Code:
+`tasks/autoclose.py`, Aufruf aus dem Lead-Lauf (`worker/lead.py`).
+
+**Abschließen heißt nur:** Der Chat eines Tasks im Status `done` wird
+archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
+
+- **Vorschlagen und entscheiden sind getrennt.** Der Lead schlägt vor
+  (`POST …/tasks/<id>/autoclose`), die Web-App prüft. Die Route steht jedem
+  Agenten offen, deshalb hängt nichts davon ab, wer sie aufruft. Eine Ablehnung
+  ist 409 mit den Gründen; dann kommt die normale Karte, die Gründe stehen
+  darauf.
+- **Zwei Quellen müssen „nichts offen“ sagen:** die Zusammenfassung im Task-Chat
+  (`POST …/summary` mit `open`) und der Lead. Beide füllen drei Listen:
+  `decision` (Entscheidung für den User), `check_later` (später prüfen),
+  `leftover` (Rest ohne Task). Fehlt eine oder steht etwas darin, gibt es die
+  Karte.
+- **Prüfungen in der Web-App**, unbekannt zählt als Nein: alle Stufen fertig und
+  bestanden; Branch übernommen; danach eine bestandene Release-Stufe oder
+  nichts zu deployen; kein Repo aus `live_repos`; keine offene Frage oder
+  Freigabe, kein arbeitender Agent und eine Stunde Ruhe im Task-Chat; keine
+  Nachricht des Users nach der Zusammenfassung; nicht vom User pausiert.
+- **Protokoll:** Erst der Eintrag im Lead-Chat („Automatisch abgeschlossen“: was
+  gemacht wurde, warum abgeschlossen, was geprüft wurde, Folge-Tasks), dann das
+  Archivieren. Lässt sich der Eintrag nicht schreiben, bleibt der Task offen.
+  Der Eintrag löst keine Push-Nachricht aus.
+- **Schalter** im Lead-Chat, pro Projekt, Standard aus
+  (`/api/lead-autopilot/<projekt>`, für Agenten gesperrt). Höchstens 5
+  Abschlüsse pro Stunde, also pro Lauf. „Wieder öffnen“ holt den Chat zurück,
+  schaltet den Autopiloten aus und nimmt diesen Task für immer aus.
+- **Probe:** Solange er aus ist, laufen dieselben Prüfungen. Die Karte sagt dann
+  „Autopilot hätte abgeschlossen, weil …“, und der Schalter zeigt, wie viele
+  Fälle es gab und wo der User danach im Task-Chat noch etwas wollte.
+- **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
+  Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
+  Chat-Dienst nur lesbar).
+- Ein erledigter Task kommt erneut zum Lead, wenn sich etwas geändert hat, und
+  gilt erst als gesehen, wenn seine Karte wirklich gepostet ist.
+- Geht ein archivierter Task wieder in Arbeit, erscheint sein Chat von selbst
+  wieder.
+
 ## Komplexität: Modelle pro Task
 
 Jeder Task kann eine Komplexität haben: **niedrig, mittel oder hoch**. Sie

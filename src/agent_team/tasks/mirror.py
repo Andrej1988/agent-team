@@ -255,8 +255,39 @@ if there is one). Write the user a simple summary in German: plain words, no
 code names or file paths unless they matter, short enough for a phone. Exactly:
 {sections}
 Research without code: say what came out instead of what was built.
-First save exactly this text with the "save summary" route from your rules,
-then answer with it. Change nothing else."""
+{save}
+Change nothing else."""
+
+_SAVE = """First save exactly this text with the "save summary" route from your rules,
+then answer with it."""
+# The lead's autopilot closes a finished task only if these lists are there
+# and empty (tasks/autoclose.py): the free text "nichts, aber …" is not enough.
+_SAVE_DONE = """First save it with the "save summary" route from your rules, body
+{"text": "<exactly this text>", "open": {"decision": [], "check_later": [], "leftover": []}}
+and then answer with the text. The three lists decide whether the task may be
+closed without asking the user, so fill them honestly, short German phrases,
+one per point:
+- decision: anything the user could still choose, answer or allow, including
+  "only if you want" and "can stay as it is" where they were not asked.
+- check_later: anything somebody should look at later because it will come (the
+  next run, a date, the first normal use), and a change to normal use that
+  never ran for real.
+- leftover: known remaining errors or work, also ones you only came across,
+  unless a task for it exists (then name its number in the text only).
+Whatever your text asks somebody to do, watch, try or decide is in a list too,
+also when the text calls it small, optional or unrelated. The same goes for
+anything from the stages that the user would notice or want to know: wrong
+data or behaviour that stays, a risk to money or data, a step not done.
+Not in a list, because nobody has to act on it: review notes without effect on
+data or behaviour (one more test, wording, line numbers, unused code), limits
+and edge cases the review accepted, how a rare fault is handled when that was
+tested with a simulated fault, watching in general without an event or date,
+backups kept for a way back, and taking over the branch, pushing and deploying
+(the app knows those). Your own temporary files and containers: remove them
+now instead of naming them.
+In doubt whether a point is one or the other: name it.
+All three keys must be sent; an empty list means you checked and there is
+nothing."""
 
 _SUMMARY_DONE = """- **Umgesetzt:** 2 to 4 points, what is different now.
 - **Geprüft:** what was tested and how it went, one or two lines.
@@ -271,6 +302,7 @@ def summary_prompt(task: dict, stages: list[dict]) -> str:
     release = _next_confirm(task, stages)
     return SUMMARY_PROMPT.format(
         id=task["id"], sections=_SUMMARY_RELEASE if release else _SUMMARY_DONE,
+        save=_SAVE_DONE if task["status"] == "done" else _SAVE,
         moment=f"waits for the user's release approval ({_role_label(release['role'])})" if release
         else "is finished" if task["status"] == "done" else "needs a summary of where it stands")
 
@@ -517,6 +549,10 @@ def tick() -> None:
             snap = snapshot(task, stages)
             if state.get(key) == snap:
                 continue
+            if (state.get(key) or {}).get("status") == "done" and task["status"] not in ("done", "closed", "backlog"):
+                # Work goes on: an archived chat would hide its questions from the inbox.
+                from ..chat import log as chatlog  # late: the chat package imports this one
+                chatlog.set_archived(ch.id, False)
             for a in changes(task, stages, state.get(key)):
                 _post(ch.id, "alert", {**a, "source": "pipeline"})
             ask = explain_request(task, state.get(key)) or summary_request(task, stages, state.get(key))

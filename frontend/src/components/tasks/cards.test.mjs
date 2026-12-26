@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cardOutdated, mentionedActions, oldButton, replanHint, taskMovedOn } from './cards.ts'
+import { CARD_TASK, cardOutdated, mentionedActions, oldButton, replanHint, taskMovedOn } from './cards.ts'
 
 const stopped = { id: 158, status: 'blocked', mode: 'pipeline' }
 const b = (...data) => data.map((d) => ({ data: d }))
@@ -69,6 +69,11 @@ test('closeout and waiting cards end when the task chat is archived or the task 
   assert.match(cardOutdated({ task: { ...done, chat_archived: true }, actions: [] }, b('finish:7', 'goto:7')), /abgeschlossen/)
   assert.equal(cardOutdated({ task: stopped, actions: [] }, b('goto:158')), null)
   assert.match(cardOutdated({ task: { ...stopped, status: 'running' }, actions: [] }, b('goto:158')), /läuft weiter/)
+})
+
+test('the record of a task the autopilot closed keeps its way back', () => {
+  // no card about a pending decision: closed and archived is its normal state
+  assert.equal(CARD_TASK.test('unarchive:7'), false)
 })
 
 test('a question card is over once the stage asked anew, whatever else it offers', () => {

@@ -262,6 +262,10 @@ def _ensure_db() -> Path:
             cx.execute("ALTER TABLE tasks ADD COLUMN lead_note TEXT")
         if "user_summary" not in cols:
             cx.execute("ALTER TABLE tasks ADD COLUMN user_summary TEXT")
+        if "user_summary_open_json" not in cols:
+            # What the task chat's summary names as open, as lists plus when it
+            # was saved (tasks/autoclose.py); NULL = it did not say.
+            cx.execute("ALTER TABLE tasks ADD COLUMN user_summary_open_json TEXT")
         if "complexity" not in cols:
             # low/medium/high -> model per role tier (complexity.py); note =
             # who estimated it and why; by = 'user' once the user chose.
@@ -308,7 +312,17 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     d["repos"] = json.loads(d.pop("repos_json") or "[]")
     d["plan"] = _plan_from_json(d.get("plan_json"))
+    raw = d.pop("user_summary_open_json", None)
+    d["user_summary_open"] = json.loads(raw) if raw else None
     return d
+
+
+def follow_ups(task_id: int) -> list[dict]:
+    """Tasks the lead created from this one, whatever their status."""
+    with _connect() as cx:
+        return [_row_to_dict(r) for r in cx.execute(
+            "SELECT * FROM tasks WHERE instr(details, ?) > 0 ORDER BY id",
+            (f"(Folge-Task von #{int(task_id)},",)).fetchall()]
 
 
 def list_tasks(status: Optional[str] = None) -> list[dict]:
@@ -733,11 +747,16 @@ def move_to_backlog(task_id: int) -> Optional[dict]:
     return get_task(task_id)
 
 
-def set_user_summary(task_id: int, text: str) -> Optional[dict]:
+def set_user_summary(task_id: int, text: str, still_open: Optional[dict] = None) -> Optional[dict]:
     """The plain-language summary for the user (task chat, task details);
-    execute_summary stays the technical record for lead and scouts."""
+    execute_summary stays the technical record for lead and scouts.
+    ``still_open``: its lists of what is left. A summary without them, or of a
+    task that is not done yet, clears those of an earlier one."""
     with _connect() as cx:
-        cx.execute("UPDATE tasks SET user_summary=? WHERE id=?", (text, task_id))
+        cx.execute("UPDATE tasks SET user_summary=?, user_summary_open_json="
+                   "CASE WHEN status='done' THEN ? END WHERE id=?",
+                   (text, json.dumps({**still_open, "at": _now()}, ensure_ascii=False) if still_open else None,
+                    task_id))
     return get_task(task_id)
 
 

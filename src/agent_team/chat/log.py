@@ -175,11 +175,11 @@ def archived(channel: str) -> bool:
     return (channel_dir(channel) / "archived.json").exists()
 
 
-def set_archived(channel: str, on: bool) -> None:
+def set_archived(channel: str, on: bool, by: str = "user") -> None:
     path = channel_dir(channel) / "archived.json"
     if on:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"at": time.time()}))
+        path.write_text(json.dumps({"at": time.time(), "by": by}))
     else:
         path.unlink(missing_ok=True)
 

@@ -144,7 +144,8 @@ def alert_important(ev: dict) -> bool:
     """Needs the user? A card with buttons does; otherwise the sender's level.
     No level counts as important: unknown senders are mostly alarms, and the
     routine senders (scouts, reports) mark themselves "info"."""
-    if ev.get("buttons"):
+    # The autopilot's record of a closed task: its button only undoes it.
+    if ev.get("buttons") and ev.get("source") != "autopilot":
         return True
     return ev.get("level") != "info"
 
