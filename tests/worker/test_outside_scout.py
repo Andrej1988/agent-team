@@ -28,7 +28,7 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(scouts.tasks_api, "list_tasks", lambda *a: [])
     r = types.SimpleNamespace(control=control, script=script, made=[], notes=[], agent=[], seen="", text=PROPOSAL, error=None,
                               folder=control / "scouts" / "box")
-    monkeypatch.setattr(scouts.tasks_api, "create_task", lambda *a, **k: r.made.append((a, k)) or {"id": len(r.made)})
+    monkeypatch.setattr(scouts.tasks_api, "create_task", lambda *a, **k: r.made.append((a, k)) or {"id": len(r.made), **k})
     monkeypatch.setattr(scouts, "_notify", lambda base, ch, title, text, src: r.notes.append((title, text)))
 
     async def agent(prompt, *a, **k):
@@ -87,6 +87,80 @@ def test_nothing_stays_when_prepare_fails(run):
     assert not list(run.folder.glob("*")) and not run.agent
 
 
+@pytest.mark.parametrize("options, said", [({}, True), ({"tools": ["Read"], "outside": False}, True), ({"outside": False}, False)])
+def test_the_script_knows_that_no_shell_will_read_it(run, monkeypatch, options, said):
+    """A script can refuse to fetch for a worker that does not know the setting."""
+    monkeypatch.setenv("SCOUT_READ_ONLY", "1")      # only the setting counts
+    run.go(**options)
+    assert ("SCOUT_READ_ONLY=1" in run.seen) is said
+
+
+def test_a_web_app_without_the_mark_gets_no_task(run, monkeypatch):
+    """An older one drops ``origin``; the task would pass for an ordinary idea."""
+    closed = []
+    monkeypatch.setattr(scouts.tasks_api, "create_task", lambda *a, **k: {"id": 5})
+    monkeypatch.setattr(scouts.tasks_api, "close_task", lambda *a: closed.append(a[0]))
+    with pytest.raises(RuntimeError, match="origin"):
+        run.go()
+    state = scouts.load_state(run.control, "box")
+    assert closed == [5] and "origin" in state["last_error"] and not state.get("last_run")
+    monkeypatch.setattr(scouts.tasks_api, "list_tasks", lambda *a: [{"id": 1, "status": "new", "title": "t"}])
+    run.agent.clear()
+    with pytest.raises(RuntimeError, match="origin"):
+        run.go()
+    assert not run.agent        # seen before the run, where there is a task to tell by
+
+
+def _similar(origin):
+    return scouts.tasks_api.TasksApiError("409", 409, {"similar": [
+        {"id": 3, "title": "Filter", "status": "new", "origin": origin}]})
+
+
+def test_like_an_inner_task_it_still_gets_its_own(run, monkeypatch):
+    made = []
+
+    def create(*a, **k):
+        made.append((a, k))
+        if not k.get("allow_similar"):
+            raise _similar(None)
+        return {"id": 8, "origin": "outside"}
+    monkeypatch.setattr(scouts.tasks_api, "create_task", create)
+    run.go()
+    (_, first), (args, second) = made
+    assert "allow_similar" not in first and second == {"origin": "outside", "allow_similar": True}
+    assert "Ähnlich: #3" in args[1]
+    assert len(run.notes) == 1 and "#8" in run.notes[0][1] and "#3" in run.notes[0][1]
+
+
+def test_a_repeat_from_outside_is_named_without_its_text(run, monkeypatch):
+    def create(*a, **k):
+        raise _similar("outside")
+    monkeypatch.setattr(scouts.tasks_api, "create_task", create)
+    run.go()
+    (_, text), = run.notes
+    assert "#3" in text and "fehlt" not in text and "ergänze" not in text
+    run.notes.clear()
+    run.go(outside=False)
+    assert "fehlt" in run.notes[0][1] and "ergänze" in run.notes[0][1]
+
+
+def test_strangers_titles_forbid_no_finding(run, monkeypatch):
+    rows = {None: [{"id": 7, "status": "new", "title": "Login offen", "origin": "outside"}],
+            "closed": [{"id": 6, "status": "closed", "title": "Login alt", "origin": "outside",
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S")}]}
+    monkeypatch.setattr(scouts.tasks_api, "list_tasks", lambda st=None: rows.get(st, []))
+    run.go()
+    (run.control / "scouts" / "other.json").write_text(json.dumps({"proposed": ["Eigener Fund"]}))
+    run.go()
+    assert "- Filter merken" in run.agent[1][0] and scouts.FROM_OUTSIDE_NOTE not in run.agent[1][0]
+    (run.control / "scouts" / "box.json").rename(run.control / "scouts" / "feedback.json")
+    run.go(outside=False)
+    prompt = run.agent[2][0]
+    assert "- Filter merken" not in prompt and "- Eigener Fund" in prompt
+    assert "- #7 [new, from outside] Login offen" in prompt and "- #6 [closed, from outside] Login alt" in prompt
+    assert scouts.FROM_OUTSIDE_NOTE in prompt
+
+
 def test_other_scouts_keep_their_inputs(run):
     run.go(outside=False)
     assert len(list(run.folder.glob("input_*"))) == 1 and (run.control / "scouts" / "box.last.md").exists()
@@ -108,7 +182,7 @@ def test_the_windows_leave_no_gap(run, monkeypatch):
 
     def slow(*a, **k):
         clock[0] += 600         # what comes in while it runs belongs to the next window
-        return {"id": 1}
+        return {"id": 1, **k}
     monkeypatch.setattr(scouts.tasks_api, "create_task", slow)
     run.go()
     first = seen()

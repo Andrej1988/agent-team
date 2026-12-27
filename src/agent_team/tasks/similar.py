@@ -14,6 +14,7 @@ import re
 import unicodedata
 
 THRESHOLD = 0.6
+DAYS = 90      # how far back a task still counts as filed
 
 _STOP = frozenset("""
 der die das den dem des ein eine einer eines einem einen und oder nicht nur auch mit ohne
@@ -52,5 +53,5 @@ def find(title: str, tasks: list[dict], threshold: float = THRESHOLD) -> list[di
         s = score(title, t.get("title") or "")
         if s >= threshold:
             hits.append({"id": t["id"], "title": t.get("title"), "status": t.get("status"),
-                         "similarity": round(s, 2)})
+                         "origin": t.get("origin"), "similarity": round(s, 2)})
     return sorted(hits, key=lambda h: -h["similarity"])

@@ -147,7 +147,8 @@ scouts:
     prepare: fetch.sh           # scouts/fetch.sh holt zuerst Daten (ohne LLM) und schreibt
                                 # sie nach $SCOUT_OUT (Zeitfenster: $SCOUT_SINCE … $SCOUT_NOW;
                                 # SINCE = Beginn des letzten erfolgreichen Laufs). Leere Datei =
-                                # nichts Neues, kein Modell-Lauf. SCOUT_MANUAL=1: von Hand gestartet
+                                # nichts Neues, kein Modell-Lauf. SCOUT_MANUAL=1: von Hand gestartet,
+                                # SCOUT_READ_ONLY=1: der Scout hat keine Shell (tools / outside)
     tools: [Read, Grep, Glob]   # nur diese (oder weniger): keine Shell, kein Netz, kein Browser
     outside: true               # liest Texte von Fremden (Abschnitt „Rückmeldungen von Nutzern“)
     browser: true               # headless Chromium (nur im Docker-Betrieb); "shared" = der
@@ -186,7 +187,15 @@ ohne Shell, und was daraus entsteht, startet nur der User:
   nicht gespeichert. Was in Vorschlägen steht, bleibt in den Tasks: Das Skript
   soll nur liefern, was dort stehen darf (keine Namen, keine Konten).
 - **Daten holen:** nur im `prepare`-Skript. Es schreibt allein nach
-  `$SCOUT_OUT`; seine übrige Ausgabe steht bei einem Fehler im Log.
+  `$SCOUT_OUT`; seine übrige Ausgabe steht bei einem Fehler im Log. Es soll
+  ohne `SCOUT_READ_ONLY=1` abbrechen, bevor es etwas holt: Ein älterer Worker
+  kennt `outside` nicht und gäbe den Text einem Agenten mit Shell.
+- **Gemischte Stände:** Kennt die Web-App `origin` noch nicht, scheitert der
+  Lauf; ein schon angelegter Task wird wieder geschlossen. Beim Zurückrollen auf
+  einen Stand ohne `outside` zuerst den Scout aus `team.yaml` nehmen und seine
+  offenen Tasks schließen: Der alte Stand beachtet ihre Herkunft nicht.
+- **Ähnliches:** Ähnelt ein Vorschlag einem Task ohne diese Herkunft, bekommt er
+  trotzdem einen eigenen („Ähnlich: #N“), damit sein Text nicht dort landet.
 
 ## Docker aufräumen (`docker_gc`)
 

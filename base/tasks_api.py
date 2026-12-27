@@ -132,7 +132,8 @@ def get_task(task_id: int) -> Optional[dict]:
 
 
 def create_task(title: str, details: str = "", prio: int = 2, repos: Optional[list[str]] = None,
-                origin: Optional[str] = None, from_task: Optional[int] = None) -> dict:
+                origin: Optional[str] = None, from_task: Optional[int] = None,
+                allow_similar: bool = False) -> dict:
     """``origin="outside"``: it grew out of what strangers wrote. ``from_task``:
     the task it follows from; the backend hands that one's origin on."""
     body: dict = {"title": title, "details": details, "prio": prio, "repos": repos or []}
@@ -140,11 +141,17 @@ def create_task(title: str, details: str = "", prio: int = 2, repos: Optional[li
         body["origin"] = origin
     if from_task is not None:
         body["from_task"] = from_task
+    if allow_similar:
+        body["allow_similar"] = True
     return _request("POST", "/api/tasks", body)
 
 
 def update_task(task_id: int, **fields) -> dict:
     return _request("PATCH", f"/api/tasks/{task_id}", fields)
+
+
+def close_task(task_id: int, reason: str = "") -> dict:
+    return _request("POST", f"/api/tasks/{task_id}/close", {"reason": reason})
 
 
 def delete_task(task_id: int) -> None:

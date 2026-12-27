@@ -11,7 +11,8 @@ cards already in the lead chat, as the user would (``open_cards``): a card is
 no decision of the user's, only closing, parking or merging it is.
 
 Never a task that grew out of strangers' words (``origin``, tasks/db.py): its text
-could be written to be started. No route changes that mark.
+could be written to be started. No route changes that mark. Nor one with a similar
+title: an agent may have copied the words without the mark.
 
 A start is what the user's tap does, no more: planner, then the stages in the
 task's own branch. Release stages, questions and "Übernehmen" stay the user's.
@@ -112,6 +113,9 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     out = []
     if task.get("origin") == tasks_db.OUTSIDE:
         out.append("kommt aus Nutzer-Feedback")
+    elif near := similar.find(task["title"], [t for t in tasks_db.recent_tasks(similar.DAYS)
+                                              if t.get("origin") == tasks_db.OUTSIDE]):
+        out.append(f"ähnelt #{near[0]['id']} aus Nutzer-Feedback")
     if any(r.get("event") == "users_no" and r.get("task") == tid for r in autoclose.audit()):
         out.append("du hattest ihn schon weggelegt")
     # Also where a project has no live repos (_repo_refusals asks nothing then).

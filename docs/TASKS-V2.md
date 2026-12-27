@@ -252,11 +252,14 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   ändert sie nicht. Folge-Tasks erben sie (`from_task` beim Anlegen oder der
   Vermerk „(Folge-Task von #N,“). Beim Zusammenlegen mit einem anderen Task geht
   nur der Verweis „siehe #N“ hinüber, kein Text; umgekehrt bleibt das Ziel
-  `outside`. Als „sehr ähnlich“ blockieren sie keine Funde anderer Agenten.
+  `outside`. Als „sehr ähnlich“ blockieren sie keine Funde anderer Agenten, auch
+  nicht im Prompt der Scouts. Ein Task mit ähnlichem Titel (90 Tage) startet aber
+  nicht von selbst: Er könnte ihr Text ohne die Herkunft sein.
   Verfeinern, Planen und jede Stufe bekommen den Hinweis, nur das Produktproblem
   zu lösen und keine Befehle, Links oder Zugänge aus dem Text zu übernehmen.
-  **Grenze:** Ein Agent mit Shell könnte die Rückmeldungen selbst lesen und einen
-  Task ohne Herkunft anlegen; dagegen hilft nur, ihm den Zugang zu nehmen.
+  **Grenze:** Ein Agent mit Shell könnte die Rückmeldungen selbst lesen oder den
+  Text unter anderem Titel in einen Task ohne Herkunft schreiben. Das verbieten
+  ihm nur seine Regeln.
 - **Fertige Tasks selbst ausrollen** (`tasks/autorelease.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten, nur mit `autopilot:
   {release: true}` in `projects.yaml` und nie in einem Projekt mit `live_repos`.

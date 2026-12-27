@@ -86,7 +86,7 @@ def is_stream_kind(kind: Optional[str]) -> bool:
 # tasks.origin: the task grew out of what strangers wrote (a feedback form, public
 # reviews). The autopilot never starts one (autostart.py), and no route changes it.
 OUTSIDE = "outside"
-_FOLLOW_UP_OF = re.compile(r"\(Folge-Task von #(\d+),")   # the lead's mark in the details
+_FOLLOW_UP_OF = re.compile(r"\(Folge-Task von #(\d{1,15}),")   # the lead's mark in the details
 
 
 class TransitionError(Exception):
@@ -463,6 +463,14 @@ def get_task(task_id: int) -> Optional[dict]:
         return _row_to_dict(row) if row else None
 
 
+def inherited_origin(origin: Optional[str], details: str, from_task: Optional[int]) -> Optional[str]:
+    """``origin``, or that of the task this one grew out of (also when only the
+    follow-up mark in the details names it)."""
+    for source in {from_task, *map(int, _FOLLOW_UP_OF.findall(details or ""))} - {None}:
+        origin = origin or (get_task(source) or {}).get("origin")
+    return origin
+
+
 def create_task(
     title: str,
     details: str,
@@ -477,14 +485,12 @@ def create_task(
     origin: Optional[str] = None,
     from_task: Optional[int] = None,
 ) -> dict:
-    """``from_task``: the task this one grew out of; its ``origin`` is inherited
-    (also when only the follow-up mark in the details names it)."""
+    """``from_task``: the task this one grew out of (``inherited_origin``)."""
     if prio not in VALID_PRIO:
         raise ValueError(f"invalid prio: {prio}")
     if origin not in (None, OUTSIDE):
         raise ValueError(f"invalid origin: {origin}")
-    for source in {from_task, *map(int, _FOLLOW_UP_OF.findall(details or ""))} - {None}:
-        origin = origin or (get_task(source) or {}).get("origin")
+    origin = inherited_origin(origin, details, from_task)
     level = cx_mod.normalize(complexity)
     now = _now()
     with _connect() as cx:

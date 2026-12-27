@@ -88,12 +88,12 @@ class TaskCreate(BaseModel):
     complexity: Optional[str] = None
     complexity_reason: str = Field("", max_length=500)
     # Agents (internal callers) get a 409 when the title restates a task of
-    # the last SIMILAR_DAYS days; true = "I checked, it is different".
+    # the last similar.DAYS days; true = "I checked, it is different".
     allow_similar: bool = False
     # "outside" = grew out of what strangers wrote (db.OUTSIDE); only settable
     # here. A follow-up names its source and inherits the mark.
     origin: Optional[Literal["outside"]] = None
-    from_task: Optional[int] = None
+    from_task: Optional[int] = Field(None, ge=1, lt=10**15)
 
 
 class TaskUpdate(BaseModel):
@@ -560,16 +560,17 @@ def closeout():
     return out
 
 
-SIMILAR_DAYS = 90
-
-
 @router.post("", status_code=201)
 def create_task(body: TaskCreate, request: Request):
     user = getattr(request.state, "user", None) not in ("internal", "notify")
+    if body.from_task is not None and not tasks_db.get_task(body.from_task):
+        raise HTTPException(404, f"from_task #{body.from_task} not found")
     if getattr(request.state, "user", None) == "internal" and not body.allow_similar:
-        # Strangers must not keep an agent from filing what it found itself.
-        known = [t for t in tasks_db.recent_tasks(SIMILAR_DAYS)
-                 if body.origin == tasks_db.OUTSIDE or t.get("origin") != tasks_db.OUTSIDE]
+        # Strangers must not keep an agent from filing what it found itself
+        # (such a twin never starts by itself: autostart.refusals).
+        origin = tasks_db.inherited_origin(body.origin, body.details, body.from_task)
+        known = [t for t in tasks_db.recent_tasks(similar.DAYS)
+                 if origin == tasks_db.OUTSIDE or t.get("origin") != tasks_db.OUTSIDE]
         hits = similar.find(body.title, known)
         if hits:
             h = hits[0]
@@ -579,8 +580,6 @@ def create_task(body: TaskCreate, request: Request):
                            "erneut senden mit \"allow_similar\": true.",
                 "similar": hits[:3],
             })
-    if body.from_task is not None and not tasks_db.get_task(body.from_task):
-        raise HTTPException(404, f"from_task #{body.from_task} not found")
     return tasks_db.create_task(
         title=body.title.strip(),
         details=body.details,

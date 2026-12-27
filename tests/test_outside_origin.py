@@ -109,11 +109,38 @@ def test_a_stranger_cannot_block_an_agents_finding(env):  # noqa: F811
     assert env.client.post(API, json={"title": "Schrift zu klein", "origin": "outside"}).status_code == 409
 
 
+def test_a_copy_of_it_waits_for_the_users_tap(on):  # noqa: F811
+    """An agent files or extends a task with a stranger's words but without their mark."""
+    src = outside()
+    r = on.client.post(API, json={"title": "Filter vergisst die Auswahl", "details": "kopiert", "repos": ["demo-monitoring"]})
+    assert r.status_code == 201 and r.json()["origin"] is None
+    assert f"ähnelt #{src} aus Nutzer-Feedback" in refused(on, r.json()["id"])
+    db.close_task(src, "doppelt")       # also when that one is put away
+    assert f"ähnelt #{src} aus Nutzer-Feedback" in refused(on, r.json()["id"])
+    assert ask(on, idea(title="Export kürzen")).status_code == 200
+
+
+def test_a_follow_up_is_checked_like_any_repeat(on):  # noqa: F811
+    src = outside()
+    new = {"title": "Sprache einstellbar", "from_task": src}
+    assert on.client.post(API, json=new).status_code == 201
+    r = on.client.post(API, json=new)
+    assert r.status_code == 409 and r.json()["detail"]["similar"][0]["origin"] == "outside"
+    marked = {"title": "Filter vergisst die Auswahl", "details": f"(Folge-Task von #{src}, angelegt vom Lead)"}
+    assert on.client.post(API, json=marked).status_code == 409
+
+
+def test_a_huge_number_is_no_task(env):  # noqa: F811
+    r = env.client.post(API, json={"title": "Rest", "details": f"(Folge-Task von #{'9' * 23}, a)"})
+    assert r.status_code == 201 and r.json()["origin"] is None
+    assert env.client.post(API, json={"title": "Waise", "from_task": 10 ** 23}).status_code == 422
+
+
 def test_client_sends_only_what_is_set(monkeypatch):
     sent = []
     monkeypatch.setattr(tasks_api, "_request", lambda m, p, body=None: sent.append(body))
     tasks_api.create_task("a", "b", 2, ["r"])
     tasks_api.create_task("a", origin="outside")
     tasks_api.create_task("a", from_task=4)
-    assert "origin" not in sent[0] and "from_task" not in sent[0]
+    assert not {"origin", "from_task", "allow_similar"} & set(sent[0])
     assert sent[1]["origin"] == "outside" and sent[2]["from_task"] == 4
