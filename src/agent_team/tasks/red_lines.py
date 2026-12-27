@@ -42,7 +42,7 @@ _WORDS = (
     ("legal", r"^JUR\b|datenschutz|impressum|nutzungsbedingung|\bAGBs?\b|rechtstext|privacy policy|terms of service"),
 )
 # The lead's note is free text: only what can hardly mean anything else.
-_NOTE = r"(?<!kein )(?<!keine )(?<!keinen )(?<!ohne )(echt(es )?geld|live schalten|scharf ?schalten|zahlung auslösen|TRADING_MODE)"
+_NOTE = r"(?<!kein )(?<!keine )(?<!keinen )(?<!ohne )(echt(es )?geld|live[ -]?(strateg|konto|depot|handel)|live schalten|scharf ?schalten|zahlung auslösen|TRADING_MODE)"
 
 
 def words(title: str, note: str = "") -> set[str]:
