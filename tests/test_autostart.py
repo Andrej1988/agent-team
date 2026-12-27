@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from agent_team import projects
@@ -9,7 +11,7 @@ from agent_team.tasks import autoclose, autostart, db
 from test_autoclose import env, iso, sql  # noqa: F401
 
 BODY = {"note": "Preis falsch, heute nachgeprüft.", "complexity": "low", "complexity_reason": "Klein.",
-        "touches": [], "same_topic": [], "question": False}
+        "touches": [], "same_topic": [], "question": False, "later": False}
 
 
 @pytest.fixture()
@@ -77,6 +79,8 @@ REFUSED = {
     "touches unknown": (dict(touches=["rollout"]), {}, "unklar, was"),
     "question": (dict(question=True), {}, "Frage"),
     "question missing": (dict(question=None), {}, "Frage"),
+    "later": (dict(later=True), {}, "später dran"),
+    "later missing": (dict(later=None), {}, "später dran"),
     "same topic": (dict(same_topic=[7]), {}, "#7"),
     "same topic missing": (dict(same_topic=None), {}, "Thema"),
     "live repo": ({}, dict(repos=["demo-swing"]), "Live-Repo"),
@@ -284,3 +288,16 @@ def test_no_agent_sets_a_live_stage_going_either(on, own, status):
                                   "Überweisung anstoßen"])
 def test_risky_words_in_english_and_german(on, text):
     assert "betrifft" in refused(on, idea(title=text))
+
+
+@pytest.mark.parametrize("title,ahead", [
+    ("Ab 7. Januar prüfen, ob das Heft da ist", True), ("Preise ab 30.12. falsch", True), ("Lauf am 3.1.2027 ansehen", True),
+    ("Am 27.12. heute", False), ("Fehler seit 17.12. im Log", False), ("Ausfall am 3. Januar 2026", False),
+    ("Tag 31.2. gibt es nicht", False), ("99. 99. Unsinn", False), ("Python 3.12 und 7 Maile", False), ("Kein Datum", False)])
+def test_a_day_to_come_in_the_title(title, ahead):
+    assert autostart._dated(title, dt.date(2026, 12, 27)) is ahead
+
+
+def test_dated_follow_up_waits(on):
+    day = dt.date.today() + dt.timedelta(days=9)
+    assert "später dran" in refused(on, idea(title=f"Ab {day.day}.{day.month}. nachsehen"))

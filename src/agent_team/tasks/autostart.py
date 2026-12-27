@@ -1,10 +1,12 @@
 """Lead autopilot, fourth part — starts ideas that are clearly needed
 (docs/TASKS-V2.md). Own switch, which needs the autopilot's.
 
-The lead nominates one of its recommendations (``POST …/tasks/<id>/autostart``);
+The lead nominates one of its recommendations, or in the small run a follow-up it
+just made (``POST …/tasks/<id>/autostart``);
 as in ``autoclose.py`` every agent could call that route, so the web app decides
 from what it knows and what it cannot read counts as "no" (``refusals``). A
-refusal is no loss: the idea becomes the usual card with "Freigeben & starten".
+refusal is no loss: the idea becomes the usual card with "Freigeben & starten",
+a follow-up stays an idea for the daily run.
 
 A start is what the user's tap does, no more: planner, then the stages in the
 task's own branch. Release stages, questions and "Übernehmen" stay the user's.
@@ -16,6 +18,7 @@ When the user stops, closes, parks or deletes such a task, the switch goes off.
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 import time
 from typing import Any, Optional
@@ -32,6 +35,9 @@ BUSY = ("refining", "planning", "running")
 # Not "Rollout": nearly every task names its own, and that is a release stage.
 _WORDS = tuple((name, rx) for name, rx in decide._WORDS if name != "Rollout")
 TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
+
+_MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
+_DATE = re.compile(r"\b(\d{1,2})\.\s?(\d{1,2}(?=\.)|(?:" + "|".join(_MONTHS) + r")[a-zä]*)\.?(?:\s?(20\d\d))?", re.I)
 
 
 def load() -> bool:
@@ -62,7 +68,24 @@ def limits(rows: list[dict], now: Optional[float] = None) -> list[str]:
     return [] if ok else [f"Budget: {why}"]
 
 
-def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, question: Any) -> list[str]:
+def _dated(title: str, today: Optional[dt.date] = None) -> bool:
+    """Does the title name a day still to come ("Ab 7. Januar prüfen")? Without
+    a year, the nearest such day counts."""
+    today = today or dt.date.today()
+    for d, m, y in _DATE.findall(title):
+        month = int(m) if m.isdigit() else _MONTHS.index(m[:3].lower()) + 1
+        for year in ([int(y)] if y else [today.year - 1, today.year, today.year + 1]):
+            try:
+                ahead = (dt.date(year, month, int(d)) - today).days
+            except ValueError:
+                continue
+            if ahead > 0 and (y or ahead <= 183):
+                return True
+    return False
+
+
+def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, question: Any,
+             later: Any) -> list[str]:
     """Why this start stays the user's click. ``level`` is the lead's estimate;
     the user's own wins."""
     tid = task["id"]
@@ -85,6 +108,8 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append(f"Aufwand {complexity.LABEL[lv] if lv else 'unbekannt'}")
     if question is not False:
         out.append("es gibt noch eine Frage an dich")
+    if later is not False or _dated(task["title"]):
+        out.append("er ist erst später dran")
     if not isinstance(touches, list) or any(t not in TOUCHES for t in touches):
         out.append("unklar, was der Task berührt")
         touches = []

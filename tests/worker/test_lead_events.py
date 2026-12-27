@@ -211,3 +211,43 @@ def test_the_daily_prompt_kept_its_rules():
     for part in ('"create" a follow-up idea', '"check_later": anything', "Stopped tasks waiting", "Only report what is still"):
         assert p.count(part) == 1
     assert "{follow}" not in p and "SITTING_RULES" not in p and '{"recommend"' in p
+
+
+AUTO = {"touches": [], "same_topic": [], "question": False, "later": False}
+FOLLOW = {"from": 1, "title": "Neu", "details": "d", "covers": ["Rest"], "note": "Klar nötig.", "complexity": "low",
+          "complexity_reason": "Klein.", "auto": AUTO}
+CLOSE = {"id": 1, "note": "n", "did": "d", "why": "w", "open": [], "decision": [], "check_later": ["Lauf ansehen"],
+         "leftover": ["Rest"], "discuss": False}
+
+
+@pytest.mark.parametrize("case,over,entry", [
+    ("started", {}, {}), ("refused", {}, {}),
+    ("not nominated", {"auto": None}, {}), ("no note", {"note": ""}, {}), ("malformed", {"auto": "ja"}, {}),
+    ("later check", {"covers": ["Rest", "Lauf ansehen"]}, {}), ("lists missing", {}, {"check_later": None}),
+    ("not of a finished task", {"from": 2}, {})])
+def test_a_clearly_needed_follow_up_is_nominated_last(world, monkeypatch, case, over, entry):
+    world.rows = [DONE, WAIT]
+    world.answer = {"closeout": [{**CLOSE, **entry}], "waiting": [], "create": [{**FOLLOW, **over}]}
+
+    def post(base, path, body):
+        world.posts.append((path, body))
+        if path.endswith("/autostart"):
+            if case == "refused":
+                raise OSError("409")
+            return {"result": "started"}
+    monkeypatch.setattr(lead, "_post", post)
+    world.tick()
+    paths = [p for p, _ in world.posts]
+    if case in ("started", "refused"):
+        # after the finished task's card, and a refusal brings no card of its own
+        assert paths == ["/api/notify/demo-lead", "/api/tasks/51/autostart"]
+        assert world.posts[-1][1] == {"note": "Klar nötig.", "complexity": "low", "complexity_reason": "Klein.",
+                                      "updated_at": "", **AUTO}
+    else:
+        assert not [p for p in paths if p.endswith("/autostart")]
+
+
+def test_both_prompts_explain_the_start(world):
+    world.tick()
+    for p in (world.prompts[0], lead.build_prompt(LEAD, "x", [], [], "", {}, "", "")):
+        assert p.count('"later": true when') == 1 and "{AUTO}" not in p and '"later": false}' in p

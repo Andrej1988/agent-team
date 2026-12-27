@@ -143,7 +143,8 @@ fertig ist oder auf den User wartet und in seinem Chat eine Stunde Ruhe war.
 
 - Er sieht nur diese Tasks, legt Folge-Ideen zu ihren offenen Punkten an
   (höchstens 6) und macht ihre Karten (bzw. schlägt sie dem Autopiloten vor).
-  Keine Startempfehlungen, keine Zusammenfassung.
+  Klar nötige Folge-Ideen schlägt er zum Selbst-Starten vor (unten). Keine
+  Startempfehlungen, keine Zusammenfassung.
 - Mindestens zwei Stunden Abstand zum letzten Lauf, egal welchem. Was
   inzwischen fertig wird, kommt gesammelt.
 - Ein Stand eines Tasks löst nur einmal aus, auch wenn der Lauf scheitert; den
@@ -226,13 +227,16 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Schließen und Abhaken sagt er nie voraus.
 - **Klare Tasks selbst starten** (`tasks/autostart.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten. Der Lead nennt im täglichen
-  Lauf, welche Empfehlung klar nötig ist (`POST …/tasks/<id>/autostart`), die
+  Lauf, welche Empfehlung klar nötig ist, und im kleinen Lauf, welche der gerade
+  angelegten Folge-Ideen es ist (`POST …/tasks/<id>/autostart`), die
   Web-App prüft: neue Idee; Aufwand niedrig oder mittel; Repos bekannt und nicht
   in `live_repos`; weder der Lead noch der Wortlaut nennt echtes Geld,
   Live-Daten, Löschen, Rechtstexte, Zugangsdaten oder eine Veröffentlichung;
-  keine Frage an den User; nichts Ähnliches in Arbeit; vom User nicht schon
+  keine Frage an den User; nicht erst später dran (Datum
+  oder Ereignis, „später prüfen“); nichts Ähnliches in Arbeit; vom User nicht schon
   weggelegt. Höchstens 3 Starts in 24 Stunden, 2 gleichzeitig, und nur mit Luft
-  im Budget. Sonst kommt die normale Karte. Zuerst steht der Eintrag „Selbst
+  im Budget. Sonst kommt die normale Karte; eine Folge-Idee
+  aus dem kleinen Lauf bleibt für den täglichen liegen. Zuerst steht der Eintrag „Selbst
   gestartet“ im Lead-Chat, dann läuft der Planer. Rückfragen und Release-Stufen
   bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt

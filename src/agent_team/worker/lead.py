@@ -150,7 +150,10 @@ def parse_lead(text: str) -> Optional[dict]:
             prio = c.get("prio")
             create.append({"title": str(c["title"]).strip()[:200], "details": str(c.get("details") or "").strip(),
                            "prio": prio if prio in (1, 2, 3) else 2, "from": c["from"],
-                           "covers": _texts(c.get("covers")),
+                           "covers": _texts(c.get("covers")), "note": str(c.get("note") or "").strip(),
+                           "complexity": str(c.get("complexity") or "").strip(),
+                           "complexity_reason": str(c.get("complexity_reason") or "").strip(),
+                           "auto": c.get("auto") if isinstance(c.get("auto"), dict) else None,
                            "repos": [str(x) for x in (c.get("repos") or []) if isinstance(x, str)]})
     park = []
     for r_ in raw.get("park") or []:
@@ -207,18 +210,31 @@ def parse_lead(text: str) -> Optional[dict]:
 
 
 def autostart(api_base: str, t: dict, r: dict) -> bool:
-    """Nominate a recommendation for a start without the user's tap. False =
-    refused, switched off or an older web app: the card as usual."""
+    """Nominate a recommendation or a new follow-up for a start without the
+    user's tap. False = refused, switched off or an older web app."""
     if not r.get("auto"):
         return False
     try:
         out = _post(api_base, f"/api/tasks/{t['id']}/autostart",
                     {"note": r["note"], **_complexity_fields(r), "updated_at": t.get("updated_at") or "",
-                     **{k: r["auto"].get(k) for k in ("touches", "same_topic", "question")}})
+                     **{k: r["auto"].get(k) for k in ("touches", "same_topic", "question", "later")}})
         return (out or {}).get("result") == "started"
     except Exception as e:  # noqa: BLE001
         log.info("[lead] #%s not started by itself: %s", t["id"], e)
         return False
+
+
+def startable(create: list[dict], closeouts: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
+    """The follow-ups just made that may be nominated for a start: (task, row).
+    One that takes over a later check waits for its date, whatever "auto" says."""
+    checks = {t["id"]: (r.get("raw") or {}).get("check_later") for t, r in closeouts}
+    out = []
+    for c in create:
+        later = checks.get(c["from"])
+        if c.get("task") and c["auto"] and c["note"] and isinstance(later, list) \
+                and not set(c["covers"]) & set(_texts(later)):
+            out.append((c["task"], c))
+    return out
 
 
 def _waiting_key(t: dict) -> str:
@@ -380,13 +396,25 @@ FOLLOW = """  Work or a later check that somebody should really do needs a task,
   - No task has it yet: "create" a follow-up idea ("from": this task) with
     "covers": the points it takes over, copied word for word. One idea for
     points that belong together, not one per point; for a later check put the
-    date or event and what to look at into its details. Nothing starts by
-    itself, the user approves it as usual.
+    date or event and what to look at into its details. You start nothing;
+    without the user's approval only the app may, where "auto" allows it.
   - A task that is not finished yet has it already (read it first): add {"point": word for word,
     "task": number} to this entry's "covered".
   Never do this with a decision, a go-ahead, or a step only the user can do:
   that belongs in "decision". Do not invent work to get a task closed, and do
   not cover a point with a task that is merely about something similar."""
+
+AUTO = """"auto": null, or — only when it is clearly
+needed: a real problem you verified again just now, one obvious way to solve
+it, nothing for the user to weigh — {"touches": every one the work touches out
+of "money" (real money), "live_data" (writes to live data outside its rollout),
+"delete", "legal" (texts with legal meaning), "credentials", "publish" ([] = you
+checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
+checked, none), "question": true when the user must answer something first, else
+false, "later": true when it only makes sense after a date or event still to
+come (a next run, a release, a first use), else false}. The app may then start
+it without the user's tap; its rollout stays theirs. New features, matters of
+taste, cost or priority: null."""
 
 STILL_TRUE = """Only report what is still true NOW: the watchdog report and logs cover a past
 window — before you mention a finding, check the current logs / state and the
@@ -456,15 +484,7 @@ change, small fix or clearly scoped feature is low; new logic across a few
 files, or a backtest with known tooling, is medium; new models/strategies,
 data pipelines with subtle correctness risk, architecture or anything
 touching production, live systems or money is high. When unsure, take the higher level.
-Each recommendation also carries "auto": null, or — only when it is clearly
-needed: a real problem you verified again just now, one obvious way to solve
-it, nothing for the user to weigh — {{"touches": every one the work touches out
-of "money" (real money), "live_data" (writes to live data outside its rollout),
-"delete", "legal" (texts with legal meaning), "credentials", "publish" ([] = you
-checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
-checked, none), "question": true when the user must answer something first, else
-false}}. The app may then start it without the user's tap; its rollout stays
-theirs. New features, matters of taste, cost or priority: null.
+Each recommendation also carries {AUTO}
 For the just-finished tasks: create an idea for each follow-up
 they explicitly name (a "Folgetask", an open point the review left, an
 inventory of remaining work) unless it already exists as an idea — check
@@ -499,7 +519,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false}}}}, {{"id": 13, "note": "...", "complexity": "high", "complexity_reason": "...", "auto": null}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}, {{"id": 13, "note": "...", "complexity": "high", "complexity_reason": "...", "auto": null}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -600,7 +620,7 @@ class Sitting:
 
 
 async def _create_follow_ups(sid: str, rows: list[dict], most: int) -> tuple[list[dict], dict, dict]:
-    """(created tasks, from-task -> titles that were cut off or failed,
+    """(created tasks, also as ``task`` in their row; from-task -> titles that were cut off or failed,
     from-task -> the {point, task} pairs the new ones take over)."""
     created: list[dict] = []
     not_created: dict[int, list[str]] = {}
@@ -614,6 +634,7 @@ async def _create_follow_ups(sid: str, rows: list[dict], most: int) -> tuple[lis
                                         f"{c['details']}\n\n{FOLLOW_MARK}{c['from']}, angelegt vom Lead)",
                                         c["prio"], c["repos"])
             created.append(t)
+            c["task"] = t
             made.setdefault(c["from"], []).extend(_claims([{"point": p, "task": t["id"]} for p in c["covers"]]))
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] create follow-up failed: %s", sid, e)
@@ -747,20 +768,28 @@ edits, no git mutations, no deploys, never print secrets).
 ## Output contract
 {SITTING_RULES.format(follow=FOLLOW)}
 
+Every "create" entry also carries {AUTO}
+With "auto" it needs a "note" (two German sentences for the phone: why it is
+needed now and what will be done) and "complexity": "low" | "medium" | "high"
+with "complexity_reason" (one short German sentence): a small, clearly scoped
+fix is low; new logic across a few files is medium; subtle data work,
+architecture, production or money is high. When unsure, the higher level.
+
 {STILL_TRUE}
 End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}]}}
+{{"waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"], "auto": null}}, {{"from": 21, "title": "...", "details": "...", "prio": 2, "repos": ["..."], "covers": ["..."], "note": "...", "complexity": "low", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}]}}
 ```
 """
 
 
 async def run_events(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str,
                      ids: Iterable[int]) -> None:
-    """Card (or nominate) the tasks that just finished or stopped. No summary
-    message: the cards say it all. ``last_run`` stays the daily run's."""
+    """Card (or nominate) the tasks that just finished or stopped, and nominate
+    clearly needed follow-ups for a start; one the app refuses stays an idea for
+    the daily run. No summary message: the cards say it all. ``last_run`` stays the daily run's."""
     sid = str(scout["id"])
     state = scouts.load_state(control, sid)
     sitting = Sitting(control, sid, state)
@@ -785,12 +814,14 @@ async def run_events(scout: dict, team_dir: Path, control: Path, label: str, cwd
         return
     closeouts, waitings = sitting.answered(out)
     done_ids = {t["id"] for t in sitting.done}
-    created, not_created, made = await _create_follow_ups(
-        sid, [c for c in out["create"] if c["from"] in done_ids], EVENT_CREATE_MAX)
+    create = [c for c in out["create"] if c["from"] in done_ids]
+    created, not_created, made = await _create_follow_ups(sid, create, EVENT_CREATE_MAX)
     closed = await _post_closeouts(api_base, str(scout["channel"]), sitting, closeouts, created, not_created, made)
     await _post_waitings(api_base, str(scout["channel"]), sitting, waitings)
-    log.info("[lead %s] small run done: %d closeouts (%d closed), %d waiting, follow-ups %s", sid, len(closeouts),
-             len(closed), len(waitings), [t["id"] for t in created])
+    # Last: a task is closed on follow-ups that are still ideas, and its card comes first.
+    started = [t["id"] for t, c in startable(create, closeouts) if await asyncio.to_thread(autostart, api_base, t, c)]
+    log.info("[lead %s] small run done: %d closeouts (%d closed), %d waiting, follow-ups %s, started %s", sid,
+             len(closeouts), len(closed), len(waitings), [t["id"] for t in created], started)
 
 
 async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str) -> None:

@@ -472,7 +472,7 @@ def test_lead_run_starts_what_the_app_lets_it(tmp_path, monkeypatch, case):
     team = tmp_path / "team"
     (team / "scouts").mkdir(parents=True)
     monkeypatch.setattr(lead.pipeline, "load_role", lambda r: type("R", (), {"body": "LEAD"})())
-    auto = {"touches": [], "same_topic": [], "question": False}
+    auto = {"touches": [], "same_topic": [], "question": False, "later": False}
     ideas = [{"id": i, "status": s, "prio": 2, "title": t, "details": "", "updated_at": "u"}
              for i, s, t in ((1, "new", "A"), (2, "new", "B"), (3, "backlog", "C"))]
     monkeypatch.setattr(lead.tasks_api, "list_tasks", lambda *a: ideas)

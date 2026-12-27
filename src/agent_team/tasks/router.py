@@ -803,6 +803,7 @@ class AutostartBody(ProposeBody):
     touches: Optional[list[str]] = Field(None, max_length=10)      # autostart.TOUCHES; [] = checked, none
     same_topic: Optional[list[int]] = Field(None, max_length=20)   # tasks under way on the same topic
     question: Optional[bool] = None                                # must the user answer something first?
+    later: Optional[bool] = None                                   # does it have to wait for a date or event?
     updated_at: str = Field(..., max_length=64)                    # the task the lead looked at
 
 
@@ -822,7 +823,8 @@ async def autostart_task(task_id: int, body: AutostartBody):
         def why_not(task: Optional[dict], level: Optional[str]) -> list[str]:
             if not task:
                 return ["Task fehlt"]
-            return autostart.refusals(task, note, level, body.touches, body.same_topic, body.question)
+            return autostart.refusals(task, note, level, body.touches, body.same_topic, body.question,
+                                      body.later)
 
         refused = why_not(t, body.complexity)
         if t.get("updated_at") != body.updated_at:
