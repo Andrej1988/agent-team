@@ -377,11 +377,15 @@ answered) and write one "closeout" entry per task:
   leftovers are not "open" — mention them in the note at most.
 - Every entry also carries three lists, always all of them ([] = you checked,
   nothing there), and "discuss" as true or false:
-  "decision": anything the user could still choose, answer or allow — also
-  when you think it can stay as it is; "check_later": anything somebody should
+  "decision": a real choice only the user can make, where a different answer
+  would change something (money, risk, taste, deleting data, a go-ahead for
+  something live, two ways with different results); not a nod to what checked
+  facts already settle, that goes into "why"; in doubt it is a decision;
+  "check_later": anything somebody should
   look at later because it will come (next run, a date, first normal use), or
   a change to normal use that never ran for real;
-  "leftover": known remaining errors or work without a task.
+  "leftover": known remaining errors or work without a task, also useful
+  extras "only if wanted" (the user decides when starting them).
   Fill them honestly: a task may be closed without asking the user when
   "decision" is empty and every other point has a task that takes care of it;
   everything else is their card. Whatever the summary asks

@@ -175,7 +175,10 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   (`covered`: Punkt und Task-Nummer). Die Web-App prüft, dass jeder Punkt aus
   `check_later` und `leftover` beider Quellen einen Task hat, der existiert und
   weder erledigt noch geschlossen ist. Der Eintrag im Lead-Chat zeigt die Zuordnung. Ob der
-  Task inhaltlich passt, beurteilt nur der Lead. Ein Punkt in `decision` bleibt
+  Task inhaltlich passt, beurteilt nur der Lead. Eine Entscheidung ist nur, was mit einer
+  anderen Antwort anders ausginge (Geld, Risiko, Geschmack, Löschen, Live-Freigabe);
+  was geprüfte Fakten schon klären, steht als Tatsache in der Zusammenfassung, und
+  „nur wenn gewünscht“ ist ein Rest für einen Folge-Task. Ein Punkt in `decision` bleibt
   immer die Karte des Users.
 - **Prüfungen in der Web-App**, unbekannt zählt als Nein: alle Stufen fertig und
   bestanden; Branch übernommen; danach eine bestandene Release-Stufe oder

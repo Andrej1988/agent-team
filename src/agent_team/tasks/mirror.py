@@ -365,12 +365,20 @@ _SAVE_DONE = """First save it with the "save summary" route from your rules, bod
 and then answer with the text. The three lists decide whether the task may be
 closed without asking the user, so fill them honestly, short German phrases,
 one per point:
-- decision: anything the user could still choose, answer or allow, including
-  "only if you want" and "can stay as it is" where they were not asked.
+- decision: a real choice only the user can make, where a different answer
+  would change something: money, risk, taste, deleting data, a go-ahead for
+  something live, or two ways with different results. Name both ways. NOT a
+  decision: asking for a nod to what the facts already settle. A target that
+  was missed only on paper, with a cause you checked and that is wanted (e.g.
+  75 % instead of 80 %, because the rest is left out on purpose), is a fact for
+  "Geprüft", and your text does not ask about it. If the cause is not checked
+  or not wanted, it is a leftover.
 - check_later: anything somebody should look at later because it will come (the
   next run, a date, the first normal use), and a change to normal use that
   never ran for real.
 - leftover: known remaining errors or work, also ones you only came across,
+  work that still needs a task of its own, and useful extras ("only if
+  wanted"): the user decides when that task starts, so it is no decision here,
   unless a task for it exists (then name its number in the text only).
 Whatever your text asks somebody to do, watch, try or decide is in a list too,
 also when the text calls it small, optional or unrelated. The same goes for
@@ -383,7 +391,8 @@ tested with a simulated fault, watching in general without an event or date,
 backups kept for a way back, and taking over the branch, pushing and deploying
 (the app knows those). Your own temporary files and containers: remove them
 now instead of naming them.
-In doubt whether a point is one or the other: name it.
+In doubt whether a point matters: name it. In doubt whether the user's answer
+would change something: it is a decision.
 All three keys must be sent; an empty list means you checked and there is
 nothing."""
 
