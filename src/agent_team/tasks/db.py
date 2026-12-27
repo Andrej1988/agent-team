@@ -264,6 +264,8 @@ def _ensure_db() -> Path:
             # because its run was cut off (worker restart).
             cx.execute("ALTER TABLE task_stages ADD COLUMN session_attempt INTEGER")
             cx.execute("ALTER TABLE task_stages ADD COLUMN session_cuts INTEGER NOT NULL DEFAULT 0")
+            # Stages running during this update can go on in their session, too.
+            cx.execute("UPDATE task_stages SET session_attempt=attempt WHERE status='running' AND session_id IS NOT NULL")
         if scols and "ask_json" not in scols:
             # What explains the question of an awaiting stage (_ask_json).
             cx.execute("ALTER TABLE task_stages ADD COLUMN ask_json TEXT")
@@ -1942,9 +1944,9 @@ def set_stage_session(
     with _connect() as cx:
         cur = cx.execute(
             "UPDATE task_stages SET session_id=?, session_backend=COALESCE(?, session_backend), "
-            "session_cuts=CASE WHEN session_attempt=attempt THEN session_cuts+1 ELSE 0 END, session_attempt=attempt, "
+            "session_cuts=CASE WHEN session_attempt=attempt AND session_id=? THEN session_cuts+1 ELSE 0 END, session_attempt=attempt, "
             "updated_at=? WHERE task_id=? AND seq=? AND attempt=?",
-            (session_id, (backend or None), now, task_id, seq, attempt),
+            (session_id, (backend or None), session_id, now, task_id, seq, attempt),
         )
         return cur.rowcount > 0
 

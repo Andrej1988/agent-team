@@ -1056,6 +1056,6 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
              + (f", {len(created)} neue Folge-Ideen" if created else "")
              + (f", {len(fixes)} Watchdog-Fix" if fixes else ""))
     try:
-        await asyncio.to_thread(scouts._notify, api_base, channel, title, "\n\n".join(lines), f"lead:{sid}")
+        await asyncio.to_thread(scouts._notify_patient, api_base, channel, title, "\n\n".join(lines), f"lead:{sid}")
     except Exception as e:  # noqa: BLE001
         log.warning("[lead %s] channel notify failed: %s", sid, e)

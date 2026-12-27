@@ -56,7 +56,7 @@ class _Client:
                                 num_turns=0 if text is None else 1, session_id="s")
 
 
-def _run(monkeypatch, answers, client=None, **more):
+def _run(monkeypatch, answers, client=None, complete_fn=None, **more):
     client = client or _Client(answers)
     monkeypatch.setattr(worker, "ClaudeSDKClient", lambda options: client)
 
@@ -69,7 +69,7 @@ def _run(monkeypatch, answers, client=None, **more):
         {"id": 1, "title": "t"}, kind="stage_2", prompt="p", options=worker.ClaudeAgentOptions(),
         extract=lambda full: pipeline.extract_last_section(full, pipeline.STAGE_RESULT_MARKER),
         require_marker=pipeline.STAGE_RESULT_MARKER,
-        complete_fn=lambda tid, text: done.append(text), fail_fn=lambda *a: failed.append(a),
+        complete_fn=complete_fn or (lambda tid, text: done.append(text)), fail_fn=lambda *a: failed.append(a),
         no_output_msg="none", complete_label="complete", complete_field="result_chars", backend="claude", **more))
     return client, done, failed
 
@@ -136,3 +136,24 @@ def test_the_session_is_reported_once_per_run(monkeypatch):
     seen = []
     _run(monkeypatch, [], Inits(["ich melde mich", RESULT]), on_session=lambda *a: seen.append(a))
     assert seen == [("s1", "claude")]
+
+
+def test_only_stages_are_told_about_the_verdict_wait(monkeypatch):
+    client, _, _ = _run(monkeypatch, ["ich melde mich", RESULT])
+    assert "`wait`" not in client.queries[1]             # plan, refine, merge repair
+    client, _, _ = _run(monkeypatch, ["ich melde mich", RESULT], on_session=lambda *a: None)
+    assert "`wait`" in client.queries[1]
+    ask = {"tool_name": "Bash", "tool_input": {"command": "x", "run_in_background": True}}
+    for stage in (False, True):
+        hook = next(m for m in worker.headless_hooks(stage)["PreToolUse"] if m.matcher == "Bash").hooks[0]
+        reason = asyncio.run(hook(ask, None, None))["hookSpecificOutput"]["permissionDecisionReason"]
+        assert ("`wait`" in reason) is stage
+
+
+@pytest.mark.parametrize("error,fails", [(worker.tasks_api.TasksApiError("connection failed"), False), (TimeoutError(), False),
+                                         (worker.tasks_api.TasksApiError("400", status=400), True), (KeyError("x"), True)])
+def test_a_result_that_found_no_web_app_does_not_fail_the_stage(monkeypatch, error, fails):
+    def complete(*_a):
+        raise error
+    _, _, failed = _run(monkeypatch, [RESULT], complete_fn=complete)
+    assert bool(failed) is fails

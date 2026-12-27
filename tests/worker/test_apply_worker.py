@@ -196,7 +196,7 @@ def test_a_cut_off_apply_is_reported_until_the_message_arrives_and_never_resumed
     answers, sent = [False, True], []
     monkeypatch.setattr(worker, "_applying", set())
     monkeypatch.setattr(worker, "_cut_off_tried", {})
-    monkeypatch.setattr(worker, "_notify_task", lambda tid, title, text, b=None: sent.append((tid, title, b))
+    monkeypatch.setattr(worker, "_notify_task", lambda tid, title, text, b=None, once=False: sent.append((tid, title, b))
                         or answers.pop(0))
     worker._apply_marker(7).parent.mkdir(parents=True, exist_ok=True)
     worker._apply_marker(7).touch()

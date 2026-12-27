@@ -10,7 +10,9 @@ process and sets each bot's project URL around its calls.
 
 from __future__ import annotations
 
+import errno
 import os
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -74,7 +76,27 @@ def _request(method: str, path: str, payload: Optional[dict] = None) -> Any:
 # A deploy restarts the web app while the workers go on: what they report must
 # not get lost in that gap.
 RETRY_S: tuple[float, ...] = (5, 15, 40, 90, 150)
-SHORT_RETRY_S: tuple[float, ...] = (2, 5, 15)   # where somebody waits for the answer
+SHORT_RETRY_S: tuple[float, ...] = (2, 5, 15, 30, 40)   # where something waits for the answer
+
+
+def never_sent(e: BaseException) -> bool:
+    """The web app was not there at all, so a repeat cannot do it twice."""
+    if isinstance(e, TasksApiError):
+        e = e.__cause__ or e
+    reason = getattr(e, "reason", e)
+    return (isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+            or getattr(reason, "errno", None) in (errno.EHOSTUNREACH, errno.ENETUNREACH))
+
+
+def when_back(fn, *args) -> Any:
+    """``fn(*args)``, repeated only while the web app is not there."""
+    for wait in (*RETRY_S, None):
+        try:
+            return fn(*args)
+        except (TasksApiError, OSError) as e:
+            if wait is None or not never_sent(e):
+                raise
+            time.sleep(wait)
 
 
 def _patient(method: str, path: str, payload: Optional[dict] = None,

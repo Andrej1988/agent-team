@@ -7,8 +7,8 @@ queue directory that only this web app mounts:
 
 * ``status.json`` (written by the deployer): deployed commit, the branch head,
   commits in between, the last job with its log.
-* ``force.json`` (written here on a click): ``{id, by, ts}`` — the running job
-  ``id`` stops waiting and restarts what is left, whatever still runs there.
+* ``force.json`` (written here on a click): ``{id, scope, by, ts}`` — the running
+  job ``id`` stops waiting: ``chat`` = for chat answers, ``workers`` = for work in the projects.
 * ``request.json`` (written here on a click): ``{id, by, commit, ts, wait}`` —
   the deployer builds exactly that commit, the one the user saw; ``wait``
   (default) lets running stages finish first, ``false`` restarts at once.
@@ -119,10 +119,13 @@ async def deploy_force(request: Request) -> dict:
         raise HTTPException(403, "only the user can deploy")
     body = await request.json()
     job = _read("status.json").get("job") or {}
+    scope = body.get("scope")
+    if scope not in ("chat", "workers"):
+        raise HTTPException(400, "scope: chat | workers")
     if job.get("state") != "running" or not job.get("id") or body.get("id") != job["id"]:
         raise HTTPException(409, "Dieser Deploy läuft nicht mehr — Seite neu laden")
     tmp = DEPLOY_DIR / "force.json.tmp"
-    tmp.write_text(json.dumps({"id": job["id"], "by": user, "ts": time.time()}), encoding="utf-8")
+    tmp.write_text(json.dumps({"id": job["id"], "scope": scope, "by": user, "ts": time.time()}), encoding="utf-8")
     os.replace(tmp, DEPLOY_DIR / "force.json")
     return {"forced": job["id"]}
 

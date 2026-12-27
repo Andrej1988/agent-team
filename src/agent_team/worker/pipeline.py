@@ -53,16 +53,18 @@ HEADLESS_DISALLOWED_TOOLS: tuple[str, ...] = ("Monitor", "ScheduleWakeup", "Cron
 NO_BACKGROUND_REASON = (
     "No background jobs here: this run is headless and nothing wakes you up after your turn. "
     "Run it in the foreground (Bash timeout up to 600000 ms; repeat the wait if it takes longer), "
-    "or start it detached with docker and wait for it in the foreground (`docker wait`, or a loop with a timeout). "
-    "Expected to run longer than about 20 more minutes: do not sit it out, end the stage with verdict `wait` (see "
-    "\"Waiting for a time window or a long job\")."
+    "or start it detached with docker and wait for it in the foreground (`docker wait`, or a loop with a timeout)."
+)
+# Added for stages only: plans, refinements and merge repairs have no verdict `wait`.
+PARK_HINT = (
+    " A detached container that needs more than about 20 more minutes: do not sit it out, end the stage with its "
+    "result block and verdict `wait` (see \"Waiting for a time window or a long job\")."
 )
 WAIT_NUDGE = (
     "[Automatic message from the worker] Your turn ended without the `{marker}` block, so this stage "
     "cannot finish. Nothing wakes you up after your turn: background jobs, Monitor and \"I'll report back\" "
     "do not work here. If you are waiting for something, wait for it now in the foreground (Bash with a "
-    "timeout up to 600000 ms, repeated if needed), finish the work, and end with the `{marker}` block. For a detached "
-    "container that still needs more than about 20 minutes, end with the `{marker}` block and verdict `wait` instead."
+    "timeout up to 600000 ms, repeated if needed), finish the work, and end with the `{marker}` block."
 )
 
 # Autopilot level that also chains implement stages on live-bot repos
@@ -602,6 +604,8 @@ def build_cut_prompt(tid: int, stage: dict, answer: str, *, release: bool, fresh
         "logs and results before you start anything. Still running: wait for it, never start the same job next to it.",
         "- Commands, scripts, loops and `nohup` jobs that ran inside this container are dead, and files under `/tmp` "
         "are gone. Work that ended without its result has to be done again: finish it, do not just report it.",
+        "- A container job that needs more than about 20 more minutes: do not sit it out, end with verdict `wait` and "
+        "`wait_until` = its expected end (date and time).",
         "- Before you repeat anything with a lasting effect (database write, deploy, restart, commit), check whether "
         "it already took effect.",
     ]

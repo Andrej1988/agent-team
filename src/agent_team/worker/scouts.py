@@ -347,6 +347,11 @@ def _notify(api_base: str, channel: str, title: str, text: str, source: str, lev
     urllib.request.urlopen(req, timeout=15).read()
 
 
+def _notify_patient(*args) -> None:
+    """``_notify`` that waits while the web app restarts (blocks: run in a thread)."""
+    tasks_api.when_back(_notify, *args)
+
+
 async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str) -> None:
     sid = str(scout["id"])
     state = load_state(control, sid)
@@ -424,7 +429,7 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
             continue
         try:
             t = await asyncio.to_thread(
-                tasks_api.create_task, p["title"],
+                tasks_api.when_back, tasks_api.create_task, p["title"],
                 f"{p['details']}\n\n(Vorschlag des Scouts {sid})", p["prio"], p["repos"])
         except tasks_api.TasksApiError as e:
             sim = (e.detail.get("similar") or [None])[0] if isinstance(e.detail, dict) else None
@@ -445,13 +450,13 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
     body = report_body(text) if scout.get("post_report") else ""
     if body and channel:
         try:
-            await asyncio.to_thread(_notify, api_base, channel, f"Bericht ({sid})", body, f"scout:{sid}")
+            await asyncio.to_thread(_notify_patient, api_base, channel, f"Bericht ({sid})", body, f"scout:{sid}")
         except Exception as e:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
     if infos and channel:
         text = "\n\n".join(f"{p['title']}\n{p['details'][:600]}" for p in infos)
         try:
-            await asyncio.to_thread(_notify, api_base, channel, f"Info ({sid})", text, f"scout:{sid}")
+            await asyncio.to_thread(_notify_patient, api_base, channel, f"Info ({sid})", text, f"scout:{sid}")
         except Exception as e:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
     if created and channel:
@@ -460,7 +465,7 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
                 "schlägt dir im Lead-Kanal vor, was als Nächstes starten soll.")
         text = "\n\n".join(lines) + "\n\n" + tail + " Antworte hier, um sie zu besprechen."
         try:
-            await asyncio.to_thread(_notify, api_base, channel, f"{len(created)} neue Vorschläge ({sid})",
+            await asyncio.to_thread(_notify_patient, api_base, channel, f"{len(created)} neue Vorschläge ({sid})",
                                     text, f"scout:{sid}")
         except Exception as e:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
@@ -469,14 +474,14 @@ async def run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd:
                            for p, t in repeats)
         text += "\n\nKein neuer Task angelegt. Ist das etwas Neues, ergänze den genannten Task oder sag es hier."
         try:
-            await asyncio.to_thread(_notify, api_base, channel, f"Erneut gemeldet ({sid})", text, f"scout:{sid}")
+            await asyncio.to_thread(_notify_patient, api_base, channel, f"Erneut gemeldet ({sid})", text, f"scout:{sid}")
         except Exception as e:
             log.warning("[scout %s] channel notify failed: %s", sid, e)
     if not created and not infos and not repeats and not body and channel:
         # Each role has its own chat now (User 2026-11-01): a run that found
         # nothing says so, so the chat shows what the role has been doing.
         try:
-            await asyncio.to_thread(_notify, api_base, channel, f"Lauf fertig ({sid})",
+            await asyncio.to_thread(_notify_patient, api_base, channel, f"Lauf fertig ({sid})",
                                     "Nichts Neues gefunden — keine Vorschläge.", f"scout:{sid}")
         except Exception as e:
             log.warning("[scout %s] channel notify failed: %s", sid, e)

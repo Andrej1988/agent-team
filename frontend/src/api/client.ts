@@ -117,7 +117,7 @@ export const api = {
   deploy: {
     status: () => get<DeployStatus>('/api/deploy'),
     start: (commit: string, wait = true) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit, wait }),
-    force: (id: string) => send<{ forced: string }>('/api/deploy/force', 'POST', { id }),
+    force: (id: string, scope: 'chat' | 'workers') => send<{ forced: string }>('/api/deploy/force', 'POST', { id, scope }),
   },
   projects: () => get<ProjectInfo[]>('/api/projects'),
   leadAutopilot: {

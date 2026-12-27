@@ -1254,3 +1254,18 @@ def test_wait_card_says_when_and_offers_to_go_on(db, monkeypatch):
     assert len(cards) == 1 and "wartet bis 15.12. um 22:10" in cards[0]["title"]
     attempt = next(s["attempt"] for s in stages if s["seq"] == seq)
     assert any(a["data"] == f"opt:{tid}:{seq}:{attempt}:0" for a in mirror.available_actions(task, stages))
+
+
+def test_the_update_lets_running_stages_go_on(db):
+    t, _ = make_pipeline(db, ["quant"])
+    db.request_next_stage(t["id"])
+    db.set_stage_session(t["id"], 1, 1, "sess-1", "claude")
+    with db._connect() as cx:
+        cx.execute("ALTER TABLE task_stages DROP COLUMN session_attempt")
+        cx.execute("ALTER TABLE task_stages DROP COLUMN session_cuts")
+    db._ensured.clear()
+    st = _stages(db, t["id"])[1]
+    assert (st["session_attempt"], st["session_cuts"]) == (1, 0)
+    db.set_stage_session(t["id"], 1, 1, "sess-1", "claude")
+    db.set_stage_session(t["id"], 1, 1, "sess-2", "claude")     # the old one was dead: a new one starts at 0
+    assert _stages(db, t["id"])[1]["session_cuts"] == 0

@@ -104,12 +104,17 @@ function DeploySection() {
     } catch (e) { setErr(String(e)) }
   }
   const job = st.job
-  const force = async () => {
-    if (!job || !window.confirm('Trotzdem neu starten? Laufende Stufen werden unterbrochen. Ein Rollout oder „Übernehmen“ kann dabei halb fertig stehen bleiben.')) return
-    setErr(null)
-    try { await api.deploy.force(job.id); await load() } catch (e) { setErr(String(e)) }
-  }
   const services = Object.entries(job?.services ?? {})
+  // First web and chat wait for chat answers, then the projects for their work:
+  // one tap never cuts off what was not on the screen yet.
+  const chatPhase = services.some(([n, s]) => !n.startsWith('agent-team-worker-') && s.state === 'waiting')
+  const careful = services.some(([, s]) => s.careful)
+  const force = async () => {
+    if (!job || !window.confirm(chatPhase ? 'Laufende Chat-Antwort abbrechen und Web und Chat jetzt neu starten? Die Projekte warten weiter auf ihre Arbeiten.'
+      : `Trotzdem neu starten? Laufende Stufen werden unterbrochen und machen danach weiter.${careful ? ' Achtung: Ein Rollout oder „Übernehmen“ läuft und kann halb fertig stehen bleiben.' : ''}`)) return
+    setErr(null)
+    try { await api.deploy.force(job.id, chatPhase ? 'chat' : 'workers'); await load() } catch (e) { setErr(String(e)) }
+  }
   const when = (t?: number) => (t ? new Date(t * 1000).toLocaleString('de-DE') : '')
   return (
     <section className="rounded-lg border border-slate-700 bg-slate-800/60 p-4">
@@ -183,7 +188,7 @@ function DeploySection() {
           )}
           {job.state === 'running' && services.some(([, s]) => s.state === 'waiting') && (
             <button onClick={force} className="mr-3 mt-1 rounded border border-rose-600 px-2 py-1 text-xs text-rose-200 hover:bg-rose-900/40">
-              Trotzdem neu starten
+              {chatPhase ? 'Nicht auf den Chat warten' : 'Trotzdem neu starten'}
             </button>
           )}
           <button onClick={() => setShowLog(!showLog)} className="text-xs text-slate-400 underline">{showLog ? 'Log ausblenden' : 'Log anzeigen'}</button>

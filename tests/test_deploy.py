@@ -83,11 +83,12 @@ def test_docker_env(monkeypatch):
 def test_force_is_the_users_and_only_for_the_running_job(monkeypatch, tmp_path):
     running = {"job": {"id": "j1", "state": "running"}}
     c = _client(monkeypatch, tmp_path, running)
-    for who, body, want in (("internal", {"id": "j1"}, 403), ("notify", {"id": "j1"}, 403), ("me", {"id": "j0"}, 409),
-                            ("me", {}, 409)):
+    for who, body, want in (("internal", {"id": "j1", "scope": "chat"}, 403), ("notify", {"id": "j1", "scope": "chat"}, 403),
+                            ("me", {"id": "j0", "scope": "chat"}, 409), ("me", {"scope": "workers"}, 409), ("me", {"id": "j1"}, 400)):
         assert c.post("/api/deploy/force", json=body, headers={"x-user": who}).status_code == want
     assert not (tmp_path / "force.json").exists()
-    assert c.post("/api/deploy/force", json={"id": "j1"}, headers={"x-user": "me"}).status_code == 200
-    assert json.loads((tmp_path / "force.json").read_text())["id"] == "j1"
+    assert c.post("/api/deploy/force", json={"id": "j1", "scope": "chat"}, headers={"x-user": "me"}).status_code == 200
+    d = json.loads((tmp_path / "force.json").read_text())
+    assert (d["id"], d["scope"]) == ("j1", "chat")
     c = _client(monkeypatch, tmp_path, {"job": {"id": "j1", "state": "done"}})
-    assert c.post("/api/deploy/force", json={"id": "j1"}, headers={"x-user": "me"}).status_code == 409
+    assert c.post("/api/deploy/force", json={"id": "j1", "scope": "chat"}, headers={"x-user": "me"}).status_code == 409

@@ -552,14 +552,17 @@ def _is_readonly_run(kind: str, options: ClaudeAgentOptions) -> bool:
 
 async def _safe_append(task_id: int, kind: str, event: dict) -> None:
     try:
-        await asyncio.to_thread(tasks_api.append_event, task_id, kind, event)
+        if event.get("event") == "result":      # carries the cost for the budget
+            await asyncio.to_thread(tasks_api.when_back, tasks_api.append_event, task_id, kind, event)
+        else:
+            await asyncio.to_thread(tasks_api.append_event, task_id, kind, event)
     except Exception:
         log.exception(
             "[task %s] failed to append %s event %s", task_id, kind, event.get("event")
         )
 
 
-def headless_hooks() -> dict:
+def headless_hooks(stage: bool = False) -> dict:
     """PreToolUse hooks for worker runs: the deploy guard (if configured) and
     no background Bash — nobody resumes the agent once its turn is over."""
     from claude_agent_sdk import HookMatcher
@@ -567,12 +570,20 @@ def headless_hooks() -> dict:
     async def no_background(input_data: dict, tool_use_id, context):
         if ((input_data or {}).get("tool_input") or {}).get("run_in_background"):
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": pipeline.NO_BACKGROUND_REASON}}
+                                           "permissionDecisionReason": pipeline.NO_BACKGROUND_REASON
+                                           + (pipeline.PARK_HINT if stage else "")}}
         return {}
 
     return {"PreToolUse": [*guard.sdk_matchers(), HookMatcher(matcher="Bash", hooks=[no_background]),
                            HookMatcher(matcher=mcp_guard.MATCHER, hooks=[mcp_guard.headless_hook],
                                        timeout=mcp_guard.HOOK_TIMEOUT_S, on_failure="block")]}
+
+
+def _stays_running(kind: str, e: Exception) -> bool:
+    """A stage whose result found no web app is not failed: it stays running
+    and the next poll asks its session for the result again."""
+    return (kind.startswith("stage_") and getattr(e, "status", None) is None
+            and isinstance(e, (tasks_api.TasksApiError, OSError, http.client.HTTPException)))
 
 
 class DeadResume(Exception):
@@ -731,7 +742,8 @@ async def _run_agent_session(
                     and require_marker not in so_far
                     and not _limit_phrase_in_text(so_far, final_text_parts[-1] if final_text_parts else "")):
                 nudged = True
-                pending = pipeline.WAIT_NUDGE.format(marker=require_marker)
+                pending = pipeline.WAIT_NUDGE.format(marker=require_marker) + (
+                    pipeline.PARK_HINT if on_session is not None else "")    # only stages can wait
                 log.info("[task %s] %s ended without %r — nudging once", tid, kind, require_marker)
                 await _safe_append(tid, kind, _event("user_reply", text=pending))
     except Exception as e:
@@ -861,6 +873,8 @@ async def _run_agent_session(
     except Exception as e:
         log.exception("[task %s] %s complete POST failed", tid, kind)
         await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {e}"))
+        if _stays_running(kind, e):
+            return None, full
         try:
             await asyncio.to_thread(fail_fn, tid, str(e))
         except Exception:
@@ -1039,6 +1053,8 @@ async def _run_codex_agent_session(
     except Exception as exc:
         log.exception("[task %s] %s complete POST failed", tid, kind)
         await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {exc}"))
+        if _stays_running(kind, exc):
+            return None, full
         await asyncio.to_thread(fail_fn, tid, str(exc))
         return None, full
 
@@ -1432,7 +1448,7 @@ async def stage_one(task: dict, stage: dict) -> None:
     disallowed = pipeline.stage_disallowed_tools(role.kind, task, role.id, CONFIRM_ROLES)
     opt_kwargs: dict = dict(
         permission_mode="bypassPermissions",
-        hooks=headless_hooks(),
+        hooks=headless_hooks(stage=True),
         max_buffer_size=SDK_MAX_BUFFER_BYTES,
         cwd=cwd,
         model=model,
@@ -1854,7 +1870,8 @@ def _live_untouched(e: Exception) -> bool:
     return isinstance(e, workspace.GitError) and not isinstance(e, workspace.GitTimeout)
 
 
-def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -> bool:
+def _notify_task(tid: int, title: str, text: str, buttons: list | None = None, *, once: bool = False) -> bool:
+    """Waits while the web app restarts; ``once`` for callers that must not block."""
     body = {"title": title[:200], "text": text[:3500] or title, "source": "pipeline"}
     if buttons:
         body["buttons"] = buttons
@@ -1862,7 +1879,9 @@ def _notify_task(tid: int, title: str, text: str, buttons: list | None = None) -
                                  data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
-        urllib.request.urlopen(req, timeout=20).close()
+        def send() -> None:
+            urllib.request.urlopen(req, timeout=20).close()
+        send() if once else tasks_api.when_back(send)
         return True
     except Exception as e:  # noqa: BLE001
         log.warning("[task %s] chat notice failed: %s", tid, e)
@@ -1893,7 +1912,7 @@ def _report_cut_off_applies() -> None:
         told = _notify_task(tid, "✗ Übernehmen durch einen Neustart abgebrochen",
                             "Der Worker wurde neu gestartet, bevor „Übernehmen“ fertig war. Bitte tippe noch einmal "
                             "darauf. Was schon übernommen ist, wird dabei übersprungen.",
-                            [[{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]])
+                            [[{"label": "Erneut übernehmen", "data": f"apply:{tid}"}]], once=True)
         if told or now - f.stat().st_mtime > 86400:
             f.unlink(missing_ok=True)
 
@@ -2132,7 +2151,7 @@ def _gc_run(tids: set[int], daily: bool) -> None:
         glog("WARN", warn[0])
     if warn and GC.channel:      # the only thing the chat hears; the rest is in gc.log
         try:
-            scouts._notify(_api_url, GC.channel, warn[0], warn[1][:3500], "docker-gc", "warn")
+            scouts._notify_patient(_api_url, GC.channel, warn[0], warn[1][:3500], "docker-gc", "warn")
         except Exception as e:  # noqa: BLE001
             glog("WARN", f"Meldung an {GC.channel} fehlgeschlagen: {e}")
 
@@ -2195,7 +2214,7 @@ def _live_root() -> Path:
 
 
 def _live_notify(title: str, text: str, level: str) -> None:
-    scouts._notify(_api_url, LIVE_SUITES["channel"], title, text[:3500], "test-suites", level)
+    scouts._notify_patient(_api_url, LIVE_SUITES["channel"], title, text[:3500], "test-suites", level)
 
 
 LIVE = live_run.LiveRun(

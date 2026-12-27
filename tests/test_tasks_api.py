@@ -48,3 +48,27 @@ def test_gives_up_in_the_end(monkeypatch):
     with pytest.raises(tasks_api.TasksApiError):
         tasks_api.set_stage_session(1, 1, 1, "s", "claude")
     assert tuple(slept) == tasks_api.SHORT_RETRY_S
+
+
+def test_when_back_repeats_only_what_was_never_sent(monkeypatch):
+    import errno
+    import socket
+    import urllib.error
+    monkeypatch.setattr(tasks_api.time, "sleep", lambda s: None)
+    away = [ConnectionRefusedError(), urllib.error.URLError(socket.gaierror()), OSError(errno.EHOSTUNREACH, "x")]
+    wrapped = tasks_api.TasksApiError("connection failed")
+    wrapped.__cause__ = urllib.error.URLError(ConnectionRefusedError())
+    for e, tries in (*((a, 2) for a in away), (wrapped, 2), (TimeoutError(), 1), (ConnectionResetError(), 1), (err(503), 1)):
+        calls = []
+
+        def fn(x):
+            calls.append(x)
+            if len(calls) == 1:
+                raise e
+            return "ok"
+        if tries == 2:
+            assert tasks_api.when_back(fn, 5) == "ok"
+        else:
+            with pytest.raises(type(e)):
+                tasks_api.when_back(fn, 5)
+        assert calls == [5] * tries

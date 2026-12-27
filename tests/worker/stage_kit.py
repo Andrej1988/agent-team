@@ -64,7 +64,7 @@ class Kit:
     def suite_runs(self) -> int:
         return len(self.count.read_text().split()) if self.count.exists() else 0
 
-    def _notify(self, tid, title, text, buttons=None):
+    def _notify(self, tid, title, text, buttons=None, once=False):
         self.notes.append(SimpleNamespace(
             title=title, text=text, buttons=[b["data"].split(":")[0] for row in buttons or [] for b in row]))
 

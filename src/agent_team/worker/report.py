@@ -285,7 +285,7 @@ async def run_report(scout: dict, team_dir: Path, control: Path, label: str, cwd
     if channel:
         try:
             project = api_base.rstrip("/").rsplit("/p/", 1)[-1]
-            await asyncio.to_thread(scouts._notify, api_base, channel, f"Wochenbericht KW {week} · {project}"[:200],
+            await asyncio.to_thread(scouts._notify_patient, api_base, channel, f"Wochenbericht KW {week} · {project}"[:200],
                                     body[:19_000], f"report:{sid}")
         except Exception as e:  # noqa: BLE001
             log.warning("[report %s] channel notify failed: %s", sid, e)
