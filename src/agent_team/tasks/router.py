@@ -22,7 +22,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -90,6 +90,10 @@ class TaskCreate(BaseModel):
     # Agents (internal callers) get a 409 when the title restates a task of
     # the last SIMILAR_DAYS days; true = "I checked, it is different".
     allow_similar: bool = False
+    # "outside" = grew out of what strangers wrote (db.OUTSIDE); only settable
+    # here. A follow-up names its source and inherits the mark.
+    origin: Optional[Literal["outside"]] = None
+    from_task: Optional[int] = None
 
 
 class TaskUpdate(BaseModel):
@@ -563,7 +567,10 @@ SIMILAR_DAYS = 90
 def create_task(body: TaskCreate, request: Request):
     user = getattr(request.state, "user", None) not in ("internal", "notify")
     if getattr(request.state, "user", None) == "internal" and not body.allow_similar:
-        hits = similar.find(body.title, tasks_db.recent_tasks(SIMILAR_DAYS))
+        # Strangers must not keep an agent from filing what it found itself.
+        known = [t for t in tasks_db.recent_tasks(SIMILAR_DAYS)
+                 if body.origin == tasks_db.OUTSIDE or t.get("origin") != tasks_db.OUTSIDE]
+        hits = similar.find(body.title, known)
         if hits:
             h = hits[0]
             raise HTTPException(409, {
@@ -572,6 +579,8 @@ def create_task(body: TaskCreate, request: Request):
                            "erneut senden mit \"allow_similar\": true.",
                 "similar": hits[:3],
             })
+    if body.from_task is not None and not tasks_db.get_task(body.from_task):
+        raise HTTPException(404, f"from_task #{body.from_task} not found")
     return tasks_db.create_task(
         title=body.title.strip(),
         details=body.details,
@@ -584,6 +593,8 @@ def create_task(body: TaskCreate, request: Request):
         complexity_note=(f"{'Du' if user else 'Agent'}: {body.complexity_reason}".rstrip(": ")
                          if body.complexity else None),
         complexity_by="user" if user else "agent",
+        origin=body.origin,
+        from_task=body.from_task,
     )
 
 
@@ -793,7 +804,9 @@ async def propose_task(task_id: int, body: ProposeBody):
         try:
             await chat_web._forward("POST", f"/channels/{lead.id}/alert", {
                 "title": f"Vorschlag #{task_id}: {t['title']}"[:200],
-                "text": t["lead_note"] + _complexity_text(t),
+                "text": t["lead_note"] + _complexity_text(t)
+                        + ("\n\nAus Nutzer-Feedback: startet nur mit deinem Klick."
+                           if t.get("origin") == tasks_db.OUTSIDE else ""),
                 "source": "lead",
                 "buttons": [*_start_rows(t),
                             [{"label": "Besprechen", "data": f"discuss:{task_id}"},

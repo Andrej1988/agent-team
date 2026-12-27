@@ -114,6 +114,7 @@ function Card({ t, selected, onSelect, action }: {
       )}
       <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-500">
         <ComplexityChip task={t} />
+        {t.origin === 'outside' && <span className="shrink-0 text-sky-300" title="Startet nur mit deinem Klick">Nutzer-Feedback</span>}
         {t.repos.length > 0 && <span className="min-w-0 truncate">{t.repos.map(shortRepo).join(' · ')}</span>}
         <span className="ml-auto shrink-0" title={`zuletzt geändert ${t.updated_at}`}>{ago(t.updated_at)}</span>
       </div>

@@ -74,7 +74,7 @@ def world(tmp_path, monkeypatch):
         w.full += 1
     monkeypatch.setattr(lead, "_get", get)
     monkeypatch.setattr(lead, "_post", lambda base, path, body: w.posts.append((path, body)))
-    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, prio, repos: w.made.append(details) or {
+    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, prio, repos, **k: w.made.append(details) or {
         "id": 50 + len(w.made), "title": title, "details": details})
     monkeypatch.setattr(scouts, "_run_agent", agent)
     monkeypatch.setattr(lead, "run_lead", full)

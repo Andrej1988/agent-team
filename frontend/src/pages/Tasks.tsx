@@ -1180,6 +1180,10 @@ export default function Tasks({ initialTaskId }: { initialTaskId?: number } = {}
                 )}
               </div>
 
+              {selected?.origin === 'outside' && !streamOpen && (
+                <p className="mt-1 text-[11px] text-sky-300">Aus Nutzer-Feedback: startet nur mit deinem Klick.</p>
+              )}
+
               {selected?.lead_note && !streamOpen && (
                 <div className="mt-1 rounded border border-amber-800/60 bg-amber-900/10 p-3">
                   <div className="mb-1 text-[10px] uppercase tracking-wider text-amber-400">

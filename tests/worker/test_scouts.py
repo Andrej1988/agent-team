@@ -198,7 +198,7 @@ def test_lead_creates_follow_ups_once(tmp_path, monkeypatch):
     monkeypatch.setattr(lead.tasks_api, "list_tasks", lambda *a: tasks)
     created = []
     monkeypatch.setattr(lead.tasks_api, "create_task",
-                        lambda title, details, prio, repos: created.append((title, details)) or {"id": 200, "title": title})
+                        lambda title, details, prio, repos, **k: created.append((title, details)) or {"id": 200, "title": title})
     monkeypatch.setattr(lead, "_budget", lambda base: {})
     monkeypatch.setattr(lead, "_post", lambda *a: None)
     monkeypatch.setattr(lead.scouts, "_notify", lambda *a: None)

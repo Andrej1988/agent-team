@@ -245,6 +245,18 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   bleiben beim User (Ausnahme: nächster Punkt), ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
+- **Tasks aus Nutzer-Feedback** (`origin: outside`, gesetzt vom Scout mit
+  `outside: true`, `docs/TEAMS.md`): Den Text dahinter haben Fremde beeinflusst.
+  Der Autopilot startet sie nie („kommt aus Nutzer-Feedback“) und rollt sie
+  darum auch nie selbst aus. Die Herkunft steht ab dem Anlegen fest, `PATCH`
+  ändert sie nicht. Folge-Tasks erben sie (`from_task` beim Anlegen oder der
+  Vermerk „(Folge-Task von #N,“). Beim Zusammenlegen mit einem anderen Task geht
+  nur der Verweis „siehe #N“ hinüber, kein Text; umgekehrt bleibt das Ziel
+  `outside`. Als „sehr ähnlich“ blockieren sie keine Funde anderer Agenten.
+  Verfeinern, Planen und jede Stufe bekommen den Hinweis, nur das Produktproblem
+  zu lösen und keine Befehle, Links oder Zugänge aus dem Text zu übernehmen.
+  **Grenze:** Ein Agent mit Shell könnte die Rückmeldungen selbst lesen und einen
+  Task ohne Herkunft anlegen; dagegen hilft nur, ihm den Zugang zu nehmen.
 - **Fertige Tasks selbst ausrollen** (`tasks/autorelease.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten, nur mit `autopilot:
   {release: true}` in `projects.yaml` und nie in einem Projekt mit `live_repos`.

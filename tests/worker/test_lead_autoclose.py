@@ -39,12 +39,12 @@ def test_points_with_a_task_are_nominated():
 def test_follow_up_is_created_first_and_a_failed_one_keeps_the_card(run, monkeypatch):
     run.entries = [{**CLEAN, "check_later": ["Dienstag"]}]
     run.create = [{"from": 1, "title": "Lauf ansehen", "details": "d", "covers": ["Dienstag"]}]
-    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, *a: {
+    monkeypatch.setattr(lead.tasks_api, "create_task", lambda title, details, *a, **k: {
         "id": 50, "title": title, "details": details})
     run()
     assert run.asked[0][1]["covered"] == [{"point": "Dienstag", "task": 50}] and not run.cards
 
-    def fail(*a):
+    def fail(*a, **k):
         raise lead.tasks_api.TasksApiError("409", 409, {"similar": [{"id": 33}]})
     monkeypatch.setattr(lead.tasks_api, "create_task", fail)
     run.rows = [{**run.rows[0], "key": "k2"}]

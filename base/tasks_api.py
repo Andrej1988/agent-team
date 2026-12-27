@@ -88,11 +88,11 @@ def never_sent(e: BaseException) -> bool:
             or getattr(reason, "errno", None) in (errno.EHOSTUNREACH, errno.ENETUNREACH))
 
 
-def when_back(fn, *args) -> Any:
-    """``fn(*args)``, repeated only while the web app is not there."""
+def when_back(fn, *args, **kwargs) -> Any:
+    """``fn(*args, **kwargs)``, repeated only while the web app is not there."""
     for wait in (*RETRY_S, None):
         try:
-            return fn(*args)
+            return fn(*args, **kwargs)
         except (TasksApiError, OSError) as e:
             if wait is None or not never_sent(e):
                 raise
@@ -131,12 +131,16 @@ def get_task(task_id: int) -> Optional[dict]:
         raise
 
 
-def create_task(title: str, details: str = "", prio: int = 2, repos: Optional[list[str]] = None) -> dict:
-    return _request(
-        "POST",
-        "/api/tasks",
-        {"title": title, "details": details, "prio": prio, "repos": repos or []},
-    )
+def create_task(title: str, details: str = "", prio: int = 2, repos: Optional[list[str]] = None,
+                origin: Optional[str] = None, from_task: Optional[int] = None) -> dict:
+    """``origin="outside"``: it grew out of what strangers wrote. ``from_task``:
+    the task it follows from; the backend hands that one's origin on."""
+    body: dict = {"title": title, "details": details, "prio": prio, "repos": repos or []}
+    if origin:
+        body["origin"] = origin
+    if from_task is not None:
+        body["from_task"] = from_task
+    return _request("POST", "/api/tasks", body)
 
 
 def update_task(task_id: int, **fields) -> dict:

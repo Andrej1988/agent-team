@@ -246,6 +246,7 @@ const DUTY_LABEL: Record<string, string> = {
   'weekly-report': 'Wochenbericht',
   backtest: 'Backtest-Audit', watchdog: 'Auswertung', 'product-owner': 'Produkt-Durchsicht',
   'qa-tester': 'App-Test', legal: 'Rechtsprüfung', review: 'Review', marketing: 'Marketing-Runde',
+  'nutzer-feedback': 'Nutzer-Feedback',
 }
 
 // Clipboard API needs a secure context; the textarea trick covers the rest.

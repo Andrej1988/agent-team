@@ -145,7 +145,11 @@ scouts:
     channel: myproject          # Kanal, der die Zusammenfassung bekommt
     # optional:
     prepare: fetch.sh           # scouts/fetch.sh holt zuerst Daten (ohne LLM) und schreibt
-                                # sie nach $SCOUT_OUT (Zeitfenster: $SCOUT_SINCE … $SCOUT_NOW)
+                                # sie nach $SCOUT_OUT (Zeitfenster: $SCOUT_SINCE … $SCOUT_NOW;
+                                # SINCE = Beginn des letzten erfolgreichen Laufs). Leere Datei =
+                                # nichts Neues, kein Modell-Lauf. SCOUT_MANUAL=1: von Hand gestartet
+    tools: [Read, Grep, Glob]   # nur diese (oder weniger): keine Shell, kein Netz, kein Browser
+    outside: true               # liest Texte von Fremden (Abschnitt „Rückmeldungen von Nutzern“)
     browser: true               # headless Chromium (nur im Docker-Betrieb); "shared" = der
                                 # angemeldete Projekt-Browser (docs/BROWSER-TAKEOVER.md)
     ledger: true                # erledigte/blockierte Tasks im Prompt
@@ -163,6 +167,26 @@ scouts:
     every_hours: 168
     channel: myproject-lead
 ```
+
+### Rückmeldungen von Nutzern (`outside: true`)
+
+Für Texte, die Fremde schreiben (Feedback-Formular, öffentliche Bewertungen).
+Darin kann eine Anweisung an den Agenten stehen. Der Scout liest sie deshalb
+ohne Shell, und was daraus entsteht, startet nur der User:
+
+- **Werkzeuge:** nur lesen (`tools`, ohne Angabe `Read, Grep, Glob`), nur im
+  Projektordner und im Ordner seiner Eingabe. Gesperrt sind `.env*`, `*.env`
+  und `/proc`; MCP-Server lädt er nicht. Die Claude-CLI braucht dafür
+  `--restricted`; kennt sie das nicht, scheitert der Lauf. Mit `browser` oder
+  anderen Werkzeugen startet er nicht.
+- **Herkunft:** Der Worker (nicht das Modell) legt die Tasks mit
+  `origin: outside` an. Folgen: `docs/TASKS-V2.md`, „Tasks aus Nutzer-Feedback“.
+- **Spuren:** Zugangsdaten werden geschwärzt. Die Eingabedatei wird nach dem
+  Lauf gelöscht, auch nach einem Fehler; Sitzung und voller Bericht werden
+  nicht gespeichert. Was in Vorschlägen steht, bleibt in den Tasks: Das Skript
+  soll nur liefern, was dort stehen darf (keine Namen, keine Konten).
+- **Daten holen:** nur im `prepare`-Skript. Es schreibt allein nach
+  `$SCOUT_OUT`; seine übrige Ausgabe steht bei einem Fehler im Log.
 
 ## Docker aufräumen (`docker_gc`)
 

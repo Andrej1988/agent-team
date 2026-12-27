@@ -83,6 +83,12 @@ def is_stream_kind(kind: Optional[str]) -> bool:
     return bool(kind) and STREAM_KIND_RE.match(kind) is not None
 
 
+# tasks.origin: the task grew out of what strangers wrote (a feedback form, public
+# reviews). The autopilot never starts one (autostart.py), and no route changes it.
+OUTSIDE = "outside"
+_FOLLOW_UP_OF = re.compile(r"\(Folge-Task von #(\d+),")   # the lead's mark in the details
+
+
 class TransitionError(Exception):
     """A state transition was refused for a reason worth telling the user
     (mapped to HTTP 409 by the router). Plain ``None`` returns stay the
@@ -278,6 +284,9 @@ def _ensure_db() -> Path:
             # Started by the lead's autopilot (autostart.py), not by a tap:
             # no implement stage in a live repo without a click.
             cx.execute("ALTER TABLE tasks ADD COLUMN self_started INTEGER NOT NULL DEFAULT 0")
+        if "origin" not in cols:
+            # NULL or OUTSIDE; set when the task is made, never changed.
+            cx.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
         if "proposed_at" not in cols:
             # Tasks v2 lead: when the lead recommended the task for start
             # ("Zur Freigabe") and why (lead_note; also the park reason).
@@ -465,20 +474,28 @@ def create_task(
     complexity: Optional[str] = None,
     complexity_note: Optional[str] = None,
     complexity_by: Optional[str] = None,
+    origin: Optional[str] = None,
+    from_task: Optional[int] = None,
 ) -> dict:
+    """``from_task``: the task this one grew out of; its ``origin`` is inherited
+    (also when only the follow-up mark in the details names it)."""
     if prio not in VALID_PRIO:
         raise ValueError(f"invalid prio: {prio}")
+    if origin not in (None, OUTSIDE):
+        raise ValueError(f"invalid origin: {origin}")
+    for source in {from_task, *map(int, _FOLLOW_UP_OF.findall(details or ""))} - {None}:
+        origin = origin or (get_task(source) or {}).get("origin")
     level = cx_mod.normalize(complexity)
     now = _now()
     with _connect() as cx:
         cur = cx.execute(
             "INSERT INTO tasks "
             "(title, details, prio, repos_json, status, created_at, updated_at, "
-            " refine_model, execute_model, plan_model, complexity, complexity_note, complexity_by) "
-            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?)",
+            " refine_model, execute_model, plan_model, complexity, complexity_note, complexity_by, origin) "
+            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (title, details, prio, json.dumps(repos), now, now,
              refine_model or None, execute_model or None, plan_model or None,
-             level, (complexity_note or None) if level else None, (complexity_by or None) if level else None),
+             level, (complexity_note or None) if level else None, (complexity_by or None) if level else None, origin),
         )
         task_id = cur.lastrowid
     result = get_task(task_id)
@@ -842,7 +859,9 @@ def close_task(task_id: int, reason: str) -> Optional[dict]:
 
 def merge_task(task_id: int, into: int, note: str = "") -> Optional[dict]:
     """Fold an idea into another task: its title/details are appended to
-    ``into``'s details, then it is closed with a pointer. Returns ``into``."""
+    ``into``'s details, then it is closed with a pointer. Returns ``into``.
+    From outside into another one goes only the number: strangers' words must
+    not end up in a task that may start by itself."""
     src, dst = get_task(task_id), get_task(into)
     if not src or not dst or task_id == into:
         return None
@@ -850,7 +869,10 @@ def merge_task(task_id: int, into: int, note: str = "") -> Optional[dict]:
     if src["status"] not in ("new", "refined") or dst["status"] in BUSY_STATUS:
         return None
     body = (src.get("details") or "").strip()
-    add = f"\n\n---\nAus #{task_id} übernommen: {src['title']}" + (f"\n{body}" if body else "")
+    if src.get("origin") == OUTSIDE and dst.get("origin") != OUTSIDE:
+        add = f"\n\n---\nSiehe #{task_id} (aus Nutzer-Feedback, Text nicht übernommen)."
+    else:
+        add = f"\n\n---\nAus #{task_id} übernommen: {src['title']}" + (f"\n{body}" if body else "")
     now = _now()
     with _connect() as cx:
         cx.execute("UPDATE tasks SET details=details||?, updated_at=? WHERE id=?", (add, now, into))

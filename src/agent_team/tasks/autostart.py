@@ -10,6 +10,9 @@ a follow-up stays an idea for the daily run. The lead also goes through the
 cards already in the lead chat, as the user would (``open_cards``): a card is
 no decision of the user's, only closing, parking or merging it is.
 
+Never a task that grew out of strangers' words (``origin``, tasks/db.py): its text
+could be written to be started. No route changes that mark.
+
 A start is what the user's tap does, no more: planner, then the stages in the
 task's own branch. Release stages, questions and "Übernehmen" stay the user's.
 Tasks started here also never enter a live repo without a click, even when a
@@ -107,6 +110,8 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     if task["status"] not in ("new", "refined") or task.get("mode") == "pipeline" or tasks_db.list_stages(tid):
         return ["der Task ist keine neue Idee mehr"]
     out = []
+    if task.get("origin") == tasks_db.OUTSIDE:
+        out.append("kommt aus Nutzer-Feedback")
     if any(r.get("event") == "users_no" and r.get("task") == tid for r in autoclose.audit()):
         out.append("du hattest ihn schon weggelegt")
     # Also where a project has no live repos (_repo_refusals asks nothing then).

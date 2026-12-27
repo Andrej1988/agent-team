@@ -557,6 +557,8 @@ export interface Task {
   // Tasks v2 lead: recommended for start ("Zur Freigabe") and why / park reason.
   proposed_at?: string | null
   lead_note?: string | null
+  // 'outside' = grew out of what users wrote; the autopilot never starts it.
+  origin?: 'outside' | null
   user_summary?: string | null
   // low/medium/high -> model per role tier (src/agent_team/complexity.py);
   // note = who estimated it and why; by = 'user' once the user chose.

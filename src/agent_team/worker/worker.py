@@ -464,6 +464,7 @@ def _format_task_prompt(task: dict) -> str:
         f"## Task #{task['id']} — {task['title']}",
         f"Priority: {task['prio']}  Sub-repos: {repos}",
         "",
+        *pipeline.outside_note(task),
         "### Details",
         details if details
             else "(empty) — user submitted only a title. Emit a `# Details:` "

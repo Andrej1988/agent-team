@@ -337,8 +337,13 @@ def closeout_card(t: dict, r: dict, follow_ups: list[dict], missing: Iterable[st
             "text": "\n\n".join(lines), "source": "lead", "buttons": rows}
 
 
+def _origin(t: dict) -> str:
+    who = "Scout" if from_scout(t) else "User"
+    return f"{who}, aus Nutzer-Feedback: startet nur der User" if t.get("origin") == "outside" else who
+
+
 def _line(t: dict, with_details: bool = False) -> str:
-    origin = "Scout" if from_scout(t) else "User"
+    origin = _origin(t)
     head = f"- #{t['id']} [{t['status']}, prio {t['prio']}, {origin}] {t['title']}"
     if t.get("proposed_at"):
         head += " — schon vorgeschlagen, wartet auf Freigabe"
@@ -349,7 +354,7 @@ def _line(t: dict, with_details: bool = False) -> str:
 
 
 def _backlog_line(t: dict) -> str:
-    origin = "Scout" if from_scout(t) else "User"
+    origin = _origin(t)
     body = " ".join(((t.get("lead_note") or t.get("details") or "").split()))[:200]
     head = f"- #{t['id']} [prio {t['prio']}, {origin}] {t['title']}"
     return f"{head}\n  {body}" if body else head
@@ -690,7 +695,7 @@ async def _create_follow_ups(sid: str, rows: list[dict], most: int) -> tuple[lis
         try:
             t = await asyncio.to_thread(tasks_api.create_task, c["title"],
                                         f"{c['details']}\n\n{FOLLOW_MARK}{c['from']}, angelegt vom Lead)",
-                                        c["prio"], c["repos"])
+                                        c["prio"], c["repos"], from_task=c["from"])
             created.append(t)
             c["task"] = t
             made.setdefault(c["from"], []).extend(_claims([{"point": p, "task": t["id"]} for p in c["covers"]]))
