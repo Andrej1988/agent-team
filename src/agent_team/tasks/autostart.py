@@ -26,7 +26,7 @@ import time
 from typing import Any, Optional
 
 from .. import complexity, projects
-from . import agent_roles, autoclose, red_lines, similar
+from . import agent_roles, autoclose, autorelease, red_lines, similar
 from . import db as tasks_db
 
 DAY_S = 24 * 3600.0
@@ -166,8 +166,10 @@ def open_cards() -> dict:
 
 
 def card(task: dict, note: str, models: str) -> dict:
+    stays = ("Rückfragen bleiben bei dir, und der Rollout auch, wenn eine Prüfung dagegen spricht."
+             if autorelease.load() else "Rückfragen und der Rollout bleiben bei dir.")
     return {"title": f"Selbst gestartet: #{task['id']} {task['title']}"[:200], "source": "autopilot", "level": "info",
-            "text": f"{note}{models}\n\nRückfragen und der Rollout bleiben bei dir. "
+            "text": f"{note}{models}\n\n{stays} "
                     "Stoppst du den Task, startet der Autopilot keine weiteren mehr.",
             "buttons": [[{"label": "Task stoppen", "data": f"stop:{task['id']}",
                           "confirm": "Task stoppen? Der Autopilot startet dann keine weiteren Tasks mehr."},
@@ -186,6 +188,8 @@ def users_no(task: Optional[dict], ticked: bool = False) -> None:
             return
         if task.get("self_started") and autoclose.load_config()["start"]:
             autoclose.set_start(False, f"aus, weil du #{task['id']} beendet hast")
+        if autorelease.running(task["id"]) and autoclose.load_config()["release"]:
+            autoclose.set_release(False, f"aus, weil du #{task['id']} beim Ausrollen beendet hast")
     except Exception:  # noqa: BLE001 — a note about the user's tap, not the tap
         pass
 

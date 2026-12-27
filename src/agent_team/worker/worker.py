@@ -41,7 +41,7 @@ from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
 from ..tasks import stage_result
-from . import docker_gc, evidence, live_run, monitor_control, pipeline, scouts, suites, test_gate, workspace
+from . import docker_gc, evidence, live_run, monitor_control, pipeline, release_watch, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
 
 from claude_agent_sdk import (
@@ -1270,10 +1270,27 @@ async def stage_one(task: dict, stage: dict) -> None:
         # Gate numbers from the raw backtest files, computed here by code
         # (the backend only uses them for roles with metric_files).
         ev = {**evidence.collect(Path(cwd), tid), **_gate_evidence(task, stage, kind, role, env, isolated, section)}
+        if watched:
+            ev["release"] = _look_after(stage_result.parse_stage_result(section).verdict)
         return _post_complete(t, seq, attempt, section, ev)
 
     def _fail(t: int, err: str):
+        if watched:
+            err = f"{err}\n\n{_look_after('crashed')['text']}"
         return tasks_api.stage_fail(t, seq, attempt, err)
+
+    # A release the autopilot started: this worker looks after it (release_watch.py).
+    watched: Path | None = None
+    looked: dict = {}
+
+    def _look_after(outcome: str) -> dict:
+        if not looked:      # once per run: a result that cannot be delivered ends in _fail
+            try:
+                looked.update(release_watch.finish(watched, _service_roots(), outcome))
+            except Exception as e:  # noqa: BLE001 — never lose the stage result, and never call it good
+                log.exception("[task %s] %s: look at the services failed", tid, kind)
+                looked.update(ok=False, text=f"Die Nachkontrolle der Dienste ist abgebrochen: {e}", rolled_back=[])
+        return looked
 
     def _on_session(sid: str, backend_name: str):
         return tasks_api.set_stage_session(tid, seq, attempt, sid, backend_name)
@@ -1367,7 +1384,8 @@ async def stage_one(task: dict, stage: dict) -> None:
                         log.warning("[task %s] %s: %s", tid, kind, err)
         except Exception as e:  # noqa: BLE001 — nothing may start on a state nobody knows
             msg = (f"Arbeitsordner für den Task nicht angelegt: {e}" if role.id not in CONFIRM_ROLES
-                   else f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if _live_untouched(e)
+                   else (f"{stage_result.NOTHING_YET} " if stage.get("released_by") == stage_result.BY_AUTOPILOT else "")
+                   + f"Branch {workspace.branch(tid)} nicht übernommen: {e}" if _live_untouched(e)
                    else f"Übernehmen von {workspace.branch(tid)} abgebrochen ({type(e).__name__}: {e}). Ob der "
                         "Live-Ordner sich schon geändert hat, ist unklar — vor dem nächsten Versuch nachsehen.")
             log.warning("[task %s] %s: %s", tid, kind, msg, exc_info=not isinstance(e, workspace.GitError))
@@ -1382,6 +1400,16 @@ async def stage_one(task: dict, stage: dict) -> None:
         env.update(guard.stage_docker_env())
     if role.id in CONFIRM_ROLES:   # before the deploy: today's images are the rollback states
         await asyncio.to_thread(_gc_snapshot, tid, role.id)
+    if role.id in CONFIRM_ROLES and stage.get("released_by") == stage_result.BY_AUTOPILOT:
+        path = Path(_control_dir()) / "releases" / f"{tid}-{seq}.json"
+        try:
+            await asyncio.to_thread(release_watch.begin, path, _service_roots())
+        except Exception as e:  # noqa: BLE001 — without a way back nothing is rolled out
+            log.exception("[task %s] %s: state before the release not saved", tid, kind)
+            await asyncio.to_thread(_fail, tid, f"{stage_result.NOTHING_YET} Der Stand der Dienste ließ sich nicht "
+                                                f"festhalten: {e}")
+            return
+        watched = path
     if isolated and role.kind == pipeline.KIND_IMPLEMENT and stage.get("output") \
             and stage_result.RETEST_OPTION in answer:
         # The work is done, only its test run had no verdict: measure again.
@@ -1499,6 +1527,9 @@ async def stage_one(task: dict, stage: dict) -> None:
         opt_kwargs.pop("resume")
         section, _ = await _run_agent_session(task, prompt=_fresh_prompt() + prompt[own_len:],
                                               options=ClaudeAgentOptions(**opt_kwargs), **run)
+    if watched and not looked:     # the usage limit ends a run without _complete and _fail
+        seen = await asyncio.to_thread(_look_after, "crashed")
+        await asyncio.to_thread(_notify_task, tid, "⚠️ Rollout abgebrochen", seen["text"])
     # A stage that only waits may have a job still writing in the worktree:
     # its files are committed when the stage has really ended.
     if isolated and role.kind == pipeline.KIND_IMPLEMENT and not _waits(section):
@@ -1872,6 +1903,17 @@ def _apply_resolving(tid: int, identity: dict) -> list[str]:
             _resolve_for_apply(tid, identity)
             _apply_step(tid, "")
     return _apply_branch(tid, identity)
+
+
+def _service_roots() -> list[str]:
+    """Where the project's services are started from (compose label)."""
+    return [os.environ.get("WORKER_HOST_ROOT") or "", CWD]
+
+
+def _control_dir() -> str:
+    if not monitor_control.CONTROL_DIR:
+        raise RuntimeError("kein Kontrollordner")
+    return str(monitor_control.CONTROL_DIR)
 
 
 def _live_untouched(e: Exception) -> bool:

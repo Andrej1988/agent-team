@@ -20,7 +20,7 @@ from typing import Callable, Iterable, Optional
 
 from .. import guard
 from ..tasks import red_lines
-from ..tasks.stage_result import AGENT_ANSWER_MARK, WAIT_OVER_MARK, parse_stage_result
+from ..tasks.stage_result import AGENT_ANSWER_MARK, BY_AUTOPILOT, WAIT_OVER_MARK, parse_stage_result
 
 CWD = os.environ.get("WORKER_CWD", "/workspace")
 # The project's role prompts (its team definition, mounted read-only); there
@@ -586,11 +586,26 @@ _EXCEPT_RELEASE = (" The user's click on this release also covers deploying and 
                    "goal names; a change of mode, amounts, limits or strategy must be named there too.")
 
 
-def red_lines_section(task: dict, release: bool) -> str:
+# Instead of _EXCEPT_RELEASE when nobody tapped (tasks/autorelease.py).
+_EXCEPT_AUTO_RELEASE = (" This release may deploy and restart exactly the services your stage goal names, and correct the live data it "
+                        "names after saving the old rows. Nothing else is allowed: no user has looked at it.")
+AUTO_RELEASE_RULES = """### The autopilot started this release, not the user (binding, overrides your role text and the notes above)
+Checks in code let this release start; the user has not seen it and is not watching. Where your role text or the goal
+says "after approval" or "the user clicked", that means these checks.
+- First tag the image of every service you will replace as a rollback image, then deploy.
+- Then look for real proof that it works (logs, health, a query or a request), not just that the container runs.
+- Something is wrong: put the old images back yourself, and end with verdict `fail` and what you saw. Do not
+  repair code here and do not try a second variant.
+- The worker checks all services after you. Unless you end with `pass` and everything runs, it puts the old images
+  back. Images are all it can put back: so do nothing an old image cannot live with (schema, settings, compose files).
+- The goal needs more than this, or a decision: stop before the first change and end with `needs_input`."""
+
+
+def red_lines_section(task: dict, release: bool, auto: bool = False) -> str:
     text = _EXCEPT_SELF_STARTED if task.get("self_started") else _EXCEPT_OWN
     if seen := [t for t in (task.get("plan") or {}).get("touches_ok") or [] if t in red_lines.TOUCHES]:
         text += _EXCEPT_SEEN.format(lines=", ".join(seen))
-    return RED_LINES.format(exception=text + (_EXCEPT_RELEASE if release else ""))
+    return RED_LINES.format(exception=text + ((_EXCEPT_AUTO_RELEASE if auto else _EXCEPT_RELEASE) if release else ""))
 
 
 RELEASE_NOTES_TITLE = "### Deploy notes of the earlier stages"
@@ -646,7 +661,10 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [DEPLOY_SCRIPT_RULE, ""]
         if guard.stage_docker_env():
             lines += [SERVICES_RULE, ""]
-    lines += [red_lines_section(task, role.id in confirm_roles), "", WAIT_RULES, "", QUESTION_RULES, ""]
+    auto = role.id in confirm_roles and stage.get("released_by") == BY_AUTOPILOT
+    if auto:
+        lines += [AUTO_RELEASE_RULES, ""]
+    lines += [red_lines_section(task, role.id in confirm_roles, auto), "", WAIT_RULES, "", QUESTION_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "
         f"`{STAGE_RESULT_MARKER}` followed by the JSON block from the output contract.",

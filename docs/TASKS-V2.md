@@ -238,9 +238,31 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   aus dem kleinen Lauf bleibt für den täglichen liegen. Dort geht höchstens eine
   je fertigem Task, und nur, wenn der übernommen ist und keine Entscheidung offen hat. Zuerst steht der Eintrag „Selbst
   gestartet“ im Lead-Chat, dann läuft der Planer. Rückfragen und Release-Stufen
-  bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
+  bleiben beim User (Ausnahme: nächster Punkt), ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
+- **Fertige Tasks selbst ausrollen** (`tasks/autorelease.py`): eigener Schalter,
+  Standard aus, nur bei eingeschaltetem Autopiloten, nur mit `autopilot:
+  {release: true}` in `projects.yaml` und nie in einem Projekt mit `live_repos`.
+  Kein Agent wirkt mit: Die Web-App sieht jede Minute nach, ob ein selbst
+  gestarteter Task nur noch auf seine Release-Stufe wartet, und prüft: alle
+  Stufen davor fertig, letzte Prüfung bestanden, keine offenen schweren Befunde;
+  grüner Testlauf je geändertem Repo; keine rote Linie im Plan oder Titel (keine
+  Angabe = nein); Repos bekannt und nicht in `click_repos`; im Task-Chat keine
+  Frage, kein laufender Agent, nichts vom User seit der letzten Stufe. Beim User
+  bleibt auch, was ein altes Image nicht zurückholt: geänderte Einstellungen,
+  Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
+  Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Ein
+  Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
+  **Rückweg** (`worker/release_watch.py`): Der Worker merkt sich vorher das Image
+  jedes laufenden Compose-Dienstes aus dem Projektordner und sieht danach selbst
+  nach, mindestens eine Minute lang. Läuft ein Dienst nicht oder endet die Stufe
+  nicht mit `pass`, startet er die geänderten Dienste mit dem alten Image neu, und
+  die Stufe zählt als gescheitert. Dann geht der Schalter aus, und eine Meldung
+  steht im Lead-Chat. **Grenzen:** Zurück gehen nur Images, der Code bleibt im
+  Live-Ordner und Datenänderungen bleiben bestehen (die Stufe sichert sie vorher).
+  Rollt zur selben Zeit jemand anderes einen Dienst des Projekts aus, geht der
+  bei einem Fehlschlag mit zurück.
 - **Dienste nur im Rollout** (`AT_STAGE_DOCKER_HOST` beim Worker, optional):
   Planer, normale Stufen, Prüfläufe und Lead bekommen einen eigenen
   Docker-Zugang, über den der Proxy laufende Dienste nur lesen lässt. Nur

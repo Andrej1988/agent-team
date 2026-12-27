@@ -257,10 +257,13 @@ def test_a_wrong_setting_stops_the_app_instead_of_opening_it(cfg):
 def test_the_setting(on):
     got = projects._autopilot("shop", {"allow": ["live_data"], "click_repos": ["shop-infra"]})
     assert got == {"autopilot_allow": ("live_data",), "autopilot_click_repos": ("shop-infra",),
-                   "autopilot_max_level": "medium", "autopilot_max_per_day": 3}
+                   "autopilot_max_level": "medium", "autopilot_max_per_day": 3, "autopilot_release": False}
     got = projects._autopilot("shop", {"max_level": "high", "max_per_day": 8})
     assert (got["autopilot_max_level"], got["autopilot_max_per_day"]) == ("high", 8)
     assert projects._autopilot("shop", None)["autopilot_allow"] == ()
+    assert projects._autopilot("shop", {"release": True})["autopilot_release"] is True
+    with pytest.raises(ValueError):
+        projects._autopilot("shop", {"release": "ja"})
 
 
 def test_deleting_and_live_data_are_the_leads_to_say(on):

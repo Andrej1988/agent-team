@@ -58,17 +58,21 @@ def root(project: Optional[projects.Project] = None) -> Path:
 
 # ---- switch and audit ------------------------------------------------------------
 
+_OFF = {"on": False, "note": "", "reopened": [], "start": False, "start_note": "", "release": False, "release_note": ""}
+
+
 def load_config() -> dict:
-    """{on, note, reopened, start, start_note}; missing or unreadable = off."""
+    """The switches with their notes and what the user reopened; missing or unreadable = off."""
     try:
         raw = json.loads((root() / "config.json").read_text(encoding="utf-8"))
         return {"on": raw["on"] is True, "note": str(raw.get("note") or ""),
                 "reopened": [int(x) for x in raw.get("reopened") or []],
-                "start": raw.get("start") is True, "start_note": str(raw.get("start_note") or "")}
+                "start": raw.get("start") is True, "start_note": str(raw.get("start_note") or ""),
+                "release": raw.get("release") is True, "release_note": str(raw.get("release_note") or "")}
     except FileNotFoundError:
-        return {"on": False, "note": "", "reopened": [], "start": False, "start_note": ""}
+        return dict(_OFF)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return {"on": False, "note": "Einstellung nicht lesbar", "reopened": [], "start": False, "start_note": ""}
+        return {**_OFF, "note": "Einstellung nicht lesbar"}
 
 
 def _save_config(cfg: dict) -> None:
@@ -83,7 +87,7 @@ def set_on(on: bool, note: str = "") -> dict:
     with _lock:
         cfg = {**load_config(), "on": bool(on), "note": note}
         if not on:
-            cfg.update(start=False, start_note="")   # switched on again on its own only
+            cfg.update(start=False, start_note="", release=False, release_note="")   # switched on again on its own only
         _save_config(cfg)
     record("switch", on=bool(on), note=note)
     return cfg
@@ -97,6 +101,19 @@ def set_start(on: bool, note: str = "") -> bool:
             return False
         _save_config({**cfg, "start": bool(on), "start_note": note})
     record("start_switch", on=bool(on), note=note)
+    return True
+
+
+def set_release(on: bool, note: str = "") -> bool:
+    """The switch of autorelease.py. False = refused: the autopilot is off, or
+    the project does not allow it."""
+    from . import autorelease  # late: it builds on this module
+    with _lock:
+        cfg = load_config()
+        if on and not (cfg["on"] and autorelease.available()):
+            return False
+        _save_config({**cfg, "release": bool(on), "release_note": note})
+    record("release_switch", on=bool(on), note=note)
     return True
 
 
@@ -143,7 +160,7 @@ def reopened(task_id: int) -> bool:
         return False
     with _lock:
         cfg = load_config()
-        _save_config({"on": False, "note": f"aus, weil du #{task_id} wieder geöffnet hast",
+        _save_config({**_OFF, "note": f"aus, weil du #{task_id} wieder geöffnet hast",
                       "reopened": sorted({*cfg["reopened"], task_id})})
     record("reopened", task=task_id)
     return True
@@ -425,7 +442,7 @@ def _objected(task_id: int, since: float) -> bool:
 
 
 def status() -> dict:
-    from . import autostart, decide  # late: they build on this module
+    from . import autorelease, autostart, decide  # late: they build on this module
     cfg, rows = load_config(), audit()
     first: dict[int, float] = {}
     for r in rows:
@@ -438,7 +455,8 @@ def status() -> dict:
             record("objection", task=t)   # the chat may move on, the objection stays
     objections = sorted(known)
     shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest", "started", "start_failed",
-                                                "start_switch")]
+                                                "start_switch", "releasing", "released", "release_failed", "release_switch")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
-            "answers": decide.status(rows), "start": autostart.status(cfg, rows), "log": shown[-20:][::-1]}
+            "answers": decide.status(rows), "start": autostart.status(cfg, rows),
+            "release": autorelease.status(cfg, rows), "log": shown[-20:][::-1]}

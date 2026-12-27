@@ -94,6 +94,7 @@ class Project:
     autopilot_click_repos: tuple[str, ...] = ()
     autopilot_max_level: str = "medium"
     autopilot_max_per_day: int = 3
+    autopilot_release: bool = False   # may roll out by itself (tasks/autorelease.py)
 
     @property
     def control_dir(self) -> Path:
@@ -136,8 +137,8 @@ def _autopilot(pid: str, cfg) -> dict:
     from .complexity import LEVELS
     from .tasks.red_lines import ALLOWABLE
     cfg = cfg or {}
-    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos", "max_level", "max_per_day"}:
-        raise ValueError(f"project {pid!r}: autopilot knows only allow, click_repos, max_level and max_per_day")
+    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos", "max_level", "max_per_day", "release"}:
+        raise ValueError(f"project {pid!r}: autopilot knows only allow, click_repos, max_level, max_per_day and release")
     lists = [cfg.get(k) or [] for k in ("allow", "click_repos")]
     if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in lists):
         raise ValueError(f"project {pid!r}: autopilot.allow and click_repos are lists of names")
@@ -148,7 +149,9 @@ def _autopilot(pid: str, cfg) -> dict:
         raise ValueError(f"project {pid!r}: autopilot.max_level is one of {', '.join(LEVELS)}")
     if type(per_day) is not int or not 1 <= per_day <= 20:
         raise ValueError(f"project {pid!r}: autopilot.max_per_day is a number from 1 to 20")
-    return {"autopilot_allow": tuple(lists[0]), "autopilot_click_repos": tuple(lists[1]),
+    if type(cfg.get("release", False)) is not bool:
+        raise ValueError(f"project {pid!r}: autopilot.release is true or false")
+    return {"autopilot_release": cfg.get("release", False), "autopilot_allow": tuple(lists[0]), "autopilot_click_repos": tuple(lists[1]),
             "autopilot_max_level": level, "autopilot_max_per_day": per_day}
 
 

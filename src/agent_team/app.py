@@ -47,7 +47,7 @@ from contextlib import asynccontextmanager
 from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
-from .tasks import autoclose, retests
+from .tasks import autoclose, autorelease, retests
 from .tasks import db as tasks_db
 from .tasks import mirror as task_mirror
 from .tasks import router as tasks_router
@@ -179,6 +179,20 @@ async def retest_loop() -> None:
                 log.warning("retest loop %s: %s", p.id, e)
 
 
+async def release_loop() -> None:
+    """Lead autopilot: roll out what passed every check (tasks/autorelease.py)."""
+    while True:
+        await asyncio.sleep(60)
+        for p in projects.all_projects():
+            if not p.tasks:
+                continue
+            try:
+                with projects.use(p):
+                    await asyncio.to_thread(autorelease.tick)
+            except Exception as e:  # one project must not hold up the others
+                log.warning("release loop %s: %s", p.id, e)
+
+
 async def mirror_loop() -> None:
     """Task chats: post pipeline state changes (tasks/mirror.py)."""
     while True:
@@ -194,7 +208,7 @@ async def lifespan(_app: FastAPI):
     tasks_db.budget_gate = _budget_gate
     budget.adopt_config()
     loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop()),
-             asyncio.create_task(retest_loop())]
+             asyncio.create_task(retest_loop()), asyncio.create_task(release_loop())]
     if os.environ.get("AT_INBOX_PUSH", "1") == "1":
         loops.append(asyncio.create_task(inbox.notify_loop()))
     yield
@@ -490,14 +504,17 @@ def lead_autopilot(project: str) -> dict:
 async def set_lead_autopilot(project: str, request: Request) -> dict:
     p = _autopilot_project(project)
     body = await request.json()
-    key = next((k for k in ("on", "start") if isinstance(body, dict) and isinstance(body.get(k), bool)), None)
+    key = next((k for k in ("on", "start", "release") if isinstance(body, dict) and isinstance(body.get(k), bool)), None)
     if key is None or len(body) != 1:
-        raise HTTPException(400, "body must be {on: true|false} or {start: true|false}")
+        raise HTTPException(400, "body must be {on: true|false}, {start: true|false} or {release: true|false}")
     with projects.use(p):
         if key == "on":
             autoclose.set_on(body["on"])
-        elif not autoclose.set_start(body["start"]):
+        elif key == "start" and not autoclose.set_start(body["start"]):
             raise HTTPException(409, "Erst den Autopiloten einschalten")
+        elif key == "release" and not autoclose.set_release(body["release"]):
+            raise HTTPException(409, "Erst den Autopiloten einschalten" if autorelease.available()
+                                else "In diesem Projekt bleibt das Ausrollen immer bei dir")
         return await asyncio.to_thread(autoclose.status)
 
 

@@ -124,6 +124,7 @@ export const api = {
     get: (project: string) => get<LeadAutopilot>(`/api/lead-autopilot/${project}`),
     set: (project: string, on: boolean) => send<LeadAutopilot>(`/api/lead-autopilot/${project}`, 'POST', { on }),
     setStart: (project: string, start: boolean) => send<LeadAutopilot>(`/api/lead-autopilot/${project}`, 'POST', { start }),
+    setRelease: (project: string, release: boolean) => send<LeadAutopilot>(`/api/lead-autopilot/${project}`, 'POST', { release }),
   },
   inboxChannels: () => get<InboxChannel[]>('/api/inbox/channels'),
   setInboxChannel: (id: string, mode: InboxMode) =>
@@ -369,11 +370,15 @@ export interface LeadAutopilot {
   max_closes: number
   /** Starts clearly needed ideas by itself; own switch, needs `on`. */
   start?: { on: boolean; note: string; today: number; per_day: number; running: number; live_data?: boolean; max_level?: Complexity }
+  /** Rolls out by itself what passed every check; null = not in this project. */
+  release?: { on: boolean; note: string; today: number; per_day: number; hold: string
+    waiting: { task: number; title: string; reasons: string[] }[] } | null
   trial: { cases: number; needed: number; objections: number[] }
   /** Trial only: what it would have answered to stopped tasks, next to what I did. */
   answers?: { same: number; different: number; unclear: number; open: number; void: number; left: number
     log: { ts: number; task: number; title: string; guess: string; did: string | null; same: boolean | null }[] }
-  log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch' | 'retest' | 'started' | 'start_failed' | 'start_switch'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
+  log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch' | 'retest' | 'started' | 'start_failed' | 'start_switch'
+    | 'releasing' | 'released' | 'release_failed' | 'release_switch'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
 }
 
 export interface ChatLive {

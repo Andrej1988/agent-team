@@ -12,6 +12,10 @@ function entry(e: State['log'][number]): string {
   if (e.event === 'started') return `#${e.task} ${e.title ?? ''} selbst gestartet`
   if (e.event === 'start_failed') return `#${e.task} nicht gestartet: ${e.error ?? 'Fehler'}`
   if (e.event === 'start_switch') return e.on ? 'Selbst starten eingeschaltet' : 'Selbst starten ausgeschaltet'
+  if (e.event === 'releasing') return `#${e.task} ${e.title ?? ''}: Rollout selbst gestartet`
+  if (e.event === 'released') return `#${e.task} ${e.title ?? ''} ausgerollt, alle Dienste laufen`
+  if (e.event === 'release_failed') return `#${e.task} Rollout nicht geklappt: ${e.error ?? 'Fehler'}`
+  if (e.event === 'release_switch') return e.on ? 'Selbst ausrollen eingeschaltet' : 'Selbst ausrollen ausgeschaltet'
   return `#${e.task} ${e.title ?? ''} abgeschlossen`
 }
 
@@ -59,9 +63,16 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
   const st = s.start
   const toggleStart = () => {
     if (!st) return
-    if (!st.on && !window.confirm(`Klare Tasks selbst starten? Der Lead startet dann ohne deinen Tipp, was klar nötig ist: ${st.max_level === 'high' ? 'jeder Aufwand' : st.max_level === 'low' ? 'Aufwand niedrig' : 'Aufwand niedrig oder mittel'}, kein echtes Geld, keine Kosten oder Abos, nichts an der Sicherheit, nichts endgültig löschen, keine Rechtstexte. ${st.live_data ? 'Falsche Live-Daten darf er korrigieren.' : 'Live-Daten ändert er nicht.'} Höchstens ${st.per_day} am Tag und ${st.running} gleichzeitig. Rückfragen und Rollouts bleiben bei dir.`)) return
+    if (!st.on && !window.confirm(`Klare Tasks selbst starten? Der Lead startet dann ohne deinen Tipp, was klar nötig ist: ${st.max_level === 'high' ? 'jeder Aufwand' : st.max_level === 'low' ? 'Aufwand niedrig' : 'Aufwand niedrig oder mittel'}, kein echtes Geld, keine Kosten oder Abos, nichts an der Sicherheit, nichts endgültig löschen, keine Rechtstexte. ${st.live_data ? 'Falsche Live-Daten darf er korrigieren.' : 'Live-Daten ändert er nicht.'} Höchstens ${st.per_day} am Tag und ${st.running} gleichzeitig. Rückfragen${s.release?.on ? '' : ' und Rollouts'} bleiben bei dir.`)) return
     setError('')
     api.leadAutopilot.setStart(project, !st.on).then(setS, (e) => setError(String(e)))
+  }
+  const rel = s.release
+  const toggleRelease = () => {
+    if (!rel) return
+    if (!rel.on && !window.confirm(`Fertige Tasks selbst ausrollen? Das gilt für Tasks, die der Autopilot selbst gestartet hat. Er rollt nur aus, wenn alle Stufen bestanden und die Tests grün sind und keine rote Linie berührt ist. Änderungen an Einstellungen, Datenbank-Schema, Anmeldung und Rechtstexten bleiben bei dir. Immer nur ein Rollout zur selben Zeit, höchstens ${rel.per_day} am Tag. Danach wird geprüft, ob alle Dienste laufen. Wenn nicht, kommt der alte Stand zurück, du bekommst eine Meldung, und dieser Schalter geht aus.`)) return
+    setError('')
+    api.leadAutopilot.setRelease(project, !rel.on).then(setS, (e) => setError(String(e)))
   }
   return (
     <div className="border-b border-slate-800 px-3 py-1 text-xs text-slate-400">
@@ -86,12 +97,28 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
           </button>
         </div>
       )}
+      {rel && s.on && (
+        <div className="mt-1 flex items-center gap-2">
+          <span className="min-w-0 truncate pl-7">{rel.on ? `Fertige Tasks rollt er selbst aus (heute ${rel.today} von ${rel.per_day})`
+            : `Fertige Tasks selbst ausrollen: aus${rel.note ? ` (${rel.note})` : ''}`}</span>
+          <button onClick={toggleRelease} className={`ml-auto shrink-0 rounded border px-2 py-0.5 ${rel.on
+            ? 'border-amber-500/70 text-amber-200' : 'border-slate-600 text-slate-300 hover:text-white'}`}>
+            {rel.on ? 'Ausschalten' : 'Einschalten'}
+          </button>
+        </div>
+      )}
       {error && <div className="mt-1 text-rose-300">{error}</div>}
       {open && (
         <div className="max-h-48 overflow-y-auto py-1">
           <p>Abschließen heißt: Der Chat eines erledigten Tasks wird archiviert. Offene Punkte brauchen vorher einen Folge-Task. Öffnest du einen wieder, geht der Autopilot aus.
             Einwände in der Probe zählen nur, wenn du im Task-Chat geschrieben oder dort etwas angetippt hast.</p>
           {s.on && <p className="mt-1">Probe: {trial}</p>}
+          {s.on && rel && rel.waiting.length > 0 && (
+            <ul className="mt-1 space-y-0.5">
+              {rel.waiting.map((w) => <li key={w.task}>#{w.task} {w.title}: {w.reasons.length ? `Rollout wartet auf dich (${w.reasons.join('; ')})`
+                : !rel.on ? 'Rollout wartet auf dich (Selbst ausrollen ist aus)'
+                : rel.hold ? `rollt er danach selbst aus (${rel.hold})` : 'rollt er gleich selbst aus'}</li>)}
+            </ul>)}
           <ul className="mt-1 space-y-0.5">
             {s.log.map((e, i) => <li key={`${e.ts}-${i}`}><span className="text-slate-500">{when(e.ts)}</span> {entry(e)}</li>)}
             {!s.log.length && <li>Noch kein Eintrag.</li>}

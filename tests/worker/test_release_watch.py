@@ -1,0 +1,222 @@
+"""Releases the autopilot started: back to the old images unless all is well."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+
+import pytest
+
+pytest.importorskip("claude_agent_sdk")  # chat/worker image only
+from agent_team.tasks import stage_result  # noqa: E402
+from agent_team.worker import pipeline, release_watch as rw, worker  # noqa: E402
+
+from stage_kit import Kit, section  # noqa: E402
+
+ROOT = "/srv/demo"
+
+
+class Docker:
+    """Containers of two services that share one tag, one from elsewhere."""
+
+    def __init__(self):
+        self.tags = {"data:latest": "sha256:old", "web:1": "sha256:web"}
+        self.n, self.calls, self.refuse, self.after = 0, [], "", {}
+        self.c = {}
+        for name, ref, img, where in (("fetch", "data:latest", "sha256:old", ROOT + "/data"), ("web", "web:1", "sha256:web", ROOT),
+                                      ("other", "x:1", "sha256:x", "/srv/demolition")):
+            self.up(name, ref, img, where)
+
+    def up(self, name, ref=None, img=None, where=None, **state):
+        self.n += 1
+        old = self.c.get(name)
+        ref = ref or old["Config"]["Image"]
+        self.c[name] = {"Id": f"id{self.n}", "Name": "/" + name, "Image": img or self.tags[ref], "RestartCount": 0,
+                        "State": {"Status": "running", **state},
+                        "Config": {"Image": ref, "Labels": old["Config"]["Labels"] if old else {
+                            rw.LABEL + "project": "p", rw.LABEL + "service": "svc-" + name,
+                            rw.LABEL + "project.working_dir": where, rw.LABEL + "project.config_files": where + "/c.yml"}}}
+
+    def deploy(self, name="fetch", **state):
+        self.tags["data:latest"] = "sha256:new"
+        self.up(name, **state)
+
+    def __call__(self, cmd):
+        self.calls.append(cmd)
+        out, code = "", 0
+        if self.refuse and self.refuse in " ".join(cmd):
+            return subprocess.CompletedProcess(cmd, 1, "", "refused")
+        if cmd[1] == "ps":
+            out = "\n".join(f"{c['Id']}|{c['Config']['Labels'][rw.LABEL + 'project.working_dir']}" for c in self.c.values())
+        elif cmd[1:3] == ["container", "inspect"]:
+            out = json.dumps([c for c in self.c.values() if c["Id"] in cmd])
+        elif cmd[1:3] == ["image", "inspect"]:
+            out, code = (json.dumps([{"Id": self.tags[cmd[3]]}]), 0) if cmd[3] in self.tags else ("", 1)
+        elif cmd[1] == "tag":
+            self.tags[cmd[3]] = cmd[2]
+        elif cmd[1] == "compose":
+            self.up(cmd[-1].removeprefix("svc-"), **self.after)
+        return subprocess.CompletedProcess(cmd, code, out, "")
+
+
+@pytest.fixture()
+def d(tmp_path):
+    d = Docker()
+    d.path = tmp_path / "releases" / "7-4.json"
+    d.waits = []
+    d.begin = lambda: rw.begin(d.path, [ROOT, ""], d)
+    d.finish = lambda outcome="pass": rw.finish(d.path, [ROOT, ""], outcome, d, d.waits.append)
+    d.begin()
+    return d
+
+
+def test_a_good_release_is_left_alone(d):
+    assert set(json.loads(d.path.read_text())["before"]) == {"fetch", "web"}    # not the one from elsewhere
+    d.deploy()
+    assert d.finish() == {"ok": True, "rolled_back": [], "text": "Alle Dienste laufen."}
+    assert sum(d.waits) >= rw.SETTLE_S and d.c["fetch"]["Image"] == "sha256:new" and not d.path.exists()
+
+
+@pytest.mark.parametrize("state,why", [
+    (dict(Status="restarting"), "läuft nicht"), (dict(Status="exited"), "läuft nicht"),
+    (dict(Health={"Status": "unhealthy"}), "krank"), (dict(Health={"Status": "starting"}), "nicht gesund")])
+def test_a_broken_service_brings_the_old_image_back(d, state, why):
+    d.deploy(**state)
+    r = d.finish()
+    assert (sum(d.waits) > 200) is (why == "nicht gesund")     # only a service still starting gets the long wait
+    assert not r["ok"] and why in r["text"] and r["rolled_back"] == ["fetch"] and "laufen wieder alle Dienste" in r["text"]
+    assert d.c["fetch"]["Image"] == "sha256:old" and d.tags["data:latest"] == "sha256:old" and d.c["web"]["Id"] == "id2"
+    up = next(c for c in d.calls if c[1] == "compose")
+    assert up == ["docker", "compose", "-p", "p", "--project-directory", ROOT + "/data", "-f", ROOT + "/data/c.yml",
+                  "up", "-d", "--no-deps", "--no-build", "--force-recreate", "svc-fetch"]
+
+
+@pytest.mark.parametrize("outcome", ["fail", "blocked", "crashed"])
+def test_the_agents_failure_is_enough(d, outcome):
+    d.deploy()
+    r = d.finish(outcome)
+    assert not r["ok"] and r["rolled_back"] == ["fetch"] and "Live-Ordner" in r["text"]
+
+
+def test_nothing_was_rolled_out(d):
+    r = d.finish("fail")
+    assert not r["ok"] and r["rolled_back"] == [] and "nichts zurückzusetzen" in r["text"]
+
+
+def test_gone_service_comes_back(d):
+    del d.c["web"]
+    up = d.up
+    d.up = lambda name, **kw: up(name, "web:1", "sha256:web", ROOT, **kw)
+    r = d.finish()
+    assert not r["ok"] and r["rolled_back"] == ["web"] and "web" in d.c
+
+
+def test_a_failed_way_back_is_said(d):
+    d.deploy(Status="exited")
+    d.refuse = "docker compose"
+    r = d.finish()
+    assert not r["ok"] and "ACHTUNG, Zurücksetzen gescheitert" in r["text"] and r["rolled_back"] == []
+    d2 = d.finish()      # and without its notes it never says "good"
+    assert not d2["ok"] and "nicht prüfen" in d2["text"]
+
+
+def test_the_old_image_does_not_run_either(d):
+    d.deploy(Status="exited")
+    d.after = dict(Status="exited")
+    assert "danach noch nicht in Ordnung: fetch" in d.finish()["text"]
+
+
+def test_a_service_that_was_down_before_is_not_ours(d):
+    d.c["web"]["State"]["Status"] = "exited"
+    d.path.unlink()
+    d.begin()
+    assert d.finish()["ok"]
+
+
+def test_waiting_keeps_the_way_back_but_not_over_others(d):
+    d.deploy()
+    assert d.finish("wait")["ok"] and d.path.exists()
+    d.begin()
+    assert json.loads(d.path.read_text())["before"]["fetch"]["image"] == "sha256:old"
+    d.finish("wait")
+    d.tags["web:1"] = "sha256:web2"     # somebody else rolled this out meanwhile
+    d.up("web")
+    d.begin()
+    assert d.finish("fail")["rolled_back"] == ["fetch"] and d.c["web"]["Image"] == "sha256:web2"
+
+
+def test_services_sharing_a_tag_with_different_images(d):
+    d.up("late", "data:latest", "sha256:older", ROOT + "/data")
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    d.up("late")
+    d.finish("fail")
+    assert (d.c["late"]["Image"], d.c["fetch"]["Image"], d.tags["data:latest"]) == ("sha256:older", "sha256:old", "sha256:old")
+
+
+def test_docker_away_for_a_moment(d):
+    d.deploy(Status="exited")
+    d.refuse = "docker ps"
+    d.waits = type("W", (list,), {"append": lambda self, s: setattr(d, "refuse", "")})()
+    real = rw.finish(d.path, [ROOT], "pass", d, d.waits.append)
+    assert real["rolled_back"] == ["fetch"]
+
+
+def test_no_services_no_release(tmp_path):
+    d = Docker()
+    with pytest.raises(rw.Unreadable):
+        rw.begin(tmp_path / "x.json", ["/elsewhere"], d)
+
+
+# ---- in the stage ---------------------------------------------------------------
+
+@pytest.fixture()
+def kit(tmp_path, monkeypatch):
+    kit = Kit(tmp_path, monkeypatch)
+    kit.docker = Docker()
+    monkeypatch.setattr(worker, "_service_roots", lambda: [ROOT])
+    begin, finish = rw.begin, rw.finish
+    monkeypatch.setattr(rw, "begin", lambda path, roots: begin(path, roots, kit.docker))
+    monkeypatch.setattr(rw, "finish", lambda path, roots, outcome: finish(path, roots, outcome, kit.docker, lambda s: None))
+    return kit
+
+
+def release(kit, by="autopilot"):
+    stage = {**kit.plan("implementation-engineer", "integration-ops", running=2), "released_by": by}
+    asyncio.run(worker.stage_one(kit.task, stage))
+
+
+def test_stage_passes_with_proof(kit):
+    kit.agent = lambda cwd: kit.docker.deploy()
+    release(kit)
+    assert kit.done[0].ev["release"]["ok"] and pipeline.AUTO_RELEASE_RULES in kit.runs[0]
+
+
+def test_stage_is_rolled_back(kit):
+    kit.agent, kit.result = lambda cwd: kit.docker.deploy(), section("fail")
+    release(kit)
+    assert kit.done[0].ev["release"]["rolled_back"] == ["fetch"]
+
+
+def test_the_users_release_stays_as_it_was(kit):
+    kit.agent, kit.result = lambda cwd: kit.docker.deploy(), section("fail")
+    release(kit, by=None)
+    assert "release" not in kit.done[0].ev and pipeline.AUTO_RELEASE_RULES not in kit.runs[0]
+    assert "click on this release" in kit.runs[0] and kit.docker.c["fetch"]["Image"] == "sha256:new"
+
+
+def test_without_a_way_back_no_agent_runs(kit):
+    kit.docker.refuse = "ps"
+    release(kit)
+    assert not kit.runs and kit.failed[0].startswith(stage_result.NOTHING_YET)
+
+
+def test_a_run_cut_off_by_the_usage_limit_is_looked_after(kit, monkeypatch):
+    async def limited(task, **kw):
+        kit.docker.deploy()
+        return None, ""
+    monkeypatch.setattr(worker, "_run_agent_session", limited)
+    release(kit)
+    assert kit.docker.c["fetch"]["Image"] == "sha256:old" and "Zurück auf dem alten Stand" in kit.notes[-1].text

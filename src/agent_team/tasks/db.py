@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS task_stages (
     session_attempt INTEGER,
     session_cuts INTEGER NOT NULL DEFAULT 0,
     ask_json TEXT,
+    released_by TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
@@ -269,6 +270,10 @@ def _ensure_db() -> Path:
         if scols and "ask_json" not in scols:
             # What explains the question of an awaiting stage (_ask_json).
             cx.execute("ALTER TABLE task_stages ADD COLUMN ask_json TEXT")
+        if scols and "released_by" not in scols:
+            # 'autopilot' = a release nobody tapped (tasks/autorelease.py): the
+            # worker watches it and puts the old images back when it fails.
+            cx.execute("ALTER TABLE task_stages ADD COLUMN released_by TEXT")
         if "self_started" not in cols:
             # Started by the lead's autopilot (autostart.py), not by a tap:
             # no implement stage in a live repo without a click.
@@ -1403,8 +1408,10 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
 
 def _start_stage(
     cx: sqlite3.Connection, task_id: int, stage: dict, now: str,
-    pending_answer: Optional[str] = None, after_wait: bool = False,
+    pending_answer: Optional[str] = None, after_wait: bool = False, released_by: Optional[str] = None,
 ) -> None:
+    if released_by or not (after_wait or pending_answer):   # an answer goes on with the same release
+        cx.execute("UPDATE task_stages SET released_by=? WHERE id=?", (released_by, stage["id"]))
     cx.execute(
         "UPDATE task_stages SET status='running', attempt=attempt+1, started_at=?, "
         "finished_at=NULL, error=NULL, pending_answer=?, updated_at=?, wait_until=NULL, "
@@ -1714,6 +1721,60 @@ def stage_retryable(task_status: str, stage: dict, stages: list[dict]) -> bool:
             and last is not None and last["seq"] == stage["seq"])
 
 
+def release_open() -> Optional[int]:
+    """A task whose release stage has begun and not ended (running, waiting,
+    or stopped with a question)."""
+    with _connect() as cx:
+        return _release_open(cx)
+
+
+def _release_open(cx: sqlite3.Connection) -> Optional[int]:
+    roles = sorted(agent_roles.CONFIRM_ROLES)
+    row = cx.execute(
+        "SELECT s.task_id FROM task_stages s JOIN tasks t ON t.id=s.task_id WHERE s.status IN ('running','awaiting_input') "
+        f"AND t.status NOT IN ('done','closed','backlog') AND s.role IN ({','.join('?' * len(roles))}) LIMIT 1", roles).fetchone()
+    return int(row[0]) if row else None
+
+
+def start_release(task_id: int, seq: int, updated_at: str) -> Optional[dict]:
+    """The lead autopilot releases (tasks/autorelease.py, the only caller; no
+    route leads here). Only a release never tried before, one at a time, and
+    only while the task is as it was when it was checked."""
+    now = _now()
+    with _tx() as cx:
+        task = _task_row(cx, task_id)
+        if not task or task["status"] != "plan_ready" or task["updated_at"] != updated_at:
+            return None
+        stages = _stage_rows(cx, task_id)
+        pending = [s for s in stages if s["status"] == "pending"]
+        if (len(pending) != 1 or pending[0]["seq"] != seq or pending[0]["role"] not in agent_roles.CONFIRM_ROLES
+                or int(pending[0]["attempt"] or 0) or blocking_stage(stages) is not None
+                or not task.get("self_started") or task["red_lines_open"] or task.get("paused_reason")
+                or task.get("user_paused_at") or _wait_until(cx, task_id, pending[0]) is not None
+                or _release_open(cx) is not None or not budget_gate()[0]):
+            return None
+        _start_stage(cx, task_id, pending[0], now, released_by=stage_result.BY_AUTOPILOT)
+    return get_task(task_id)
+
+
+def _release_gate(res: "stage_result.StageResult", stage: dict, evidence: Optional[dict]) -> None:
+    """A release the autopilot started counts only with the worker's own look
+    at the services (worker/release_watch.py); it can only tighten."""
+    if stage.get("released_by") != stage_result.BY_AUTOPILOT:
+        return
+    seen = (evidence or {}).get("release")
+    if not isinstance(seen, dict):
+        seen = {"ok": False, "text": "Der Worker hat nach dem Rollout nicht nachgesehen, ob alles läuft."}
+    if seen.get("ok") is True:
+        return
+    text = str(seen.get("text") or "")
+    if res.verdict not in ("fail", "blocked"):
+        res.verdict = "fail"
+        res.questions, res.options = [], []
+    res.findings = [*res.findings, {"id": "ROLLOUT", "severity": "high", "text": text, "resolved": False}]
+    res.summary = f"{res.summary} — {text}".strip(" —")
+
+
 def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
     """Re-run a stage the user may retry (see stage_retryable). Fresh attempt;
     the worker may resume the stored session.
@@ -1732,6 +1793,9 @@ def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
             return None
         if agent and task["status"] not in ("failed", "limit_reached"):
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: im Status '{task['status']}' nur per Klick des Users")
+        if agent and stage.get("released_by") == stage_result.BY_AUTOPILOT:
+            raise UserOnlyError(f"Stufe {seq} erneut versuchen: Ein selbst gestarteter Rollout läuft nur einmal, "
+                                "danach nur per Klick des Users")
         if agent and _needs_click(task, stage):
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: "
                                 f"{task['red_lines_text'] or 'Live-Repo.'} Nur per Klick des Users")
@@ -2378,6 +2442,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                 res.summary = (res.summary + " — Kennzahl-Prüfung: " + "; ".join(failed)).strip(" —")
         _evidence_gate(res, stage, _stage_rows(cx, task_id), evidence)
         _suite_gate(res, evidence)
+        _release_gate(res, stage, evidence)
         if res.verdict == "wait":
             _check_wait(stage, res)
         if res.metrics:

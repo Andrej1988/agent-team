@@ -1,0 +1,240 @@
+"""Lead autopilot: it rolls out what waits for nothing else, and every single
+reason that must keep the release the user's click."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+import pytest
+
+from agent_team import projects, triggers
+from agent_team.tasks import agent_roles, autoclose, autorelease, db, mirror, stage_result
+from test_autoclose import chan, env, iso, say, sql, state  # noqa: F401
+
+REPO = "demo-monitoring"
+CODE = "diff --git a/src/export.py b/src/export.py\n--- a/src/export.py\n+++ b/src/export.py\n@@ -1 +1 @@\n-a = 1\n+a = 2\n"
+OK = {"at": "x", "repos": {REPO: {"ok": True}, ".": {"skipped": "keine"}}}
+
+
+def allow(on=True, repos=frozenset(), monkeypatch=None):
+    p = dataclasses.replace(projects.current(), autopilot_release=on, autopilot_allow=("live_data",))
+    projects.register(p)
+    roles = dataclasses.replace(agent_roles.current(), LIVE_BOT_REPOS=frozenset(repos))
+    monkeypatch.setattr(agent_roles, "current", lambda: roles)
+    return p
+
+
+@pytest.fixture()
+def on(env, monkeypatch):  # noqa: F811
+    env.posts, env.chat_up = [], True
+    monkeypatch.setattr(mirror, "_post", lambda ch, path, body: env.chat_up and (env.posts.append(body) or True))
+    with projects.use(allow(monkeypatch=monkeypatch)):
+        assert autoclose.set_release(True)
+        yield env
+
+
+def diff(tid, text=CODE, repo=REPO):
+    d = projects.current().control_dir / "worktrees"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{tid}.diff").write_text(f"##### {repo} (main...task/{tid})\n a | 2 +-\n\n{text}")
+
+
+def ready(title="Export repariert", touches=("live_data",), **branch):
+    """Reviewed two hours ago, waits only for its release."""
+    tid = db.create_task(title, "d", 2, [REPO])["id"]
+    plan = {"touches": list(touches) if touches is not None else None, "max_rounds": 3}
+    sql("UPDATE tasks SET status='plan_ready', mode='pipeline', self_started=1, plan_json=?, updated_at=? WHERE id=?",
+        json.dumps(plan), iso(2), tid)
+    for seq, role in ((1, "implementation-engineer"), (2, "reviewer"), (3, "integration-ops")):
+        sql("INSERT INTO task_stages (task_id, seq, role, kind, goal, status, verdict, finished_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'x', ?, ?, ?, '', '')", tid, seq, role, "advise" if seq == 2 else "implement",
+            *(("pending", None, None) if seq == 3 else ("done", "pass", iso(4 - seq))))
+    projects.register_task_channel("demo", tid, title)
+    say(tid, (2, "busy", {"busy": True}), (1.9, "busy", {"busy": False}))
+    state(tid, **{"repos": {REPO: {"ahead": 1, "unsaved": False}, ".": {"ahead": 0}}, "pending": True, "applied": None,
+                  "suites_evidence": OK, **branch})
+    diff(tid)
+    return tid
+
+
+def why(tid):
+    return " | ".join(autorelease.refusals(db.get_task(tid), db.list_stages(tid)))
+
+
+def end(tid, verdict="pass", ok=True, text="Alle Dienste laufen."):
+    out = "# Stage result\n```json\n" + json.dumps({"verdict": verdict, "summary": "ausgerollt"}) + "\n```"
+    return db.complete_stage(tid, 3, 1, out, {"release": {"ok": ok, "text": text}})
+
+
+def test_rolls_out_and_reports(on):
+    tid = ready()
+    assert why(tid) == "" and autorelease.tick() == tid
+    s = db.list_stages(tid)[2]
+    assert (s["status"], s["released_by"], s["attempt"]) == ("running", "autopilot", 1)
+    assert on.posts[0]["title"].startswith(f"Rollt selbst aus: #{tid}") and autorelease.running(tid)
+    assert autorelease.tick() is None and len(on.posts) == 1
+    assert end(tid)["status"] == "done"
+    autorelease.tick()
+    assert on.posts[1]["title"].startswith(f"Selbst ausgerollt: #{tid}") and not autorelease.running(tid)
+    assert autoclose.load_config()["release"] and len(on.posts) == 2
+
+
+def test_one_at_a_time_and_a_daily_limit(on, monkeypatch):
+    a, b = ready(), ready("Suche leer")
+    first = autorelease.tick()
+    assert first in (a, b) and autorelease.tick() is None
+    assert f"#{first}" in autoclose.status()["release"]["hold"]
+    end(first)
+    assert autorelease.tick() == ({a, b} - {first}).pop()
+    end(({a, b} - {first}).pop())
+    c = ready("Karte verschoben")
+    object.__setattr__(projects.current(), "autopilot_max_per_day", 2)
+    assert autorelease.tick() is None and "schon 2" in autoclose.status()["release"]["hold"]
+    assert db.get_task(c)["status"] == "plan_ready"
+
+
+@pytest.mark.parametrize("verdict,ok", [("pass", False), ("wait", False), ("needs_input", False), ("fail", False)])
+def test_failed_release_switches_off_and_tells(on, verdict, ok):
+    tid = ready()
+    autorelease.tick()
+    t = end(tid, verdict, ok, "Nach dem Rollout: demo-web läuft nicht. Zurück auf dem alten Stand: demo-web.")
+    s = db.list_stages(tid)[2]
+    assert t["status"] != "done" and (s["status"], s["verdict"]) == ("done", "fail")
+    autorelease.tick()
+    card = on.posts[-1]
+    assert card["title"].startswith("Rollout nicht geklappt") and "Zurück auf dem alten Stand" in card["text"]
+    assert card["level"] == "important" and not autoclose.load_config()["release"]
+    assert f"#{tid}" in autoclose.status()["release"]["note"]
+    ready("Suche leer")
+    assert autorelease.tick() is None
+
+
+def test_a_pass_without_the_workers_look_does_not_count(on):
+    tid = ready()
+    autorelease.tick()
+    out = '# Stage result\n```json\n{"verdict": "pass", "summary": "ok"}\n```'
+    db.complete_stage(tid, 3, 1, out, {})
+    assert db.list_stages(tid)[2]["verdict"] == "fail"
+
+
+def test_stopped_before_anything_was_live_keeps_the_switch(on):
+    tid = ready()
+    autorelease.tick()
+    db.fail_stage(tid, 3, 1, f"{stage_result.NOTHING_YET} Branch nicht übernommen: Tests rot")
+    autorelease.tick()
+    assert "wartet auf dich" in on.posts[-1]["text"] and autoclose.load_config()["release"]
+    assert autorelease.tick() is None      # not a second time
+    with pytest.raises(db.UserOnlyError):
+        db.retry_stage(tid, 3, agent=True)
+    assert db.retry_stage(tid, 3)["status"] == "running"
+    assert db.list_stages(tid)[2]["released_by"] is None   # the user's tap: a normal release
+
+
+def test_an_answer_goes_on_with_the_same_release(on):
+    tid = ready()
+    autorelease.tick()
+    out = '# Stage result\n```json\n{"verdict": "needs_input", "summary": "?", "questions": ["Weiter?"]}\n```'
+    db.complete_stage(tid, 3, 1, out, {"release": {"ok": True, "text": ""}})
+    assert db.get_task(tid)["status"] == "awaiting_input" and autorelease.tick() is None
+    db.answer_stage(tid, 3, "ja")
+    assert db.list_stages(tid)[2]["released_by"] == "autopilot"
+
+
+def test_nothing_starts_without_the_record(on):
+    tid = ready()
+    on.chat_up = False
+    assert autorelease.tick() is None and db.get_task(tid)["status"] == "plan_ready"
+
+
+def test_the_switch(env, monkeypatch):  # noqa: F811
+    path = "/api/lead-autopilot/demo"
+    assert env.user("GET", path).json()["release"] is None
+    assert env.user("POST", path, {"release": True}).status_code == 409      # not in this project
+    p = allow(monkeypatch=monkeypatch)
+    monkeypatch.setattr(projects, "all_projects", lambda: [p])
+    with projects.use(p):
+        assert env.client.post(path, json={"release": True}).status_code == 403   # agents
+        tid = ready()
+        assert autorelease.tick() is None                                      # off by default
+        r = env.user("POST", path, {"release": True}).json()["release"]
+        assert r["on"] and r["waiting"] == [{"task": tid, "title": "Export repariert", "reasons": []}]
+        env.user("POST", path, {"on": False})
+        assert autorelease.tick() is None
+        assert not env.user("POST", path, {"on": True}).json()["release"]["on"]
+    with projects.use(allow(repos=["demo-swing"], monkeypatch=monkeypatch)):
+        assert not autoclose.set_release(True) and not autorelease.load()     # never beside a live repo
+
+
+REASONS = {
+    "not its own": (lambda t: sql("UPDATE tasks SET self_started=0 WHERE id=?", t), "nicht nur auf den Rollout"),
+    "tried before": (lambda t: sql("UPDATE task_stages SET attempt=1 WHERE task_id=? AND seq=3", t), "schon einmal"),
+    "review failed": (lambda t: sql("UPDATE task_stages SET verdict='fail' WHERE task_id=? AND seq=2", t), "Prüfung"),
+    "no review": (lambda t: sql("UPDATE task_stages SET status='skipped' WHERE task_id=? AND seq=2", t), "Prüfung"),
+    "finding": (lambda t: sql("UPDATE task_stages SET findings_json=? WHERE task_id=? AND seq=2",
+                              json.dumps([{"id": "A", "severity": "high", "text": "x"}]), t), "schwere Befunde"),
+    "paused": (lambda t: sql("UPDATE tasks SET paused_reason='Budget' WHERE id=?", t), "pausiert"),
+    "red tests": (lambda t: state(t, repos={REPO: {"ahead": 1}}, suites_evidence={"repos": {REPO: {"ok": False}}}), "Testlauf"),
+    "no tests": (lambda t: state(t, repos={REPO: {"ahead": 1}}), "Testlauf"),
+    "unknown repo": (lambda t: state(t, repos={"else": {"ahead": 1}}, suites_evidence=OK), "unbekannt"),
+    "no state": (lambda t: state(t, repos=None), "unbekannt"),
+    "unsaved": (lambda t: state(t, repos={REPO: {"ahead": 1, "unsaved": True}}, suites_evidence=OK), "nicht gespeichert"),
+    "applying": (lambda t: triggers.request(triggers.web_dir(projects.current()) / "worktrees" / f"{t}.apply"), "Übernehmen"),
+    "cut diff": (lambda t: diff(t, CODE + "\n…(gekürzt)…\n"), "zu viele"),
+    "other repo in the diff": (lambda t: diff(t, repo="demo-swing"), "nicht vollständig"),
+    "user wrote": (lambda t: say(t, (0.5, "user", {"text": "Moment"})), "geschrieben"),
+    "agent busy": (lambda t: say(t, (0.5, "busy", {"busy": True})), "arbeitet"),
+    "question": (lambda t: say(t, (0.5, "question", {"req_id": "q1"})), "offene Frage"),
+}
+
+
+@pytest.mark.parametrize("name", REASONS)
+def test_stays_the_users_click(on, name):
+    tid = ready()
+    change, reason = REASONS[name]
+    change(tid)
+    assert reason in why(tid)
+    assert autorelease.tick() is None and db.list_stages(tid)[2]["status"] == "pending" and not on.posts
+
+
+@pytest.mark.parametrize("over,reason", [
+    (dict(touches=None), "nicht klar"), (dict(touches=["unknown"]), "nicht klar"), (dict(touches=["costs"]), "Kosten"),
+    (dict(touches=["publish"]), "Veröffentlichen"), (dict(title="Login: Sitzung läuft ab"), "Sicherheit")])
+def test_red_lines(on, over, reason):
+    tid = ready(**over)
+    assert reason in why(tid) and autorelease.tick() is None
+
+
+def change(path, line="x = 2"):
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n+{line}\n"
+
+
+@pytest.mark.parametrize("path,line,reason", [
+    (".env", "A=1", "Einstellungen"), ("docker-compose.yml", "x", "Einstellungen"), ("app/Dockerfile", "x", "Einstellungen"),
+    (".claude/settings.json", "x", "Einstellungen"), ("requirements.txt", "x==1", "Abhängigkeiten"),
+    ("sql/init.sql", "x", "Schema"), ("src/auth/users.py", "x", "Anmeldung"), ("src/login.ts", "x", "Anmeldung"),
+    ("src/session_store.py", "x", "Anmeldung"), ("web/datenschutz.html", "x", "Rechtstexte"), ("docs/agb.md", "x", "Rechtstexte"),
+    ("src/db.py", '    cx.execute("ALTER TABLE a ADD b")', "Schema"), ("src/db.py", "SCHEMA_VERSION = 42", "Schema"),
+    ("src/job.py", '    cx.execute("delete from offers")', "Löschen"),
+])
+def test_what_old_images_do_not_undo(on, path, line, reason):
+    tid = ready()
+    diff(tid, CODE + change(path, line))
+    assert "ändert " in why(tid) and reason in why(tid)
+
+
+@pytest.mark.parametrize("path,line", [
+    ("tests/test_login.py", "x"), ("tests/test_db.py", 'c.execute("ALTER TABLE a ADD b")'), ("SESSION.md", "ALTER TABLE a"),
+    ("CLAUDE.md", "Login"), ("config/providers.yml", "x: 1"), ("src/author.py", "x"), ("src/tokenizer.py", "x")])
+def test_harmless_changes(on, path, line):
+    tid = ready()
+    diff(tid, CODE + change(path, line))
+    assert why(tid) == ""
+
+
+def test_the_user_stops_it(on):
+    from agent_team.tasks import autostart
+    tid = ready()
+    autorelease.tick()
+    autostart.users_no(db.get_task(tid))
+    assert not autoclose.load_config()["release"]

@@ -12,7 +12,8 @@
 #             correct wrong live data on its own, `click_repos: [name]` = repos
 #             in which its tasks wait for your click, `max_level: high`
 #             (default medium) and `max_per_day: 8` (default 3) = what it
-#             starts on its own
+#             starts on its own; `release: true` (default false) offers the
+#             switch "selbst ausrollen", never where a live repo exists
 projects:
   webapp:
     name: My Webapp

@@ -38,6 +38,11 @@ WAIT_OVER_MARK = "[Automatic: the wait time you asked for is over]"
 # worker must not present it as the user's own decision.
 AGENT_ANSWER_MARK = "[Answer passed on by an agent, not typed or tapped by the user]"
 
+# task_stages.released_by of a release nobody tapped (autorelease.py), and how
+# the error of such a release starts when it ended before anything was live.
+BY_AUTOPILOT = "autopilot"
+NOTHING_YET = "Vor dem Ausrollen abgebrochen, live ist nichts geändert."
+
 # Answer to "the tests could not be measured": the worker repeats only its test
 # gate on the finished stage, no agent runs (worker.stage_one).
 RETEST_OPTION = "Tests noch einmal messen (der Agent läuft nicht noch einmal)"
