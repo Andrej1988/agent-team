@@ -272,9 +272,14 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
         nxt = next((s for s in stages if s["status"] == "pending"), None)
         if nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES:
             # Deploy / live: say so plainly — this click changes the live system.
+            from . import autorelease  # late: it builds on this module
             label = _role_label(nxt["role"])
-            out.append({"title": f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
-                        "text": (_short(nxt.get("goal"), 900) or label)
+            itself = autorelease.pending(task, stages)
+            out.append({"title": f"⏳ Stufe {nxt['seq']} · {label}: rollt der Autopilot selbst aus" if itself else
+                        f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
+                        "text": ("Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft. Kommt etwas "
+                         "dazwischen, steht der Task wieder in deiner Inbox.\n\n" if itself else "")
+                        + (_short(nxt.get("goal"), 900) or label)
                         + ("\n\nVorher spielt der Worker Branch task/%d in den Live-Ordner ein; deployt wird aus "
                            "diesem Stand (ohne Push)." % tid if worktree_state(tid) is not None
                            else "\n\nDanach committet diese Stufe die Änderungen des Tasks (ohne Push)."),

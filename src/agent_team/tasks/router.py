@@ -33,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import autoclose, autostart, decide, mirror, retests, similar, stage_result
+from . import autoclose, autorelease, autostart, decide, mirror, retests, similar, stage_result
 
 router = APIRouter()
 
@@ -513,6 +513,8 @@ def closeout():
         if not (chatlog.channel_dir(channel) / "log.jsonl").exists() or chatlog.archived(channel):
             continue
         stages = tasks_db.list_stages(t["id"])
+        if autorelease.pending(t, stages):
+            continue   # the autopilot rolls it out itself
         try:
             if retests.pending(t, stages):
                 continue   # the autopilot measures again first; the user's card only when that fails

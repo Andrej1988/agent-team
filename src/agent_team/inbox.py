@@ -23,6 +23,7 @@ import time
 
 from . import browser_view, projects, push
 from .chat import log as chatlog
+from .tasks import autorelease
 from .tasks import db as tasks_db
 
 log = logging.getLogger("agent_team.inbox")
@@ -87,6 +88,9 @@ def items_for(project: projects.Project) -> list[dict[str, Any]]:
                 continue
             if t["status"] == "plan_ready" and (t.get("paused_reason") or ""):
                 continue  # autopilot parked it (budget / wait period) — resumes by itself
+            if t["status"] == "plan_ready" and t.get("self_started") and autorelease.pending(
+                    tasks_db.get_task(t["id"]) or t, tasks_db.list_stages(t["id"])):
+                continue  # the autopilot rolls it out itself
             kind, reason = _INBOX_STATUS[t["status"]]
             out.append({
                 "project": project.id,
