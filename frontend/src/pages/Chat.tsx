@@ -622,6 +622,14 @@ export default function Chat() {
     }
     return info?.live?.bg_tasks ?? 0
   }, [events, info])
+  // Commands that outlived their time limit: they run on, the agent does not wait.
+  const bgDetached = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i]
+      if (e.type === 'bg' && typeof e.running === 'number') return e.detached ?? 0
+    }
+    return info?.live?.bg_detached ?? 0
+  }, [events, info])
   const blocks = useMemo(() => toBlocks(events), [events])
   // Service channel: input goes to the program behind it, not to an agent.
   const [service, setService] = useState<ServiceChannel | null>(null)
@@ -1234,6 +1242,11 @@ export default function Chat() {
         {!busy && bgRunning > 0 && (
           <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
             <Loader2 size={13} className="animate-spin" /> arbeitet im Hintergrund ({bgRunning === 1 ? '1 Aufgabe' : `${bgRunning} Aufgaben`}) …
+          </div>
+        )}
+        {!busy && !bgRunning && bgDetached > 0 && (
+          <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
+            <Loader2 size={13} className="animate-spin" /> läuft im Hintergrund weiter ({bgDetached === 1 ? '1 Befehl' : `${bgDetached} Befehle`}) …
           </div>
         )}
         {!busy && !bgRunning && (info?.task?.working || info?.task?.applying) && (

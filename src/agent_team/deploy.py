@@ -54,7 +54,7 @@ async def _busy() -> list[dict]:
     try:
         for c in await chat_web.channels():
             live = c.get("live") or {}
-            if live.get("busy"):
+            if live.get("busy") or live.get("bg_detached"):
                 out.append({"kind": "chat", "id": c["id"], "label": c.get("label") or c["id"], "project": c["project"]})
             elif (c.get("task") or {}).get("working"):
                 out.append({"kind": "task", "id": c["id"], "label": c.get("label") or c["id"], "project": c["project"]})

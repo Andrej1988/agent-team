@@ -123,7 +123,7 @@ export default function ChatList({ onUnread }: { onUnread?: (n: number) => void 
                     <span className={`font-medium ${c.archived ? 'text-slate-400' : 'text-slate-100'}`}>{c.label}</span>
                     {c.custom && <span className="rounded bg-sky-900/60 px-1.5 text-[11px] text-sky-200">{c.cwd.split('/').pop()}</span>}
                     {c.archived && <span className="rounded bg-slate-700 px-1.5 text-[11px] text-slate-300">archiviert</span>}
-                    {(c.live?.busy || c.task?.working) && <Loader2 size={12} className="animate-spin text-sky-400" />}
+                    {(c.live?.busy || !!c.live?.bg_detached || c.task?.working) && <Loader2 size={12} className="animate-spin text-sky-400" />}
                     {c.open_requests > 0 && <span className="rounded bg-amber-500/20 px-1.5 text-[11px] text-amber-200">wartet auf dich</span>}
                     <span className="ml-auto text-[11px] text-slate-500">{when(c.last_ts)}</span>
                   </div>

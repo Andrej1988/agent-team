@@ -517,3 +517,94 @@ def test_restart_closes_background_tasks_of_the_old_process(tmp_path, monkeypatc
     assert runtime.ChannelRuntime(ch, None).close_interrupted_turn()
     last = chatlog.read_events("demo-chat")[-1]
     assert last["task"] == "wf1" and last["state"] == "done" and last["running"] == 0
+
+
+def _idle_with_command(rt, c, tid="b7"):
+    """A turn whose Bash command outlived its time limit; the agent answered."""
+    async def go():
+        turn = asyncio.create_task(rt._turn("los"))
+        await _until(lambda: c.sent)
+        for m in (started(tid, "classify"), moved(tid), say("Ich melde mich, wenn der Lauf fertig ist."),
+                  result([c.sent[0][1]])):
+            await c.q.put(m)
+        await asyncio.wait_for(turn, 3)
+    return go()
+
+
+def test_a_detached_command_shows_and_keeps_the_session(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _idle_with_command(rt, c)
+        info = rt.info()
+        assert (info["bg_tasks"], info["bg_detached"], info["busy"]) == (0, 1, False)
+        rt.last_active -= 3600
+        assert not await rt.close_if_idle(60)           # would kill the command
+        await c.q.put(finished("b7"))
+        await _until(lambda: not rt.bg_tasks)
+        await _drain(c)
+
+    asyncio.run(run())
+    bg = [e for e in chatlog.read_events("demo-chat") if e["type"] == "bg" and e.get("state")]
+    assert [(e["state"], e["running"], e["detached"]) for e in bg] == [
+        ("started", 1, 0), ("detached", 0, 1), ("done", 0, 0)]
+    assert rt.cut_off_work() == []
+
+
+def test_the_agent_looks_after_what_a_restart_cut_off_once(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _idle_with_command(rt, c)
+        await rt.drop_client(keep_session=True, restart=True)
+
+    asyncio.run(run())
+    new = runtime.ChannelRuntime(rt.ch, None)
+    new.close_interrupted_turn()
+    assert new.cut_off_work() == ["classify"]
+    prompts = []
+
+    async def turn(prompt):
+        prompts.append(prompt)
+        new.log.append("busy", busy=True)
+        new.log.append("busy", busy=False)
+    monkeypatch.setattr(new, "_turn", turn)
+
+    async def follow():
+        new.state.session_ids["claude"] = "s1"
+        new.state.autopilot["on"] = True
+        assert not await new.follow_up_cut_off()        # the autopilot goes on by itself
+        new.state.autopilot["on"] = False
+        assert await new.follow_up_cut_off()
+        await new.turn_task
+        assert not await new.follow_up_cut_off()
+    asyncio.run(follow())
+    assert len(prompts) == 1 and "classify" in prompts[0] and "Do not start the command again" in prompts[0]
+    assert not any(e["type"] == "user" and "classify" in (e.get("text") or "")
+                   for e in chatlog.read_events("demo-chat"))
+
+
+def test_a_killed_service_leaves_no_detached_command_behind(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "DATA_ROOT", tmp_path)
+    ch = projects.Channel(id="demo-chat", project="demo", label="Demo", cwd="/tmp")
+    old = runtime.ChannelRuntime(ch, None)
+    old.log.append("bg", text="▶ bg task b1 started — classify", task="b1", state="started", running=1, detached=0)
+    old.log.append("bg", text="· b1", task="b1", state="detached", running=0, detached=1)
+    new = runtime.ChannelRuntime(ch, None)
+    assert new.close_interrupted_turn() and new.cut_off_work() == ["classify"]
+    assert chatlog.read_events("demo-chat")[-1]["detached"] == 0
+    # a turn cut off with it: the user is asked to send again, no second voice
+    old.log.append("busy", busy=True)
+    old.log.append("bg", text="▶ bg task b2 started — x", task="b2", state="started", running=1, detached=0)
+    new = runtime.ChannelRuntime(ch, None)
+    assert new.close_interrupted_turn() and new.cut_off_work() == []
+
+
+def test_a_dropped_session_is_no_restart(tmp_path, monkeypatch):
+    rt, c = _rt(tmp_path, monkeypatch)
+
+    async def run():
+        await _idle_with_command(rt, c)
+        await rt.drop_client(keep_session=True)
+    asyncio.run(run())
+    assert rt.cut_off_work() == []

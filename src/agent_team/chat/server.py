@@ -58,12 +58,14 @@ async def lifespan(_app: FastAPI):
     prober = asyncio.create_task(_probe_loop())
     reaper = asyncio.create_task(_idle_loop())
     pilot = asyncio.create_task(_autopilot_loop())
+    follow = asyncio.create_task(_follow_up_cut_off())
     yield
+    follow.cancel()
     prober.cancel()
     reaper.cancel()
     pilot.cancel()
     for rt in runtimes.values():
-        await rt.drop_client(keep_session=True)
+        await rt.drop_client(keep_session=True, restart=True)
 
 
 app = FastAPI(title="agent-team-chat", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -437,6 +439,22 @@ async def _idle_loop() -> None:
                 rt.pause_hint()
             except Exception:  # noqa: BLE001 — one channel must not stop the rest
                 log.exception("[%s] idle/login check failed", rt.ch.id)
+
+
+FOLLOW_UP_DELAY_S = 20.0
+
+
+async def _follow_up_cut_off() -> None:
+    """Once after the start: agents whose background work the restart cut off
+    look what became of it (runtime.follow_up_cut_off), one after the other."""
+    for rt in list(runtimes.values()):
+        try:
+            if not rt.cut_off_work():
+                continue
+            await asyncio.sleep(FOLLOW_UP_DELAY_S)   # the web app restarts along with this service
+            await rt.follow_up_cut_off()
+        except Exception:  # noqa: BLE001 — one channel must not stop the rest
+            log.exception("[%s] follow-up of cut-off work failed", rt.ch.id)
 
 
 AUTOPILOT_POLL_S = 10.0
