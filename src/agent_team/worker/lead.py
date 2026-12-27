@@ -381,9 +381,11 @@ answered) and write one "closeout" entry per task:
   would change something (money, risk, taste, deleting data, a go-ahead for
   something live, two ways with different results); not a nod to what checked
   facts already settle, that goes into "why"; in doubt it is a decision;
-  "check_later": anything somebody should
-  look at later because it will come (next run, a date, first normal use), or
-  a change to normal use that never ran for real;
+  "check_later": only what nobody would notice by itself and what would do
+  harm if it went wrong (money, wrong or lost data that stays, security) or must be done on a date;
+  not "see whether the next run works" when an alert or a failed run would
+  show it (check that; if you cannot tell, name it) or the user would see it
+  in normal use without loss;
   "leftover": known remaining errors or work without a task, also useful
   extras "only if wanted" (the user decides when starting them).
   Fill them honestly: a task may be closed without asking the user when

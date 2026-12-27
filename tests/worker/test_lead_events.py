@@ -208,7 +208,7 @@ def test_clean_task_is_nominated(world, monkeypatch):
 
 def test_the_daily_prompt_kept_its_rules():
     p = lead.build_prompt(LEAD, "x", [], [], "", {}, "", "")
-    for part in ('"create" a follow-up idea', '"check_later": anything', "Stopped tasks waiting", "Only report what is still"):
+    for part in ('"create" a follow-up idea', '"check_later": only what', "Stopped tasks waiting", "Only report what is still"):
         assert p.count(part) == 1
     assert "{follow}" not in p and "SITTING_RULES" not in p and '{"recommend"' in p
 

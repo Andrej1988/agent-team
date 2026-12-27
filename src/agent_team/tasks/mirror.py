@@ -373,21 +373,27 @@ one per point:
   75 % instead of 80 %, because the rest is left out on purpose), is a fact for
   "Geprüft", and your text does not ask about it. If the cause is not checked
   or not wanted, it is a leftover.
-- check_later: anything somebody should look at later because it will come (the
-  next run, a date, the first normal use), and a change to normal use that
-  never ran for real.
+- check_later: only what nobody would notice by itself AND what would do harm
+  if it went wrong: money, lost or wrong data that stays, security, or
+  something that must be done on a date (e.g. delete backups). Name the date or
+  event and the harm. NOT in the list: "see whether the next run works" when an
+  alert, the watchdog or a failed run would show it (check that it really
+  would; if you cannot tell, name it), or when the user would see it in normal
+  use and nothing is lost until then. Anything you can check now: check it now.
 - leftover: known remaining errors or work, also ones you only came across,
   work that still needs a task of its own, and useful extras ("only if
   wanted"): the user decides when that task starts, so it is no decision here,
   unless a task for it exists (then name its number in the text only).
 Whatever your text asks somebody to do, watch, try or decide is in a list too,
-also when the text calls it small, optional or unrelated. The same goes for
+also when the text calls it small, optional or unrelated; so do not ask in the
+text for what does not belong in a list. The same goes for
 anything from the stages that the user would notice or want to know: wrong
 data or behaviour that stays, a risk to money or data, a step not done.
 Not in a list, because nobody has to act on it: review notes without effect on
 data or behaviour (one more test, wording, line numbers, unused code), limits
 and edge cases the review accepted, how a rare fault is handled when that was
-tested with a simulated fault, watching in general without an event or date,
+tested with a simulated fault, watching in general without an event or date, a first normal run that reports
+its own failure,
 backups kept for a way back, and taking over the branch, pushing and deploying
 (the app knows those). Your own temporary files and containers: remove them
 now instead of naming them.
