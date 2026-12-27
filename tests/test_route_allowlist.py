@@ -205,6 +205,7 @@ AGENT_OK = {
     ("GET", T + "/role-stats"): (None, None, 200),
     ("GET", T + "/board"): (None, None, 200),
     ("GET", T + "/closeout"): (None, None, 200),
+    ("GET", T + "/startable"): (None, None, 200),
     ("GET", T + "/{task_id}"): (new, None, 200),
     ("PATCH", T + "/{task_id}"): (new, {"title": "anders"}, 200),
     ("GET", T + "/{task_id}/auth-error"): (new, None, 200),

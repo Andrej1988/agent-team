@@ -259,3 +259,91 @@ def test_both_prompts_explain_the_start(world):
 def test_one_start_per_finished_task():
     rows = [{**FOLLOW, "task": {"id": i}} for i in (51, 52)]
     assert [t["id"] for t, _ in lead.startable(rows, [({"id": 1}, {"raw": CLOSE})])] == [51]
+
+
+CARD = {"id": 7, "title": "Kaffee fehlt", "status": "new", "prio": 1, "details": "Alt.", "updated_at": "u1",
+        "proposed_at": "p", "repos": ["app"], "lead_note": "Warum jetzt"}
+GO = {"note": "Klar.", "complexity": "low", "complexity_reason": "Klein.", "auto": AUTO}
+
+
+@pytest.fixture()
+def cards(world, monkeypatch):
+    """No finished task; open start cards and a web app that answers."""
+    import io
+    import urllib.error
+    world.rows, world.open, world.reply = [], {"on": True, "limits": [], "cards": [CARD], "kept": []}, {}
+    base_get = lead._get
+    monkeypatch.setattr(lead, "_get", lambda b, path, timeout=30:
+                        world.open if path == "/api/tasks/startable" else base_get(b, path, timeout))
+    monkeypatch.setattr(lead.tasks_api, "list_tasks", lambda *a: [])
+
+    def post(base, path, body, method="POST"):
+        world.posts.append((path, body))
+        if path.endswith("/autostart"):
+            refused = world.reply.get(int(path.split("/")[3]))
+            if refused:
+                raise urllib.error.HTTPError(path, 409, "", {}, io.BytesIO(json.dumps({"detail": refused}).encode()))
+            return {"result": "started"}
+        return {"updated_at": "u2"} if method == "PATCH" else None
+    monkeypatch.setattr(lead, "_post", post)
+    world.answer = {"recommend": [{"id": 7, **GO}]}
+    return world
+
+
+def test_an_open_card_is_started_and_reported(cards):
+    cards.open["kept"] = [{"id": 8, "title": "Alte Zeilen", "updated_at": "u", "reasons": ["betrifft: Löschen"]}]
+    assert cards.tick() == 1 and "Kaffee fehlt" in cards.prompts[0]
+    (start, body), (notify, note) = cards.posts
+    assert start == "/api/tasks/7/autostart" and body["updated_at"] == "u1" and notify == "/api/notify/demo-lead"
+    assert "Gestartet: #7" in note["text"] and "#8 Alte Zeilen — betrifft: Löschen" in note["text"]
+    assert cards.state["last_run"] == NOW - 5 * H and cards.full == 0
+
+
+def test_a_task_partly_done_is_brought_up_to_date_first(cards):
+    cards.answer = {"recommend": [{"id": 7, **GO, "update": "Der Merge ist erledigt."}]}
+    cards.tick()
+    (patch, body), (_, start), _ = cards.posts
+    assert patch == "/api/tasks/7" and body["details"].startswith("Alt.\n\nStand ") and "Merge ist erledigt" in body["details"]
+    assert start["updated_at"] == "u2"
+
+
+@pytest.mark.parametrize("entry,refused,why", [
+    ({"auto": None, "note": "Ist schon behoben."}, None, "Ist schon behoben."),
+    ({}, {"refused": ["Aufwand hoch"], "limit": False}, "Aufwand hoch")])
+def test_a_card_left_is_looked_at_once_a_day(cards, entry, refused, why):
+    cards.answer = {"recommend": [{"id": 7, **GO, **entry}]}
+    cards.reply = {7: refused}
+    assert cards.tick() == 1 and why in cards.posts[-1][1]["text"]
+    assert cards.tick(2) == 1
+    cards.open["cards"] = [{**CARD, "updated_at": "u9"}]        # changed: look again
+    assert cards.tick(1) == 2
+
+
+def test_no_room_comes_again_when_there_is(cards):
+    cards.open["cards"] = [CARD, {**CARD, "id": 9}]
+    cards.answer = {"recommend": [{"id": 7, **GO}, {"id": 9, **GO}]}
+    cards.reply = {7: {"refused": ["es laufen schon 2"], "limit": True}}
+    cards.tick()
+    assert [p for p, _ in cards.posts] == ["/api/tasks/7/autostart", "/api/notify/demo-lead"]
+    assert "sobald Platz ist: #7, #9 (es laufen schon 2)" in cards.posts[-1][1]["text"]
+    cards.open["limits"] = ["es laufen schon 2"]
+    assert cards.tick(1) == 1                                    # no agent run while nothing could start
+    cards.open["limits"], cards.reply = [], {}
+    assert cards.tick(1) == 2 and "Gestartet: #7, #9" in cards.posts[-1][1]["text"]
+
+
+@pytest.mark.parametrize("change", [{"on": False}, {"limits": ["voll"]}, {"cards": []}])
+def test_no_card_run_without_a_reason(cards, change):
+    cards.open.update(change)
+    assert cards.tick() == 0
+
+
+def test_a_dead_card_run_is_not_repeated_at_once(cards):
+    cards.broken = True
+    assert cards.tick() == 1 and cards.tick(0.5) == 1 and cards.tick(1) == 2
+
+
+def test_finished_tasks_come_before_the_cards(cards):
+    cards.rows, cards.answer = [DONE], None
+    cards.tick()
+    assert "Open cards" not in cards.prompts[0]

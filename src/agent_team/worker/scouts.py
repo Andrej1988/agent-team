@@ -530,6 +530,7 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
             threading.Thread(target=_notify_dropped, args=(api_base, str(scout["channel"]), sid), daemon=True).start()
         trigger = (trigger_dir or control) / "scouts" / f"{sid}.run"
         manual = trigger.exists()
+        cards: dict = {}        # the lead goes through its open start cards
         rows: list[dict] = []   # a lead's small run between the daily ones: these tasks only
         if not manual:
             if due(scout, state, now):
@@ -539,7 +540,8 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
             elif scout.get("lead"):
                 from . import lead  # lead imports this module
                 rows = lead.events(scout, control, state, now, api_base)
-                if not rows:
+                cards = {} if rows else lead.cards(scout, state, now, api_base)
+                if not rows and not cards:
                     continue
             else:
                 continue
@@ -552,6 +554,8 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
             log.info("[scout %s] started by hand", sid)
         if rows:
             lead.note_events(state, rows, now)
+        elif cards:
+            lead.note_cards(state, cards, now)
         else:
             state["last_attempt"] = now
         # The app shows the run as running from here on (also after the user
@@ -561,7 +565,7 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
 
         _running.add(sid)
 
-        async def _go(s=scout, i=sid, ids=tuple(t["id"] for t in rows)):
+        async def _go(s=scout, i=sid, ids=tuple(t["id"] for t in rows), c=cards):
             try:
                 if s.get("report"):
                     from .report import run_report  # imports this module
@@ -569,6 +573,9 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
                 elif ids:
                     from .lead import run_events  # lead imports this module
                     await run_events(s, team_dir, control, label, cwd, api_base, ids)
+                elif c:
+                    from .lead import run_cards  # lead imports this module
+                    await run_cards(s, team_dir, control, label, cwd, api_base, c)
                 elif s.get("lead"):
                     from .lead import run_lead  # lead imports this module
                     await run_lead(s, team_dir, control, label, cwd, api_base)

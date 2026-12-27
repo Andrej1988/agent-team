@@ -131,10 +131,31 @@ def test_put_away_another_way(on, how):
     assert autoclose.status()["start"]["on"] is True
 
 
-def test_one_with_a_card_is_the_users(on):
+def test_one_with_a_card_starts_as_from_the_users_tap(on):
     tid = idea()
     db.propose_task(tid, "n")
-    assert "schon als Karte" in refused(on, tid)
+    assert ask(on, tid).status_code == 200 and db.get_task(tid)["self_started"] == 1
+
+
+def test_open_cards_for_the_lead(on):
+    good, bad, plain = idea(title="Alpha kaputt"), idea(title="Alte Zeilen löschen"), idea(title="Bravo fehlt")
+    gone = idea(title="Charlie leer")
+    for t in (good, bad, gone):
+        db.propose_task(t, "Risiko: nichts zu löschen", "high")     # the note is written anew, the estimate too
+    on.user("POST", f"/p/demo/api/tasks/{gone}/close", {"reason": "x"})
+    got = on.client.get("/p/demo/api/tasks/startable").json()
+    assert got["on"] is True and got["limits"] == []
+    assert [t["id"] for t in got["cards"]] == [good] and got["cards"][0]["details"] == "x"
+    assert [(t["id"], t["reasons"]) for t in got["kept"]] == [(bad, ["betrifft: Löschen"])]
+    autoclose.set_start(False)
+    assert on.client.get("/p/demo/api/tasks/startable").json()["on"] is False
+
+
+def test_no_room_is_told_apart_from_a_refusal(on, monkeypatch):
+    tid = idea()
+    assert ask(on, tid, question=True).json()["detail"]["limit"] is False
+    monkeypatch.setattr(db, "budget_gate", lambda: (False, "voll"))
+    assert ask(on, tid).json()["detail"]["limit"] is True
 
 
 @pytest.mark.parametrize("repos", [[], ["elsewhere"]])
@@ -176,7 +197,7 @@ def test_without_the_record_nothing_starts(on):
     assert ask(on, tid).status_code == 200      # and does not count
 
 
-@pytest.mark.parametrize("what", ["switch", "task", "card"])
+@pytest.mark.parametrize("what", ["switch", "task"])
 def test_looks_again_after_the_record(on, monkeypatch, what):
     from agent_team.chat import web
     tid, posted = idea(), []
@@ -184,8 +205,7 @@ def test_looks_again_after_the_record(on, monkeypatch, what):
     async def forward(method, path, body=None):
         posted.append(body["title"])
         if len(posted) == 1:
-            {"switch": lambda: autoclose.set_start(False), "task": lambda: db.close_task(tid, "x"),
-             "card": lambda: db.propose_task(tid, "n")}[what]()   # the lead gave up waiting
+            {"switch": lambda: autoclose.set_start(False), "task": lambda: db.close_task(tid, "x")}[what]()
         return {"seq": 1}
     monkeypatch.setattr(web, "_forward", forward)
     assert ask(on, tid).status_code == 409
@@ -291,18 +311,17 @@ def test_risky_words_in_english_and_german(on, text):
 
 
 @pytest.mark.parametrize("title,ahead", [
-    ("Ab 7. Januar prüfen, ob das Heft da ist", True), ("Preise ab 30.12. falsch", True), ("Lauf am 3.1.2027 ansehen", True),
+    ("Ab 7. Januar prüfen, ob das Heft da ist", True), ("Preise ab 30.12. falsch", False), ("Norma: Angebot ab 30.12. steht auf der Montagsseite, bitte prüfen", False),
+    ("Nach dem 31.03.2027: Sicherungen weg", True), ("Vorschau fehlt: für den 28.12. kennt die App 41 Angebote", False), ("Lauf am 3.1.2027 ansehen", True),
     ("Am 27.12. heute", False), ("Fehler seit 17.12. im Log", False), ("Ausfall am 3. Januar 2026", False),
     ("Tag 31.2. gibt es nicht", False), ("99. 99. Unsinn", False), ("Python 3.12 und 7 Maile", False), ("Kein Datum", False), ("Stand 2027-01-07 ansehen", True), ("Stand 2026-12-01", False)])
 def test_a_day_to_come_in_the_title(title, ahead):
     assert autostart._dated(title, today=dt.date(2026, 12, 27)) is ahead
 
 
-@pytest.mark.parametrize("text,ahead", [
-    ("Ersten Lauf ansehen, ab 7. Januar.", True), ("Erst am Montag, den 28.12. prüfen", True), ("nach dem 2027-01-07", True),
-    ("Das Heft gilt 28.12. bis 05.01.", False), ("Der Fehler kam am 17.12. zuerst", False)])
-def test_a_day_to_come_in_the_text(text, ahead):
-    assert autostart._dated("Titel", text, dt.date(2026, 12, 27)) is ahead
+def test_a_date_in_the_text_is_no_reason(on):
+    day = dt.date.today() + dt.timedelta(days=2)
+    assert ask(on, idea(details=f"Ab {day.day}.{day.month}. gewinnt die Konserve im Vergleich.")).status_code == 200
 
 
 def test_dated_follow_up_waits(on):

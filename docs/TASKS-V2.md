@@ -232,8 +232,8 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Web-App prüft: neue Idee; Aufwand niedrig oder mittel; Repos bekannt und nicht
   in `live_repos`; weder der Lead noch der Wortlaut nennt echtes Geld,
   Live-Daten, Löschen, Rechtstexte, Zugangsdaten oder eine Veröffentlichung;
-  keine Frage an den User; nicht erst später dran (Datum
-  oder Ereignis, „später prüfen“); nichts Ähnliches in Arbeit; vom User nicht schon
+  keine Frage an den User; nicht erst später dran (sagt der
+  Lead, oder der Titel nennt einen künftigen Tag zum Nachsehen); nichts Ähnliches in Arbeit; vom User nicht schon
   weggelegt. Höchstens 3 Starts in 24 Stunden, 2 gleichzeitig, und nur mit Luft
   im Budget. Sonst kommt die normale Karte; eine Folge-Idee
   aus dem kleinen Lauf bleibt für den täglichen liegen. Dort geht höchstens eine
@@ -242,6 +242,13 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
+- **Offene Karten:** Sind beide Schalter an, geht der Lead auch die Karten durch,
+  die schon im Lead-Chat stehen, so wie es der User täte (`lead.run_cards`,
+  Liste: `GET …/tasks/startable`). Es gelten dieselben Prüfungen und Grenzen;
+  eine Karte ist keine Entscheidung des Users, erst Schließen, Parken oder
+  Zusammenlegen. Er schaut alle 10 Minuten nach neuen Karten, jede einmal pro
+  Stand und Tag, und nur solange ein Start möglich wäre. Eine Nachricht sagt,
+  was gestartet ist und warum der Rest nicht.
 - **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
   Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
   Chat-Dienst nur lesbar).

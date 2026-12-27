@@ -489,6 +489,12 @@ def _waits_for(t: dict, stages: list[dict]) -> str:
     return "plan has no pending stage: re-plan or finish"
 
 
+@router.get("/startable")
+def startable():
+    """The open start cards the lead may go through itself (autostart.open_cards)."""
+    return autostart.open_cards()
+
+
 @router.get("/closeout")
 def closeout():
     """Tasks whose chat is still open (exists, not archived; no age limit) and
@@ -832,9 +838,11 @@ async def autostart_task(task_id: int, body: AutostartBody):
         lead = projects.lead_channel(projects.current().id)
         if lead is None:
             refused.append("kein Lead-Kanal für das Protokoll")
-        if refused := refused or autostart.limits(autoclose.audit()):
+        full = [] if refused else autostart.limits(autoclose.audit())
+        if refused := refused or full:
             autoclose.record("start_refused", task=task_id, reasons=refused)
-            raise HTTPException(409, {"refused": refused})
+            # limit: nothing against this task, only no room right now
+            raise HTTPException(409, {"refused": refused, "limit": bool(full)})
         t = tasks_db.propose_task(task_id, note, body.complexity, redact(body.complexity_reason),
                                   card=False)
         if not t:

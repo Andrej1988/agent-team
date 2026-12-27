@@ -6,7 +6,9 @@ just made (``POST …/tasks/<id>/autostart``);
 as in ``autoclose.py`` every agent could call that route, so the web app decides
 from what it knows and what it cannot read counts as "no" (``refusals``). A
 refusal is no loss: the idea becomes the usual card with "Freigeben & starten",
-a follow-up stays an idea for the daily run.
+a follow-up stays an idea for the daily run. The lead also goes through the
+cards already in the lead chat, as the user would (``open_cards``): a card is
+no decision of the user's, only closing, parking or merging it is.
 
 A start is what the user's tap does, no more: planner, then the stages in the
 task's own branch. Release stages, questions and "Übernehmen" stay the user's.
@@ -38,8 +40,9 @@ TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
 _DAY = r"\b(?P<d>\d{1,2})\.\s?(?P<m>\d{1,2}(?=\.)|(?:" + "|".join(_MONTHS) + r")[a-zä]*)\.?(?:\s?(?P<y>20\d\d))?"
-_DATE = re.compile(_DAY, re.I)
-_FROM_DATE = re.compile(r"\b(?:ab|am|nach|erst|frühestens)\s+(?:am\s+|ab\s+)?(?:dem\s+|den\s+)?(?:[a-zä]+,?\s+(?:dem\s+|den\s+)?)?" + _DAY, re.I)
+# What the date is for: a look on that day, not since when a price is wrong.
+_LOOK = r"[^.,:;]{0,60}?\b(?:\w*prüfen|nachsehen|ansehen|anschauen|kontrollieren|auswerten|messen|löschen|entfernen)\b"
+_ON_DATE = re.compile(_DAY + r"(?:" + _LOOK + r"|\s*:)", re.I)
 
 
 def load() -> bool:
@@ -82,13 +85,13 @@ def _ahead(d: str, m: str, y: str, today: dt.date) -> bool:
     return False
 
 
-def _dated(title: str, text: str = "", today: Optional[dt.date] = None) -> bool:
-    """Is a day still to come named in the title ("Ab 7. Januar prüfen"), or in
-    the text as the time to do it ("ab dem 7. Januar")? Without a year, the
-    nearest such day counts."""
+def _dated(title: str, today: Optional[dt.date] = None) -> bool:
+    """Does the title name a day still to come as the time to do it ("Ab 7.
+    Januar prüfen", "Nach dem 31.03.: …")? Without a year, the nearest such day
+    counts. Any other date ("Preise ab 28.12. falsch") says nothing about when;
+    that is the lead's ``later``."""
     today = today or dt.date.today()
-    return any(_ahead(*m.group("d", "m"), m.group("y") or "", today) for m in _DATE.finditer(_iso(title))) \
-        or any(_ahead(*m.group("d", "m"), m.group("y") or "", today) for m in _FROM_DATE.finditer(_iso(text)))
+    return any(_ahead(*m.group("d", "m"), m.group("y") or "", today) for m in _ON_DATE.finditer(_iso(title)))
 
 
 def _iso(text: str) -> str:
@@ -110,8 +113,6 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append("betroffene Repos unbekannt")
     else:
         out += autoclose._repo_refusals(task)
-    if task.get("proposed_at"):
-        out.append("er liegt schon als Karte bei dir")
     if task.get("complexity_by") == "user":
         level = task.get("complexity")
     lv = complexity.normalize(level)
@@ -120,7 +121,7 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     if question is not False:
         out.append("es gibt noch eine Frage an dich")
     words = "\n".join(str(w or "") for w in (task["title"], task.get("details"), task.get("refined_spec"), note))
-    if later is not False or _dated(task["title"], words):
+    if later is not False or _dated(task["title"]):
         out.append("er ist erst später dran")
     if not isinstance(touches, list) or any(t not in TOUCHES for t in touches):
         out.append("unklar, was der Task berührt")
@@ -136,6 +137,27 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         ids = same_topic or [t["id"] for t in near]
         out.append("zum selben Thema gibt es schon " + ", ".join(f"#{i}" for i in ids[:3]))
     return out
+
+
+def open_cards() -> dict:
+    """The ideas with a card in the lead chat, for the lead to go through:
+    ``cards`` may start if it agrees, ``kept`` cannot whatever it says."""
+    limit = limits(autoclose.audit())
+    cards, kept = [], []
+    for t in tasks_db.list_tasks():
+        if not t.get("proposed_at") or t["status"] not in ("new", "refined"):
+            continue
+        t = tasks_db.get_task(t["id"])
+        if not t:
+            continue
+        # The lead's own part of the checks answered as well as it could.
+        why = refusals(t, "", "medium", [], [], False, False)
+        if why:
+            kept.append({**{k: t[k] for k in ("id", "title", "updated_at")}, "reasons": why})
+        else:
+            cards.append({k: t.get(k) for k in ("id", "title", "status", "prio", "details", "refined_spec", "repos",
+                                                "lead_note", "complexity", "updated_at", "proposed_at")})
+    return {"on": load(), "limits": limit, "cards": cards, "kept": kept}
 
 
 def card(task: dict, note: str, models: str) -> dict:

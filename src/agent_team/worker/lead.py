@@ -72,6 +72,9 @@ AUTOCLOSE_MAX = 5   # tasks the autopilot closes per run (the web app has the sa
 EVENT_QUIET_S = 3600.0    # small run: the task chat was quiet this long (as the autopilot demands)
 EVENT_GAP_S = 2 * 3600.0  # at least this long after the last run; what finishes meanwhile is bundled
 EVENT_CHECK_S = 600.0     # how often the web app is asked for finished and stopped tasks
+CARDS_MAX = 6             # open start cards looked at per card run
+CARD_AGAIN_S = 24 * 3600.0  # an unchanged card is looked at again after this long …
+CARD_RETRY_S = 3600.0     # … or this, when a run gave no answer about it
 CLOSEOUT_MAX = 25   # done-but-not-closed tasks looked at per run (newest first, each once)
 
 
@@ -185,6 +188,7 @@ def parse_lead(text: str) -> Optional[dict]:
         r["complexity"] = str(src.get("complexity") or "").strip()
         r["complexity_reason"] = str(src.get("complexity_reason") or "").strip()
         r["auto"] = src.get("auto") if isinstance(src.get("auto"), dict) else None
+        r["update"] = str(src.get("update") or "").strip()[:3000]
     closeout = []
     for c in raw.get("closeout") or []:
         if isinstance(c, dict) and isinstance(c.get("id"), int) and str(c.get("note") or "").strip():
@@ -209,19 +213,33 @@ def parse_lead(text: str) -> Optional[dict]:
             "closeout": closeout, "waiting": waiting, "summary": str(raw.get("summary") or "").strip()}
 
 
-def autostart(api_base: str, t: dict, r: dict) -> bool:
-    """Nominate a recommendation or a new follow-up for a start without the
-    user's tap. False = refused, switched off or an older web app."""
+def nominate(api_base: str, t: dict, r: dict) -> tuple[str, list[str]]:
+    """Nominate an idea for a start without the user's tap: ("started" |
+    "limit" (no room right now) | "refused" | "error", why not)."""
     if not r.get("auto") or r["auto"].get("later") is not False:   # an older web app does not ask for "later"
-        return False
+        return "refused", []
     try:
         out = _post(api_base, f"/api/tasks/{t['id']}/autostart",
                     {"note": r["note"], **_complexity_fields(r), "updated_at": t.get("updated_at") or "",
                      **{k: r["auto"].get(k) for k in ("touches", "same_topic", "question", "later")}})
-        return (out or {}).get("result") == "started"
+        return ("started", []) if (out or {}).get("result") == "started" else ("error", [])
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read()).get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        if e.code == 409 and isinstance(detail, dict) and detail.get("refused"):
+            why = [str(x) for x in detail["refused"]]
+            log.info("[lead] #%s not started by itself: %s", t["id"], "; ".join(why))
+            return "limit" if detail.get("limit") else "refused", why
+        return "error", [str(detail or f"HTTP {e.code}")]
     except Exception as e:  # noqa: BLE001
         log.info("[lead] #%s not started by itself: %s", t["id"], e)
-        return False
+        return "error", [str(e)]
+
+
+def autostart(api_base: str, t: dict, r: dict) -> bool:
+    return nominate(api_base, t, r)[0] == "started"
 
 
 def startable(create: list[dict], closeouts: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
@@ -423,7 +441,8 @@ of "money" (real money), "live_data" (writes to live data outside its rollout),
 checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
 checked, none), "question": true when the user must answer something first, else
 false, "later": true when it only makes sense after a date or event still to
-come (a next run, a release, a first use), else false}. The app may then start
+come (a next run, a release, a first use), else false; a date that only says
+since when prices are wrong is no reason to wait}. The app may then start
 it without the user's tap; its rollout stays theirs. New features, matters of
 taste, cost or priority: null."""
 
@@ -540,9 +559,13 @@ def _get(api_base: str, path: str, timeout: float = 30) -> Any:
         return json.loads(r.read() or b"null")
 
 
-def _post(api_base: str, path: str, body: dict) -> Any:
+def _patch(api_base: str, path: str, body: dict) -> Any:
+    return _post(api_base, path, body, "PATCH")
+
+
+def _post(api_base: str, path: str, body: dict, method: str = "POST") -> Any:
     req = urllib.request.Request(f"{api_base}{path}", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+                                 headers={"Content-Type": "application/json"}, method=method)
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read() or b"null")
 
@@ -836,6 +859,178 @@ async def run_events(scout: dict, team_dir: Path, control: Path, label: str, cwd
              len(closeouts), len(closed), len(waitings), [t["id"] for t in created], started)
 
 
+def _look(state: dict, t: dict, now: float, answered: bool) -> None:
+    looks = state.setdefault("card_looks", {})
+    looks.pop(str(t["id"]), None)
+    looks[str(t["id"])] = [str(t.get("updated_at")), now, answered]
+    state["card_looks"] = dict(list(looks.items())[-200:])
+
+
+def cards(scout: dict, state: dict, now: float, api_base: str) -> dict:
+    """The open start cards to go through now ({} = no run). A card is looked
+    at once per state and day; nothing is asked while no start is possible."""
+    key = f"{scout['id']}:cards"
+    if scout.get("events") is False or not scout.get("channel") or now - _event_checked.get(key, 0) < EVENT_CHECK_S:
+        return {}
+    _event_checked[key] = now
+    try:
+        got = _get(api_base, "/api/tasks/startable", timeout=8)
+    except Exception as e:  # noqa: BLE001 — also an older web app
+        log.info("[lead %s] open cards unavailable: %s", scout["id"], e)
+        return {}
+    if not got.get("on") or got.get("limits"):
+        return {}
+    looks = state.get("card_looks") or {}
+
+    def new(t: dict) -> bool:
+        seen, at, answered = looks.get(str(t["id"])) or (None, 0, False)
+        return seen != str(t.get("updated_at")) or now - at >= (CARD_AGAIN_S if answered else CARD_RETRY_S)
+    todo = sorted((t for t in got.get("cards") or [] if new(t)), key=lambda t: (t.get("prio") or 2, t["id"]))
+    if not todo:
+        return {}
+    return {"cards": todo[:CARDS_MAX], "kept": got.get("kept") or []}
+
+
+def note_cards(state: dict, rows: dict, now: float) -> None:
+    """Before the run, so that one that dies is not repeated at once."""
+    for t in rows["cards"]:
+        _look(state, t, now, False)
+
+
+def _card_block(t: dict) -> str:
+    text = " ".join(str(t.get("refined_spec") or t.get("details") or "").split())[:3000]
+    return (f"- #{t['id']} [prio {t.get('prio')}, repos {', '.join(t.get('repos') or [])}, estimate "
+            f"{t.get('complexity') or '?'}] {t['title']}\n  {text}\n  Your note on the card: "
+            + " ".join(str(t.get("lead_note") or "").split())[:1000])
+
+
+def build_cards_prompt(label: str, rows: list[dict], active: list[dict], assignment: str, persona: str,
+                       decided: str = "") -> str:
+    return f"""You are the team lead for {label}. This is a small run. The cards below
+stand in your lead channel with a start button. The user switched the
+autopilot on so that you go through them the way they would and start what
+should be started; you recommended every one of them yourself. Look only at
+these cards. Investigate read-only (no file edits, no git mutations, no
+deploys, never print secrets).
+
+{untrusted.NOTE}
+
+{persona}
+
+{assignment}
+
+## Open cards
+{untrusted.block(chr(10).join(_card_block(t) for t in rows))}
+
+## Running pipelines
+{untrusted.block(chr(10).join(_line(t) for t in active))}
+{decided}
+## Output contract
+One "recommend" entry per card, the most useful first (starts are limited).
+Check against the current code, logs and data that the problem still exists.
+- Start it: "auto" = {{"touches": every one the work touches out of "money"
+  (real money), "live_data" (writes to live data outside its rollout),
+  "delete", "legal" (texts with legal meaning), "credentials", "publish" ([] =
+  you checked, none), "same_topic": ids of tasks under way on the same topic
+  ([] = you checked, none), "question": true when the user must answer
+  something first, else false, "later": true when the work itself only makes
+  sense after a date or event still to come, else false. A date that only says
+  since when or until when prices are wrong is no reason to wait}}.
+  "note" = two German sentences for the phone: why now and what will be done.
+- Leave the card: "auto": null, only for a reason: the problem is gone, the
+  work exists already, or the user really has to weigh something. "note" = one
+  German sentence with that reason.
+- Part of the task is done or changed since it was written: "update" = the
+  German text added to the task, saying what is done and what remains. The
+  planner reads the task, not your note. Otherwise "update": "".
+- "complexity": "low" | "medium" | "high" with "complexity_reason" (one short
+  German sentence): a small, clearly scoped fix is low; new logic across a few
+  files is medium; subtle data work, architecture, production or money is high.
+
+End with exactly this block, nothing after it:
+
+# Lead
+```json
+{{"recommend": [{{"id": 12, "note": "...", "update": "", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}, {{"id": 13, "note": "...", "update": "", "complexity": "low", "complexity_reason": "...", "auto": null}}]}}
+```
+"""
+
+
+async def run_cards(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str,
+                    rows: dict) -> None:
+    """Go through the open start cards as the user would and start what is
+    clear. One message says what was started and why the rest was not."""
+    sid = str(scout["id"])
+    by_id = {t["id"]: t for t in rows["cards"]}
+    tasks = await asyncio.to_thread(tasks_api.list_tasks)
+    path = team_dir / "scouts" / f"{sid}.md"
+    prompt = build_cards_prompt(label, rows["cards"], [t for t in tasks if t["status"] in ACTIVE],
+                                path.read_text(encoding="utf-8").strip() if path.exists() else "",
+                                pipeline.load_role(str(scout.get("role") or "lead")).body,
+                                decisions.prompt_section(control))
+    log.info("[lead %s] card run: %s", sid, list(by_id))
+    text, _ = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
+    (control / "scouts").mkdir(parents=True, exist_ok=True)
+    (control / "scouts" / f"{sid}.cards.md").write_text(text or "", encoding="utf-8")
+    out = parse_lead(text)
+    if out is None:
+        log.warning("[lead %s] card run: no parseable # Lead block — again later", sid)
+        return
+    started, left, later = [], [], []
+    for r in out["recommend"]:
+        t = by_id.pop(r["id"], None)
+        if t is None:
+            continue
+        if later:   # full already: the rest comes when there is room again
+            later.append(t)
+            continue
+        if not r.get("auto"):
+            left.append((t, r["note"]))
+            continue
+        try:
+            if r["update"]:
+                stamp = time.strftime("%d.%m.%Y %H:%M")
+                changed = await asyncio.to_thread(
+                    _patch, api_base, f"/api/tasks/{t['id']}",
+                    {"details": f"{t.get('details') or ''}\n\nStand {stamp} (Lead): {r['update']}"})
+                t = {**t, "updated_at": (changed or {}).get("updated_at")}
+        except Exception as e:  # noqa: BLE001 — never start it with a text known to be out of date
+            left.append((t, f"der Text ließ sich nicht aktualisieren ({e})"))
+            continue
+        result, why = await asyncio.to_thread(nominate, api_base, t, r)
+        if result == "started":
+            started.append(t)
+        elif result == "limit":
+            later.append(t)
+            room = why
+        else:
+            left.append((t, "; ".join(why) or r["note"]))
+    state, now = scouts.load_state(control, sid), time.time()
+    for t in started:
+        (state.get("card_looks") or {}).pop(str(t["id"]), None)
+    for t, _ in left:
+        _look(state, t, now, True)
+    for t in later:
+        (state.get("card_looks") or {}).pop(str(t["id"]), None)
+    scouts.save_state(control, sid, state)
+    log.info("[lead %s] card run done: started %s, left %s, waiting for room %s", sid, [t["id"] for t in started],
+             [t["id"] for t, _ in left], [t["id"] for t in later])
+    lines = []
+    if started:
+        lines.append("Gestartet: " + ", ".join(f"#{t['id']}" for t in started)
+                     + " — je ein Eintrag darüber, mit „Task stoppen“.")
+    if later:
+        lines.append("Kommt dran, sobald Platz ist: " + ", ".join(f"#{t['id']}" for t in later) + f" ({'; '.join(room)}).")
+    left += [(t, "; ".join(t["reasons"])) for t in rows["kept"]]
+    if left:
+        lines.append("Nicht gestartet, die Karte gilt weiter:\n" + "\n".join(
+            f"· #{t['id']} {t['title'][:70]} — {why}" for t, why in left))
+    if lines:
+        await asyncio.to_thread(_post, api_base, f"/api/notify/{scout['channel']}", {
+            "title": f"Autopilot: Karten durchgesehen, {len(started)} gestartet", "source": "lead", "level": "info",
+            "text": "\n\n".join(lines)})
+
+
 async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: str, api_base: str) -> None:
     sid = str(scout["id"])
     state = scouts.load_state(control, sid)
@@ -901,12 +1096,17 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             if t["id"] in parked_ids:
                 # Back from "later": an idea again, then proposed as usual.
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/restore", {})
-            elif await asyncio.to_thread(autostart, api_base, t, r):   # never one from "later"
+                result = "refused"
+            else:
+                result, _ = await asyncio.to_thread(nominate, api_base, t, r)   # never one from "later"
+            if result == "started":
                 started.append(t)
                 continue
-            await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
-                                    {"note": r["note"], **_complexity_fields(r)})
+            card = await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
+                                           {"note": r["note"], **_complexity_fields(r)})
             proposed.append(t)
+            if result == "refused" and (card or {}).get("updated_at"):   # just judged: no card run for it today
+                _look(state, card, time.time(), True)
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] propose #%s failed: %s", sid, t["id"], e)
     for r in out["park"]:
