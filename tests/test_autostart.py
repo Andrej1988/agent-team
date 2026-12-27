@@ -142,7 +142,8 @@ def test_one_with_a_card_starts_as_from_the_users_tap(on):
     ("Firewall-Regel lockern", "Sicherheit"), ("CORS auf * setzen", "Sicherheit"),
     ("Sicherheit: langsame Anfragen blockieren die App", "Sicherheit"), ("Gäste sehen Listen ohne Anmeldung", "Sicherheit"),
     ("Admin-Seite im LAN erreichbar machen", "Sicherheit"), ("Bot scharf schalten", "echtes Geld"),
-    ("Strategie auf live umstellen", "echtes Geld"), ("Hebel erhöhen", "echtes Geld")])
+    ("Strategie auf live umstellen", "echtes Geld"), ("Hebel erhöhen", "echtes Geld"),
+    ("Tests: Zahlung auslösen", "echtes Geld"), ("Session-Cookie der App gilt ein Jahr", "Sicherheit")])
 def test_red_lines_by_title(on, title, line):
     assert line in refused(on, idea(title=title))
 
@@ -154,23 +155,34 @@ def test_what_the_lead_names_holds(on, touch):
 
 @pytest.mark.parametrize("title", [
     "Position 3 auf dem Zettel: Kaufland kaufst du doppelt", "Zucker kostet 11,10 € je kg", "Angebot: Cat Premium fehlt",
-    "Suchtokens falsch getrennt", "DB-Vertrag der Preise verletzt", "Tests: Login ohne Code"])
+    "Suchtokens falsch getrennt", "DB-Vertrag der Preise verletzt", "Tests: Login ohne Code",
+    "Scraper: Session läuft ab, Preise veraltet", "Preise fehlen: Cloudflare blockt den Abruf",
+    "Rate-Limit beim Laden: Preise von gestern", "Port 10 Jahre: falscher Preis"])
 def test_wrong_prices_may_start_where_the_project_says_so(on, monkeypatch, title):
     import dataclasses
     p = dataclasses.replace(projects._registry["demo"], autopilot_allow=("live_data",))
     monkeypatch.setitem(projects._registry, "demo", p)
-    r = ask(on, idea(title=title, details="Kein Echtgeld, nichts löschen, .env bleibt."), touches=["live_data"])
+    r = ask(on, idea(title=title, details="Kein Echtgeld, nichts löschen, .env bleibt."), touches=["live_data"],
+            note="Auf live nachgeprüft, kein Echtgeld betroffen.")
     assert r.status_code == 200, r.text
 
 
 def test_a_repo_that_needs_the_users_click(on, monkeypatch):
     import dataclasses
-    p = dataclasses.replace(projects._registry["demo"], autopilot_click_repos=("demo-monitoring",))
+    p = dataclasses.replace(projects._registry["demo"], autopilot_click_repos=("monitoring",))      # short name
     monkeypatch.setitem(projects._registry, "demo", p)
     assert "nur mit deinem Klick" in refused(on, idea())
+    assert "nur mit deinem Klick" in refused(on, idea(repos=["monitoring"]))
     with projects.use(p):
         assert not db._autopilot_allows({"autopilot": "full-bots", "repos": ["demo-monitoring"], "self_started": 1},
                                         {"role": "implementation-engineer", "kind": "implement"})
+
+
+def test_a_typo_in_click_repos_opens_nothing(on, monkeypatch):
+    import dataclasses
+    p = dataclasses.replace(projects._registry["demo"], autopilot_click_repos=("demo-monitorin",))
+    monkeypatch.setitem(projects._registry, "demo", p)
+    assert "unbekannte Repos: demo-monitorin" in refused(on, idea())
 
 
 def plan(tid, touches=None, **more):
@@ -184,10 +196,10 @@ def plan(tid, touches=None, **more):
 
 
 @pytest.mark.parametrize("touches,waits", [
-    (["security"], "Sicherheit"), (["costs", "live_data"], "Kosten"), (["neu"], "unklar"), (None, "unklar"),
-    ([], ""), (["live_data", "legal"], "")])
+    (["security"], "Sicherheit"), (["costs", "live_data"], "Kosten"), (["neu", "anders"], "nicht klar"), (None, "nicht klar"),
+    ([], ""), (["none"], ""), (["live_data", "legal"], "")])
 def test_a_plan_that_crosses_a_red_line_waits_for_the_user(on, touches, waits):
-    from agent_team.tasks import mirror, red_lines
+    from agent_team.tasks import decide, mirror, red_lines
     tid = idea()
     assert ask(on, tid).status_code == 200
     t = plan(tid, touches)
@@ -196,15 +208,20 @@ def test_a_plan_that_crosses_a_red_line_waits_for_the_user(on, touches, waits):
         return
     stages = db.list_stages(tid)
     first = mirror.available_actions(t, stages)[0]
-    assert waits in first["confirm"]
+    assert waits in first["confirm"] and first["confirm"].count(waits) == 1
+    assert waits in t["red_lines_text"] and decide.choices(t, stages) == []
+    named = first["data"].split(":")[3].split("+")
     assert any("hält hier an" in a["text"] and waits in a["text"] for a in mirror.changes(t, stages, None))
     url = f"/p/demo/api/tasks/{tid}/stages/next"
     assert on.client.post(url, json={"seq": 1}).status_code == 403
-    assert on.user("POST", url, {"seq": 1}).status_code == 200
+    r = on.user("POST", url, {"seq": 1})                            # a button that did not name it
+    assert r.status_code == 409 and "aktuellen Knopf" in r.text and red_lines.open_in(db.get_task(tid)) == named
+    assert on.user("POST", url, {"seq": 1, "ok": named}).status_code == 200
     assert red_lines.open_in(db.get_task(tid)) == []                # seen: the rest of this plan goes on
     sql("UPDATE tasks SET status='planning' WHERE id=?", tid)
     sql("UPDATE task_stages SET status='done', verdict='fail' WHERE task_id=? AND seq=1", tid)
-    assert plan(tid, touches)["status"] == "running"
+    again = plan(tid, touches)["status"]
+    assert again == ("plan_ready" if "unknown" in named else "running")     # "not said" counts for one plan only
     sql("UPDATE tasks SET status='planning' WHERE id=?", tid)
     sql("UPDATE task_stages SET status='done', verdict='fail' WHERE task_id=? AND status='running'", tid)
     assert plan(tid, ["money"])["status"] == "plan_ready"           # something new: asks again

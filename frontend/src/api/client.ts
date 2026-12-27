@@ -209,8 +209,9 @@ export const api = {
     remove: (project: string, id: number) => send<void>(`/p/${project}/api/tasks/${id}`, 'DELETE'),
     done: (project: string, id: number) => send<Task>(`/p/${project}/api/tasks/${id}/done`, 'POST'),
     // seq: the pending stage the button was about (0 = none); 409 if another one is next by now.
-    next: (project: string, id: number, seq: number) =>
-      send<Task>(`/p/${project}/api/tasks/${id}/stages/next`, 'POST', { seq }),
+    // ok: the red lines the button named (next:<id>:<seq>:costs+security).
+    next: (project: string, id: number, seq: number, ok: string[] = []) =>
+      send<Task>(`/p/${project}/api/tasks/${id}/stages/next`, 'POST', { seq, ok }),
     retry: (project: string, id: number, seq: number) =>
       send<Task>(`/p/${project}/api/tasks/${id}/stages/${seq}/retry`, 'POST'),
     apply: (project: string, id: number) => send<{ requested: boolean }>(`/p/${project}/api/tasks/${id}/apply`, 'POST'),
@@ -278,7 +279,7 @@ export const api = {
     plan: (id: number) => send<Task>(`${P()}/api/tasks/${id}/plan`, 'POST'),
     updatePlan: (id: number, body: PlanUpdateBody) =>
       send<Task>(`${P()}/api/tasks/${id}/plan`, 'PUT', body),
-    nextStage: (id: number, seq: number) => send<Task>(`${P()}/api/tasks/${id}/stages/next`, 'POST', { seq }),
+    nextStage: (id: number, seq: number, ok: string[] = []) => send<Task>(`${P()}/api/tasks/${id}/stages/next`, 'POST', { seq, ok }),
     answerStage: (id: number, seq: number, text: string) =>
       send<Task>(`${P()}/api/tasks/${id}/stages/${seq}/answer`, 'POST', { text }),
     skipStage: (id: number, seq: number) =>
@@ -367,7 +368,7 @@ export interface LeadAutopilot {
   note: string
   max_closes: number
   /** Starts clearly needed ideas by itself; own switch, needs `on`. */
-  start?: { on: boolean; note: string; today: number; per_day: number; running: number }
+  start?: { on: boolean; note: string; today: number; per_day: number; running: number; live_data?: boolean }
   trial: { cases: number; needed: number; objections: number[] }
   /** Trial only: what it would have answered to stopped tasks, next to what I did. */
   answers?: { same: number; different: number; unclear: number; open: number; void: number; left: number
@@ -526,6 +527,9 @@ export interface Task {
   // 'refine' | 'execute' | 'plan' | 'stage_<seq>' — which run was in flight
   // when limit_reached / failed was set (Retry dispatch hint).
   last_busy_kind?: string | null
+  // Self-started task whose plan touches a red line the user has not let through yet.
+  red_lines_open?: string[]
+  red_lines_text?: string
   // Per-task model overrides. null/'' = use worker env default
   // (WORKER_REFINE_MODEL / WORKER_EXECUTE_MODEL). The model ID also picks
   // the agent backend — see MODEL_OPTIONS in pages/Tasks.tsx.

@@ -110,8 +110,11 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append("betroffene Repos unbekannt")
     else:
         out += autoclose._repo_refusals(task)
-        if click := sorted(set(task["repos"]) & set(projects.current().autopilot_click_repos)):
-            out.append(f"Repo nur mit deinem Klick: {', '.join(click)}")
+        click, unknown = agent_roles.current().click_repos()
+        if hit := sorted(click & {agent_roles.current().normalise_repo(r) for r in task["repos"]}):
+            out.append(f"Repo nur mit deinem Klick: {', '.join(hit)}")
+        if unknown:
+            out.append(f"autopilot.click_repos nennt unbekannte Repos: {', '.join(unknown)}")
     if task.get("complexity_by") == "user":
         level = task.get("complexity")
     lv = complexity.normalize(level)
@@ -186,4 +189,4 @@ def users_no(task: Optional[dict], ticked: bool = False) -> None:
 def status(cfg: dict, rows: list[dict]) -> dict:
     recent = [r for r in _started(rows) if time.time() - float(r.get("ts") or 0) < DAY_S]
     return {"on": cfg["on"] and cfg["start"], "note": cfg["start_note"], "today": len(recent), "per_day": MAX_PER_DAY,
-            "running": MAX_RUNNING}
+            "running": MAX_RUNNING, "live_data": "live_data" in projects.current().autopilot_allow}

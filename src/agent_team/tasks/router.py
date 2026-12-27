@@ -1617,6 +1617,8 @@ class AnswerBody(BaseModel):
 class NextBody(BaseModel):
     # The stage the button was about ("next:<task>:<seq>"; 0 = nothing pending).
     seq: Optional[int] = Field(None, ge=0)
+    # The red lines it named ("next:<task>:<seq>:costs+security").
+    ok: list[str] = Field(default_factory=list, max_length=10)
 
 
 class AutopilotBody(BaseModel):
@@ -1769,7 +1771,7 @@ def next_stage(task_id: int, request: Request, body: Optional[NextBody] = None):
                                  "(App neu laden)")
     step = decide.before(task_id, _is_agent(request))
     t = _transition(task_id, tasks_db.request_next_stage, what="run the next stage",
-                    expect_seq=body.seq, agent=_is_agent(request))
+                    expect_seq=body.seq, agent=_is_agent(request), ok=body.ok)
     step("next", f":{body.seq}")
     return t
 

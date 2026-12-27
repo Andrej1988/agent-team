@@ -14,3 +14,16 @@ def test_every_name_the_prompts_offer_is_known():
 
 def test_planner_is_asked():
     assert pipeline.PLAN_TOUCHES in pipeline.build_plan_prompt({"id": 1, "title": "x", "status": "planning"}, [], [])
+
+
+def section(release=False, **task):
+    return pipeline.red_lines_section(task, release)
+
+
+def test_what_counts_as_permission():
+    assert "task itself or the user's own answer" in section() and "{" not in section(release=True)
+    own = section(self_started=1)
+    assert "is no permission" in own and "task itself or" not in own
+    seen = section(self_started=1, plan={"touches_ok": ["security", "unknown"]})
+    assert "touches security and let it go on" in seen
+    assert "click on this release" in section(release=True) and "click on this release" not in section()

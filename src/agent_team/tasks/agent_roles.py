@@ -119,6 +119,13 @@ class Catalog:
             return f"{self.REPO_PREFIX}{n}"
         return None
 
+    def click_repos(self) -> tuple[set[str], list[str]]:
+        """projects.yaml ``autopilot.click_repos`` as full names, and those
+        that name no repo of the team (a typo must not open one)."""
+        names = projects.current().autopilot_click_repos
+        full = {n: self.normalise_repo(n) for n in names}
+        return {r for r in full.values() if r}, [n for n, r in full.items() if not r]
+
     def catalog(self) -> list[dict]:
         return [r.as_dict() for r in self.ROLES]
 

@@ -281,7 +281,7 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         "buttons": button_rows(available_actions(task, stages))})
         elif nxt is not None:
             out.append({"title": f"⏸ Wartet auf dich: Stufe {nxt['seq']} · {_role_label(nxt['role'])}",
-                        "text": (f"Der Autopilot hält hier an. Der Plan berührt: {red_lines.label(red)}.\n\n"
+                        "text": (f"Der Autopilot hält hier an. {red_lines.sentence(red)}\n\n"
                                  if (red := red_lines.open_in(task)) else "") + _next_text(stages, nxt),
                         "buttons": button_rows(available_actions(task, stages))})
     elif paused and any(s.get("wait_until") for s in stages):
@@ -520,10 +520,13 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
             confirm = nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES
             label = f"{_role_label(nxt['role'])} freigeben" if confirm else "Nächste Stufe starten" if nxt else "Weiter"
             red = red_lines.open_in(task) if nxt else []
-            out.append(_action(label, go, "primary", confirm=(
-                f"Der Plan berührt: {red_lines.label(red)}. Trotzdem weiter?") if red else None))
+            # The button names what its tap lets through (NextBody.ok).
+            out.append(_action(label, go + (":" + "+".join(red) if red else ""), "primary",
+                               confirm=f"{red_lines.sentence(red)} Trotzdem weiter?" if red else None))
         elif paused.startswith("Budget"):
-            out.append(_action("Trotzdem jetzt weiter", go, "primary"))
+            red = red_lines.open_in(task) if nxt else []
+            out.append(_action("Trotzdem jetzt weiter", go + (":" + "+".join(red) if red else ""), "primary",
+                               confirm=f"{red_lines.sentence(red)} Trotzdem weiter?" if red else None))
         if nxt is not None and nxt["role"] not in agent_roles.GATE_ROLES:
             out.append(_action(f"Stufe {nxt['seq']} überspringen", f"skip:{tid}:{nxt['seq']}"))
         return out + replan + ending

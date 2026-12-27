@@ -321,7 +321,9 @@ export default function PipelinePanel({
   })
 
   const savePlan = () => act(() => api.tasks.updatePlan(task.id, planBody()), () => setDirty(false))
-  const runNext = () =>
+  const redLines = task.red_lines_open ?? []
+  const runNext = () => {
+    if (redLines.length && !confirm(`${task.red_lines_text} Trotzdem weiter?`)) return
     act(
       async () => {
         if (dirty) {
@@ -331,12 +333,13 @@ export default function PipelinePanel({
         // The server wants the stage we mean (0 = none pending): read it fresh,
         // saving the plan may have renumbered the pending ones.
         const first = (await api.tasks.stages(task.id)).find((s) => s.status === 'pending')
-        return api.tasks.nextStage(task.id, first?.seq ?? 0)
+        return api.tasks.nextStage(task.id, first?.seq ?? 0, redLines)
       },
       (t) => {
         if (t.last_busy_kind?.startsWith('stage_')) onOpenStream(t.last_busy_kind)
       },
     )
+  }
   const replan = () => {
     const what = history.length + pending.length > 0 ? 'Re-plan' : 'Plan'
     if (!confirm(

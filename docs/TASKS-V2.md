@@ -250,7 +250,8 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   2. nach jedem Plan: Der Planer nennt selbst, was der Plan berührt. Bei Geld,
      Kosten, Sicherheit, Löschen oder fehlender Angabe wartet ein selbst
      gestarteter Task vor der nächsten Stufe auf den Klick des Users; der Klick
-     gilt für das Genannte, Neues fragt wieder;
+     gilt für das, was der Knopf nennt (`next:<task>:<stufe>:costs+security`),
+     Neues fragt wieder;
   3. in jeder Stufe jedes Tasks: feste Verbote im Auftrag (`RED_LINES`), im
      Zweifel fragt die Stufe. Fragen eines selbst gestarteten Tasks beantwortet
      nur der User.

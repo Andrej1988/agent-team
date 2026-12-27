@@ -15,7 +15,7 @@ import json
 import re
 from typing import Any, Callable, Optional
 
-from . import agent_roles, autoclose, db as tasks_db, mirror
+from . import agent_roles, autoclose, db as tasks_db, mirror, red_lines
 
 # Buttons that only let the work go on. Skipping, ticking off, closing,
 # stopping and shelving a task give something up and are not predicted.
@@ -95,6 +95,8 @@ def always_yours(task: dict, stages: list[dict]) -> str:
         return live[0]
     if _release(_at(task, stages)):
         return "Rollout"
+    if red := red_lines.open_in(task):
+        return red_lines.sentence(red).rstrip(".")
     if task.get("user_paused_at"):
         return "von dir pausiert"
     return ""

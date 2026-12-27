@@ -880,9 +880,9 @@ export default function Chat() {
         await api.lead.option(info.project, Number(op[1]), Number(op[2]), Number(op[3]), Number(op[4]))
         done = 'beantwortet'
       }
-      const nx = /^next:(\d+):(\d+)$/.exec(b.data)
+      const nx = /^next:(\d+):(\d+)(?::([a-z_+]+))?$/.exec(b.data)
       if (!service && nx && info?.project) {
-        await api.lead.next(info.project, Number(nx[1]), Number(nx[2]))
+        await api.lead.next(info.project, Number(nx[1]), Number(nx[2]), nx[3]?.split('+') ?? [])
         done = 'Stufe startet'
       }
       const mg = /^merge:(\d+):(\d+)$/.exec(b.data)

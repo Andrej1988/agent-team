@@ -335,6 +335,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     d["repos"] = json.loads(d.pop("repos_json") or "[]")
     d["plan"] = _plan_from_json(d.get("plan_json"))
+    d["red_lines_open"] = red_lines.open_in(d)
+    d["red_lines_text"] = red_lines.sentence(d["red_lines_open"])
     raw = d.pop("user_summary_open_json", None)
     d["user_summary_open"] = json.loads(raw) if raw else None
     return d
@@ -1541,17 +1543,19 @@ def _needs_click(task: dict, stage: dict) -> bool:
     repos = set(task.get("repos") or [])
     return stage["kind"] == agent_roles.KIND_IMPLEMENT and (
         not repos or not repos <= agent_roles.KNOWN_REPOS or bool(repos & agent_roles.LIVE_BOT_REPOS)
-        or bool(repos & set(projects.current().autopilot_click_repos)))
+        or bool(repos & agent_roles.current().click_repos()[0]))
 
 
-def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bool = False) -> Optional[dict]:
+def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bool = False,
+                       ok: Iterable[str] = ()) -> Optional[dict]:
     """Start the first pending stage. Refuses while a stage is failed or
     awaiting input (retry / answer / skip it first). With nothing pending the
     finish rule decides between done and a re-plan.
 
     ``expect_seq``: the stage the caller's button was about (0 = "nothing
     pending, finish") — an older card must not start a later stage.
-    ``agent``: not the user's click, so never a release stage (confirm role)."""
+    ``agent``: not the user's click, so never a release stage (confirm role).
+    ``ok``: the red lines the button named (red_lines.open_in)."""
     now = _now()
     with _tx() as cx:
         task = _task_row(cx, task_id)
@@ -1567,9 +1571,9 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
         if agent and first is not None and first["role"] in agent_roles.CONFIRM_ROLES:
             raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User per Klick frei")
         if agent and first is not None and _needs_click(task, first):
-            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User frei: der Task wurde vom "
-                                "Autopiloten gestartet und berührt "
-                                + (red_lines.label(red_lines.open_in(task)) or "ein Live-Repo"))
+            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User frei, der Task wurde "
+                                "vom Autopiloten gestartet: "
+                                + (task["red_lines_text"] or "Das Repo braucht seinen Klick (Live-Repo oder unbekannt)."))
         if agent and (task.get("paused_reason") or ""):
             # Parked by the budget or a wait period: going on anyway is the
             # user's button („Trotzdem jetzt weiter“).
@@ -1588,10 +1592,14 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
                     f"(Mindestdauer seit der vorigen Stufe) — oder die Stufe überspringen"
                 )
         _set_task(cx, task_id, now, paused_reason=None)
-        if not agent and (seen := red_lines.open_in(task)):
-            # The user's click covers what the button named; a later plan that
-            # names something new asks again.
-            plan = {**json.loads(task["plan_json"]), "touches_ok": sorted({*task["plan"]["touches_ok"], *seen})}
+        if pending and not agent and task["red_lines_open"]:
+            # The click covers what its button named; a later plan that names
+            # something new asks again.
+            if set(task["red_lines_open"]) - set(ok):
+                raise TransitionError(f"{task['red_lines_text']} Dieser Knopf hat das nicht gesagt — bitte den "
+                                      "aktuellen Knopf im Task-Chat nehmen")
+            plan = {**json.loads(task["plan_json"]),
+                    "touches_ok": sorted({*task["plan"]["touches_ok"], *task["red_lines_open"]})}
             _set_task(cx, task_id, now, plan_json=json.dumps(plan))
         if pending:
             _start_stage(cx, task_id, pending[0], now)
@@ -1726,7 +1734,7 @@ def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: im Status '{task['status']}' nur per Klick des Users")
         if agent and _needs_click(task, stage):
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: "
-                                f"{red_lines.label(red_lines.open_in(task)) or 'Live-Repo'}, nur per Klick des Users")
+                                f"{task['red_lines_text'] or 'Live-Repo.'} Nur per Klick des Users")
         if any(s["status"] == "running" for s in stages):
             raise TransitionError("another stage is running")
         _start_stage(cx, task_id, stage, now)
@@ -1879,7 +1887,8 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             "rationale": parsed["rationale"] or plan["rationale"],
             "new_repo": parsed.get("new_repo") or plan.get("new_repo"),
             "touches": parsed["touches"],
-            "touches_ok": plan["touches_ok"],
+            # "Not said" was let through for that one plan only.
+            "touches_ok": [t for t in plan["touches_ok"] if t != red_lines.UNKNOWN],
         })
         limits = _plan_from_json(plan_json)
         repos = _reconcile_repos(task, parsed)

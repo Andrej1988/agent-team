@@ -438,10 +438,12 @@ TOUCHES_NOTE = """What "touches" may name, for the work itself and for what it d
 rolled out:
   - "money": a strategy, bot or account that trades or pays with real money: switching it
     on or off, its code, limits, amounts, or data it trades on (paper and demo are not)
-  - "costs": a subscription, a paid plan, API or data source, a purchase, a new account, a
-    higher paid limit, a dearer model, a bulk run on a paid API
-  - "security": login, sessions, access rules, rate limits, firewall, ports, networks,
-    tunnels, secrets, anything newly reachable from outside, also when it closes a gap
+  - "costs": new or higher spending: a subscription, a paid plan, API or data source, a
+    purchase, a new account, a higher paid limit, a dearer model, a bulk run on a paid API
+    (not the unchanged use of an API the project already calls)
+  - "security": access to our own apps, accounts and servers: login, sessions, access rules,
+    rate limits, firewall, ports, networks, tunnels, secrets, anything newly reachable from
+    outside, also when it closes a gap (not how a scraper talks to someone else's site)
   - "delete": something that cannot be restored: user data, backups, volumes, history (not
     wrong rows that a job writes again or that are saved first)
   - "live_data": existing live data corrected by hand, script or migration
