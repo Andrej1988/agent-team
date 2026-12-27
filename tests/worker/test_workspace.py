@@ -431,6 +431,47 @@ def test_done_cleanup_keeps_a_worktree_with_unsaved_work(system):
     assert not ws.exists() and workspace.task_ids(system) == []
 
 
+def _second_worktree(system, task: int, *args: str) -> Path:
+    """What a stage does for a second branch of a repo: a worktree of its own name."""
+    ws = workspace.ensure(system, task, ["swing"])
+    git(system.main_root / "swing", "worktree", "add", "-q", *args, str(ws / "swing-other"))
+    return ws
+
+
+def test_done_cleanup_removes_a_second_worktree_but_keeps_its_branch(system):
+    ws = _second_worktree(system, 30, "-b", "task/30-other")
+    (ws / "swing-other" / "a.py").write_text("x = 9\n")
+    git(ws / "swing-other", "commit", "-qam", "not taken over")
+    (ws / "scratch").mkdir()
+    (ws / "scratch" / "big.bin").write_text("data")
+    assert workspace.cleanup(system, 30, force=False) is True
+    assert not ws.exists() and workspace.task_ids(system) == []
+    main = system.main_root / "swing"
+    assert git(main, "worktree", "list").count("\n") == 1
+    assert "not taken over" in git(main, "log", "-1", "--format=%s", "task/30-other")
+    assert git(main, "branch", "--list", "task/30").strip() == ""
+
+
+def test_done_cleanup_keeps_a_second_worktree_with_unsaved_work_or_loose_commits(system):
+    ws = _second_worktree(system, 31, "-b", "task/31-other")
+    (ws / "swing-other" / "a.py").write_text("x = 9\n")
+    assert workspace.cleanup(system, 31, force=False) is False
+    assert (ws / "swing-other" / "a.py").read_text() == "x = 9\n"
+    ws = _second_worktree(system, 32, "--detach")
+    (ws / "swing-other" / "a.py").write_text("x = 9\n")
+    git(ws / "swing-other", "commit", "-qam", "on no branch")
+    assert workspace.cleanup(system, 32, force=False) is False
+    assert (ws / "swing-other").is_dir()
+
+
+def test_closed_task_goes_with_a_second_worktree(system):
+    ws = _second_worktree(system, 33, "-b", "task/33-other")
+    (ws / "swing-other" / "new.py").write_text("z = 1\n")
+    assert workspace.cleanup(system, 33, drop_branch=True) is True
+    assert not ws.exists()
+    assert git(system.main_root / "swing", "worktree", "list").count("\n") == 1
+
+
 def test_done_cleanup_root_repo_with_sub_worktrees(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     main = make_repo(tmp_path / "shop", {"README.md": "root\n"}, ignore="/app/\n/data/\n.env\n")

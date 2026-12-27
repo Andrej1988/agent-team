@@ -746,6 +746,18 @@ def _unsaved(lay: Layout, p: Path, status: list[str], skip: set[str]) -> list[st
     return out
 
 
+def _owner_repo(p: Path) -> Path:
+    """The repo a worktree belongs to, asked from the worktree itself: a stage
+    may have added a second worktree of a repo under a name of its own."""
+    return (p / _git(p, "rev-parse", "--git-common-dir").strip()).resolve().parent
+
+
+def _loose_commits(p: Path) -> bool:
+    """HEAD is detached on commits no branch or tag holds: they would be lost."""
+    return (not _ok(p, "symbolic-ref", "--quiet", "HEAD")
+            and not _git(p, "for-each-ref", "--contains", "HEAD", "--count=1").strip())
+
+
 def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = True) -> bool:
     """Remove the workspace. The branch goes too when it is merged, or when
     ``drop_branch`` (task closed / deleted).
@@ -753,7 +765,11 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = 
     ``force=False`` (a done task): a worktree with uncommitted changes or
     untracked files (``git status --porcelain``; ignored files such as caches
     do not count) is kept, with its folder and branch; returns False then.
-    A closed or deleted task was discarded on purpose and goes regardless."""
+    A closed or deleted task was discarded on purpose and goes regardless.
+
+    A second worktree of a repo under another name (no such repo in the live
+    folder) goes too, but its branch stays: nobody checked whether that one
+    was taken over. A done task keeps it when it has commits on no branch."""
     b = branch(task_id)
     trees = worktrees(lay, task_id)
     if not force:
@@ -762,6 +778,8 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = 
             try:
                 dirty = "\n".join(_unsaved(lay, p, _git(p, "status", "--porcelain").splitlines(),
                                             subs if name == "" else set()))
+                if not dirty and not _is_repo(_main_repo(lay, name)) and _loose_commits(p):
+                    dirty = "commits on no branch"
             except GitError as e:
                 dirty = str(e)
             if dirty:
@@ -769,6 +787,12 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = 
                 return False
     for name, p in sorted(trees, key=lambda t: t[0] == ""):   # sub-repos before the root
         main = _main_repo(lay, name)
+        if not _is_repo(main):
+            try:
+                _git(_owner_repo(p), "worktree", "remove", "--force", str(p), check=False)
+            except (GitError, OSError) as e:       # the folder goes below, the registration stays
+                log.warning("task %s: worktree %s not unregistered: %s", task_id, p, e)
+            continue
         _git(main, "worktree", "remove", "--force", str(p), check=False)
         _git(main, "branch", "-D" if drop_branch else "-d", b, check=False)
     shutil.rmtree(lay.ws(task_id), ignore_errors=True)
