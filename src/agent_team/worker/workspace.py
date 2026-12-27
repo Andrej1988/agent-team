@@ -70,6 +70,11 @@ class GitTimeout(GitError):
     """git was cut off: what it had done by then is unknown."""
 
 
+class Conflict(GitError):
+    """The task branch and the live branch do not combine by themselves. The
+    live checkout has not moved."""
+
+
 @dataclass(frozen=True)
 class Layout:
     main_root: Path       # live checkout (host path)
@@ -354,12 +359,32 @@ def left_out(lay: Layout, task_id: int) -> list[str]:
     return sorted(out)
 
 
+def has_markers(f: Path) -> bool:
+    """Conflict markers of an unresolved merge in the file."""
+    try:
+        lines = f.read_bytes().splitlines()
+    except OSError:
+        return False
+    return any(ln.startswith(b"<<<<<<< ") for ln in lines) and any(ln.startswith(b">>>>>>> ") for ln in lines)
+
+
+def _drop_unfinished_merge(p: Path) -> None:
+    """A merge somebody began and left with conflict markers (agent stopped,
+    worker restarted) is taken back: ``add -A`` would commit the markers, and
+    the live branch would then count as merged in."""
+    open_ = {s for s in _git(p, "diff", "--name-only", "--diff-filter=U", "-z").split("\0") if s}
+    if any(has_markers(p / s) for s in open_):
+        log.warning("%s: unfinished merge taken back (%s)", p, ", ".join(sorted(open_)))
+        _git(p, "merge", "--abort")
+
+
 def commit(lay: Layout, task_id: int, message: str, env: Optional[dict] = None) -> list[str]:
     """Commit everything a stage left in the task's worktrees (without
     secrets and the links to the live checkout). Returns the repos committed;
     what the secret filter left out is logged and listed by ``left_out``."""
     done = []
     for name, p in worktrees(lay, task_id):
+        _drop_unfinished_merge(p)
         _git(p, "add", "-A", env=env)
         staged = [s for s in _git(p, "diff", "--cached", "--name-only", "-z").split("\0") if s]
         drop = [s for s in staged if _kept_out(lay, p, s)]
@@ -551,6 +576,12 @@ def _onto(p: Path, base: str, env: Optional[dict] = None) -> None:
         raise err from None
 
 
+def reset_to(p: Path, commit_: str) -> None:
+    """Take back what was done in the worktree since ``commit_``."""
+    log.warning("%s: back to %s, conflict markers were left", p, commit_[:10])
+    _git(p, "reset", "--hard", "--quiet", commit_)
+
+
 def conflicted_files(p: Path, base: str) -> list[str]:
     """Files that conflict between ``base`` and the branch checked out in
     ``p`` (``git merge-tree``, nothing is written to the worktree)."""
@@ -568,7 +599,7 @@ def sync_live(lay: Layout, task_id: int, env: Optional[dict] = None) -> list[dic
     """Bring the task's branch up to date with each repo's live branch (rebase,
     else merge — ``_onto``) so later stages and the release see the state that
     would be applied. Returns the repos where neither works, for an agent to
-    resolve: ``[{repo, path, base, files}]``. Done before the final review and
+    resolve: ``[{repo, path, base, files, head}]``. Done before the final review and
     before the release: a conflict found only at the release used to stop a
     reviewed task (#89 2026-12-03)."""
     commit(lay, task_id, f"Task #{task_id}: Zwischenstand vor dem Abgleich mit dem Live-Branch", env)
@@ -581,7 +612,8 @@ def sync_live(lay: Layout, task_id: int, env: Optional[dict] = None) -> list[dic
         try:
             _onto(p, base, env)
         except GitError:
-            out.append({"repo": name or ".", "path": str(p), "base": base, "files": conflicted_files(p, base)})
+            out.append({"repo": name or ".", "path": str(p), "base": base, "files": conflicted_files(p, base),
+                        "head": _git(p, "rev-parse", "HEAD").strip()})
     return out
 
 
@@ -605,7 +637,7 @@ def apply(lay: Layout, task_id: int, env: Optional[dict] = None,
         try:
             _onto(p, base, env)
         except GitError as e:
-            raise GitError(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
+            raise Conflict(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
         todo.append((name, main, base, p))
     if check and todo:
         # The check can take minutes (test suites). If a live branch moved
@@ -622,7 +654,7 @@ def apply(lay: Layout, task_id: int, env: Optional[dict] = None,
                 try:
                     _onto(p, base, env)
                 except GitError as e:
-                    raise GitError(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
+                    raise Conflict(f"{name or '.'}: Konflikt mit dem aktuellen {base} — {e}") from None
         else:
             raise GitError("Der Live-Branch hat sich während der Prüfung mehrfach geändert — nichts übernommen, "
                            "bitte noch einmal versuchen.")

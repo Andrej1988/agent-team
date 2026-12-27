@@ -1528,6 +1528,12 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
         backend=_backend_for(EXECUTE_MODEL),
     )
     try:
+        # Committed with the markers still in: take the merge back, or the live
+        # branch counts as merged in and nobody looks again.
+        for c in conflicts:
+            p = Path(c["path"])
+            if any(workspace.has_markers(p / f) for f in c["files"]):
+                await asyncio.to_thread(workspace.reset_to, p, c["head"])
         left = await asyncio.to_thread(workspace.sync_live, WS, tid, env)
     except (workspace.GitError, OSError) as e:
         return f"Abgleich mit dem Live-Branch fehlgeschlagen: {e}"
@@ -1754,6 +1760,39 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
     return out
 
 
+def _resolve_for_apply(tid: int, identity: dict) -> None:
+    """The conflict that stopped "Übernehmen" is resolved as before a release
+    (``_sync_live``). Runs in the apply's own thread, so with its own event
+    loop. Raises GitError when it did not work; the live checkout has not moved."""
+    try:
+        task, stages = tasks_api.get_task(tid), tasks_api.list_stages(tid)
+        if not task or not stages:
+            raise workspace.GitError("Task oder Stufen nicht lesbar")
+        # Its log goes to the last stage: every event needs a stage to belong to.
+        err = asyncio.run(_sync_live(task, stages, f"stage_{max(int(s['seq']) for s in stages)}", identity,
+                                     "Beim Übernehmen: der Live-Branch hat sich seit dem Task geändert."))
+    except workspace.GitError:
+        raise
+    except Exception as e:  # noqa: BLE001 — nothing has moved yet, so never "Stand unklar"
+        log.exception("[task %s] conflict not resolved", tid)
+        raise workspace.GitError(f"Konflikt mit dem Live-Branch nicht aufgelöst ({type(e).__name__}: {e})") from e
+    if err:
+        raise workspace.GitError(err)
+
+
+def _apply_resolving(tid: int, identity: dict) -> list[str]:
+    """``_apply_branch``; a conflict with the live branch is resolved and the
+    apply repeated, so the test gate sees the combined state. Twice at most:
+    the live branch can move again while the suites run."""
+    for _ in range(2):
+        try:
+            return _apply_branch(tid, identity)
+        except workspace.Conflict as e:
+            log.info("[task %s] apply: %s", tid, e)
+            _resolve_for_apply(tid, identity)
+    return _apply_branch(tid, identity)
+
+
 def _live_untouched(e: Exception) -> bool:
     """The error says itself what happened; everything else (a git call cut
     off, a disk error, a bug) can have stopped half way."""
@@ -1813,7 +1852,7 @@ def _handle_apply(tid: int) -> None:
     try:
         if test_gate.read_state(WS, tid).get("apply_failed"):
             test_gate.save(WS, tid, apply_failed=None)
-        out = _apply_branch(tid, git_identity.stage(PROJECT_ID, "lead"))
+        out = _apply_resolving(tid, git_identity.stage(PROJECT_ID, "lead"))
         if out and workspace.APPLY_MODE == "pr":
             _notify_task(tid, "⇢ Draft-PR bereit", "\n".join(out) + "\n\nGepusht, PR als Entwurf. "
                          "Review und Merge machst du auf GitHub; danach räumt der Worker den Arbeitsordner auf.",

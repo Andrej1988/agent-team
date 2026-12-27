@@ -4,6 +4,7 @@ message, with buttons, that says no more than is known."""
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -237,3 +238,78 @@ def test_odd_files_in_the_control_dir_stop_nothing(kit, monkeypatch):
     monkeypatch.setattr(worker, "_notify_task", kit._notify)
     change(kit)
     assert apply(kit).title == "⇢ Übernommen"
+
+
+# ---- a conflict with the live branch -------------------------------------------
+
+def both_append(kit):
+    """The task and the live branch both changed the same line of a.py."""
+    change(kit, "a.py", text="x = 1\ntask = 1\n")
+    (kit.live / "app" / "a.py").write_text("x = 1\nlive = 1\n")
+    git(kit.live / "app", "commit", "-qam", "live")
+    kit.plan("implementation-engineer", "reviewer", running=2)
+
+
+def merge(cwd, text, commit=True):
+    p = Path(cwd) / "app"
+    subprocess.run(["git", "merge", "-q", "main"], cwd=p, capture_output=True)
+    if text is not None:
+        (p / "a.py").write_text(text)
+    if commit:
+        git(p, "commit", "-qam", "merge")
+
+
+BOTH = "x = 1\nlive = 1\ntask = 1\n"
+
+
+def test_a_conflict_is_resolved_tested_and_lands(kit):
+    both_append(kit)
+    kit.agent = lambda cwd: merge(cwd, BOTH)
+    n = apply(kit)
+    assert n.title == "⇢ Übernommen" and (kit.live / "app" / "a.py").read_text() == BOTH
+    assert len(kit.runs) == 1 and kit.suite_runs() == 1
+    assert [m.title for m in kit.notes[:2]] == ["⚠️ Konflikt mit dem Live-Branch",
+                                               "✓ Konflikt mit dem Live-Branch aufgelöst"]
+
+
+def test_a_resolved_conflict_with_red_tests_does_not_land(kit):
+    both_append(kit)
+    kit.suite("grep -q live {repo}/a.py && { echo 'FAILED t.py::x - boom'; echo '1 failed'; exit 1; }; echo '1 passed'")
+    kit.agent = lambda cwd: merge(cwd, BOTH)
+    n = apply(kit)
+    assert "Tests rot" in n.title and "task" not in (kit.live / "app" / "a.py").read_text()
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_conflict_markers_are_never_taken_for_a_solution(kit, commit):
+    both_append(kit)
+    kit.agent = lambda cwd: merge(cwd, None, commit)
+    n = apply(kit)
+    assert "fehlgeschlagen" in n.title and "nicht aufgelöst" in n.text and "unverändert" in n.text
+    assert n.buttons == ["askfix", "apply"] and kit.suite_runs() == 0
+    assert "<<<<" not in (kit.ws.ws(7) / "app" / "a.py").read_text()
+    kit.agent = lambda cwd: merge(cwd, BOTH)          # the next tap starts from a clean branch
+    assert apply(kit).title == "⇢ Übernommen" and (kit.live / "app" / "a.py").read_text() == BOTH
+
+
+def test_a_merge_cut_off_by_a_restart_is_not_committed(kit):
+    both_append(kit)
+    merge(kit.ws.ws(7), None, commit=False)
+    kit.agent = lambda cwd: merge(cwd, BOTH)
+    assert apply(kit).title == "⇢ Übernommen" and (kit.live / "app" / "a.py").read_text() == BOTH
+
+
+def test_an_agent_that_does_nothing_leaves_everything_as_it_was(kit):
+    both_append(kit)
+    n = apply(kit)
+    assert "nicht aufgelöst" in n.text and len(kit.runs) == 1 and "task" not in (kit.live / "app" / "a.py").read_text()
+
+
+def test_a_crash_while_resolving_is_not_called_unclear(kit, monkeypatch):
+    both_append(kit)
+
+    async def boom(*a, **k):
+        raise RuntimeError("sdk")
+    monkeypatch.setattr(worker, "_run_agent_session", boom)
+    n = apply(kit)
+    assert "fehlgeschlagen" in n.title and "unverändert" in n.text

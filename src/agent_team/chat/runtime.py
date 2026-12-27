@@ -405,8 +405,12 @@ Do not edit the repo yourself in this chat; changes go through the pipeline.
 Own branch: if /data/projects/<project>/control/worktrees/{id}.json exists,
 the stages worked in their own worktree on branch task/{id} and the worker
 committed there; the diff is in …/worktrees/{id}.diff. "Übernehmen" (button
-or in the task) brings it into the live checkout — you do not commit or
-merge for such a task.
+or in the task) brings it into the live checkout: that merge is the user's tap,
+never yours. A conflict with the live branch is no reason for a new task or for
+asking permission: "Übernehmen" has an agent resolve it on the task branch and
+runs the tests before anything lands — offer "apply". Only if that failed too
+and the user asks you to: merge the LIVE branch INTO task/{id} in the task's
+worktree (both sides survive), run the tests, commit there, then offer "apply".
 Deploying when the user asks (button "Deployen lassen" or in words), after the
 changes are in the live checkout (übernommen / committed): work out what the
 changed files feed (compose services, images, mounted scripts — the repo's

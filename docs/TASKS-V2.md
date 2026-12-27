@@ -396,8 +396,11 @@ Titel mit `[INFO]` geht nur in den Kanal.
   Branches.
 - **Übernehmen** (nur per Klick aus der App):
   - `merge`: Rebase des Task-Branches auf den Live-Branch im Worktree, dann
-    `merge --ff-only` im Live-Ordner. Ein Konflikt oder lokale Änderungen
-    an denselben Dateien brechen ab, der Live-Ordner bleibt unverändert. Das
+    `merge --ff-only` im Live-Ordner. Einen Konflikt löst ein Agent im
+    Task-Branch wie beim Abgleich unten, auch bei fertigen Tasks; danach
+    laufen die Test-Suiten auf dem zusammengeführten Stand, und erst dann
+    bewegt sich der Live-Ordner. Klappt das nicht oder gibt es lokale
+    Änderungen an denselben Dateien, bleibt er unverändert. Das Übernehmen
     passiert auch automatisch vor einer Freigabe-Stufe, die aus dem
     Live-Ordner deployt.
   - `pr`: Branch pushen und einen Draft-PR pro Repo anlegen bzw.
