@@ -510,6 +510,14 @@ function SettingsPanel({ channel, info, alertCount, onClose, onChanged, onDelete
 
 // ---- page --------------------------------------------------------------------
 
+// What an "Übernehmen" does right now (ChatChannel.task.applying).
+const APPLY_STEP = {
+  queued: 'Übernehmen wartet auf den Worker …',
+  conflict: 'wird übernommen: Konflikt lösen …',
+  tests: 'wird übernommen: Tests laufen oder warten …',
+  running: 'wird übernommen …',
+}
+
 export default function Chat() {
   const { channel = '' } = useParams()
   const [info, setInfo] = useState<ChatChannel | null>(null)
@@ -561,7 +569,7 @@ export default function Chat() {
         if (goneRef.current.has(ev.seq)) return
         setEvents((prev) => (prev.length && prev[prev.length - 1].seq >= ev.seq ? prev : [...prev, ev]))
         // Pipeline alerts (stage started/finished) change the task's status.
-        if (ev.type === 'busy' || ev.type === 'system' || (ev.type === 'alert' && ev.source === 'pipeline')) loadInfo()
+        if (ev.type === 'busy' || ev.type === 'system' || ev.type === 'resolved' || (ev.type === 'alert' && ev.source === 'pipeline')) loadInfo()
       }
     }, (e) => { setLoading(false); setError(String(e)) })
     return () => { cancelled = true; es?.close() }
@@ -1228,9 +1236,9 @@ export default function Chat() {
             <Loader2 size={13} className="animate-spin" /> arbeitet im Hintergrund ({bgRunning === 1 ? '1 Aufgabe' : `${bgRunning} Aufgaben`}) …
           </div>
         )}
-        {!busy && !bgRunning && info?.task?.working && (
+        {!busy && !bgRunning && (info?.task?.working || info?.task?.applying) && (
           <div className="my-2 flex items-center gap-1.5 text-xs text-slate-400">
-            <Loader2 size={13} className="animate-spin" /> {info.task.status === 'running' ? 'Stufe läuft …' : info.task.status === 'planning' ? 'plant …' : 'wird ausgearbeitet …'}
+            <Loader2 size={13} className="animate-spin" /> {info.task.applying ? APPLY_STEP[info.task.applying] : info.task.status === 'running' ? 'Stufe läuft …' : info.task.status === 'planning' ? 'plant …' : 'wird ausgearbeitet …'}
           </div>
         )}
         <div ref={bottomRef} />

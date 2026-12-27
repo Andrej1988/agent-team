@@ -27,7 +27,7 @@ from typing import Any, Optional
 import httpx
 
 from .. import complexity as cx_mod
-from .. import projects, untrusted
+from .. import projects, triggers, untrusted
 from ..chat import auth as chat_auth
 from . import agent_roles
 from . import db as tasks_db
@@ -592,6 +592,26 @@ def worktree_state(task_id: int) -> Optional[dict]:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, LookupError, RuntimeError):
         return None
+
+
+def apply_step(task_id: int) -> Optional[str]:
+    """What an "Übernehmen" of the task does right now, None when there is none.
+    The task's status says nothing about it: a finished task stays "done".
+    queued = clicked, not taken by the worker yet; conflict / tests / running =
+    the worker's marker (worker._apply_step). Agents can write the marker, so
+    only known words get through."""
+    try:
+        project = projects.current()
+        marker = project.control_dir / "worktrees" / f"{int(task_id)}.applying"
+        if marker.is_file() and not marker.is_symlink():
+            with marker.open(encoding="utf-8", errors="replace") as f:
+                step = f.read(20)
+            return step if step in ("conflict", "tests") else "running"
+        if (triggers.web_dir(project) / "worktrees" / f"{int(task_id)}.apply").exists():
+            return "queued"
+    except (OSError, ValueError, LookupError, RuntimeError):
+        pass
+    return None
 
 
 def done_card(task: dict, stages: list[dict]) -> dict:

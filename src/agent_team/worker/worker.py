@@ -1787,12 +1787,15 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         log.exception("[task %s] task not readable", tid)
         task = {}
     check = None
+
+    def on_run(repos: str) -> None:
+        _apply_step(tid, "tests")
+        _notify_task(tid, "🧪 Tests vor dem Übernehmen", f"Ganze Suiten nach dem Rebase: {repos} …")
     if SUITES:
         check = test_gate.apply_check(
             WS, tid, _suites(), identity, about=_about(task),
             say=lambda text: _notify_task(tid, "🧪 Tests vor dem Übernehmen", text),
-            on_run=lambda repos: _notify_task(tid, "🧪 Tests vor dem Übernehmen",
-                                              f"Ganze Suiten nach dem Rebase: {repos} …"))
+            on_run=on_run)
     # What the branch changes, read before the live branch moves: the ✅ card
     # offers a deploy only when there is something a service could use.
     deploy: list[str] | None = None
@@ -1861,7 +1864,9 @@ def _apply_resolving(tid: int, identity: dict) -> list[str]:
             return _apply_branch(tid, identity)
         except workspace.Conflict as e:
             log.info("[task %s] apply: %s", tid, e)
+            _apply_step(tid, "conflict")
             _resolve_for_apply(tid, identity)
+            _apply_step(tid, "")
     return _apply_branch(tid, identity)
 
 
@@ -1897,6 +1902,17 @@ def _apply_marker(tid: int) -> Path:
     """Exists while "Übernehmen" of the task runs. Still there without a run:
     a restart cut it off."""
     return WS.control / "worktrees" / f"{tid}.applying"
+
+
+def _apply_step(tid: int, step: str) -> None:
+    """What the running "Übernehmen" does (conflict | tests), written into its
+    marker for the chat's spinner (tasks/mirror.apply_step)."""
+    if tid not in _applying:
+        return   # a release stage applies its branch itself; its task shows as running
+    try:
+        _apply_marker(tid).write_text(step)
+    except OSError as e:
+        log.warning("[task %s] apply marker: %s", tid, e)
 
 
 def _report_cut_off_applies() -> None:

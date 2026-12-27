@@ -313,3 +313,37 @@ def test_a_crash_while_resolving_is_not_called_unclear(kit, monkeypatch):
     monkeypatch.setattr(worker, "_run_agent_session", boom)
     n = apply(kit)
     assert "fehlgeschlagen" in n.title and "unverändert" in n.text
+
+
+def test_the_marker_says_what_the_apply_does(kit, monkeypatch):
+    marker, seen = worker._apply_marker(7), []
+    real = worker._notify_task
+
+    def note(tid, title, *a, **k):
+        if title == "🧪 Tests vor dem Übernehmen":
+            seen.append(marker.read_text())
+        return real(tid, title, *a, **k)
+    monkeypatch.setattr(worker, "_notify_task", note)
+    change(kit)
+    apply(kit)
+    assert seen and set(seen) == {"tests"} and not marker.exists()
+
+
+def test_the_marker_names_the_conflict(kit, monkeypatch):
+    marker, seen, tries = worker._apply_marker(7), [], []
+
+    def branch(tid, identity):
+        tries.append(marker.read_text())
+        if len(tries) == 1:
+            raise workspace.Conflict("app")
+        return []
+    monkeypatch.setattr(worker, "_apply_branch", branch)
+    monkeypatch.setattr(worker, "_resolve_for_apply", lambda *a: seen.append(marker.read_text()))
+    apply(kit)
+    assert seen == ["conflict"] and tries == ["", ""] and not marker.exists()
+
+
+def test_a_release_stage_leaves_no_marker(kit, monkeypatch):
+    monkeypatch.setattr(worker, "_applying", set())
+    worker._apply_step(7, "tests")
+    assert not worker._apply_marker(7).exists()

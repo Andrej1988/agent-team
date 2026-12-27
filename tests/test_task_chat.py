@@ -104,9 +104,9 @@ def test_channel_summary_shows_task_working(lead_project):
 
     t = db.create_task("x", "d", 2, [])
     ch = projects.register_task_channel("demo", t["id"], "x")
-    assert web.channel_summary(ch)["task"] == {"status": "new", "working": False}
+    assert web.channel_summary(ch)["task"] == {"status": "new", "working": False, "applying": None}
     db.request_plan(t["id"])  # the worker's planning agent runs now
-    assert web.channel_summary(ch)["task"] == {"status": "planning", "working": True}
+    assert web.channel_summary(ch)["task"] == {"status": "planning", "working": True, "applying": None}
     assert web.channel_summary(projects.get_channel("demo-lead"))["task"] is None
 
 
@@ -393,3 +393,26 @@ def test_user_pause_shows_in_mirror_and_inbox(lead_project):
     db.set_user_paused(t["id"], False)
     item = next(i for i in inbox.items_for(p) if i["task_id"] == t["id"])
     assert "von dir pausiert" not in (item["detail"] or "")
+
+
+def test_a_running_apply_shows_although_the_task_is_done(lead_project, monkeypatch, tmp_path):
+    from agent_team import triggers
+    from agent_team.chat import web
+    p, _ = lead_project
+    monkeypatch.setattr(triggers, "WEB_ROOT", tmp_path / "triggers")
+    tid = db.create_task("Merge", "d", 2, [])["id"]
+    ch = projects.Channel(id=f"task-demo-{tid}", project="demo", label="T", cwd="/w", task_id=tid)
+    status = db.get_task(tid)["status"]
+    state = lambda: web._task_state(ch)  # noqa: E731
+    assert state() == {"status": status, "working": False, "applying": None}
+    click = triggers.web_dir(p) / "worktrees" / f"{tid}.apply"
+    triggers.request(click)
+    assert state() == {"status": status, "working": False, "applying": "queued"}
+    marker = p.control_dir / "worktrees" / f"{tid}.applying"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    for text, step in (("", "running"), ("conflict", "conflict"), ("tests", "tests"), ("<b>made up</b>", "running")):
+        marker.write_text(text)
+        assert state() == {"status": status, "working": True, "applying": step}
+    marker.unlink()
+    click.unlink()
+    assert state()["applying"] is None

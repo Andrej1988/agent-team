@@ -56,15 +56,18 @@ TASK_WORKING = frozenset({"refining", "planning", "running"})
 def _task_state(ch: projects.Channel) -> Optional[dict]:
     if ch.task_id is None:
         return None
-    from ..tasks import db as tasks_db  # tasks -> chat.web import cycle
+    from ..tasks import db as tasks_db, mirror  # tasks -> chat.web import cycle
     try:
         with projects.use(ch.project):
             t = tasks_db.get_task(ch.task_id)
+            applying = mirror.apply_step(ch.task_id)
     except Exception:
         return None
     if not t:
         return None
-    return {"status": t["status"], "working": t["status"] in TASK_WORKING}
+    # A click still waiting (queued) is no running work: a deploy does not cut it off.
+    return {"status": t["status"], "working": t["status"] in TASK_WORKING or applying not in (None, "queued"),
+            "applying": applying}
 
 
 # What a summary reads from the transcript, per channel. Reading and parsing

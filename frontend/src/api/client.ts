@@ -399,8 +399,9 @@ export interface ChatChannel {
   cwd: string
   lead?: boolean
   task_id?: number | null   // task chat (Tasks v2)
-  // Task chat: the task's status; working = the task worker runs an agent.
-  task?: { status: TaskStatus; working: boolean } | null
+  // Task chat: the task's status; working = the task worker is busy with it.
+  // applying = an "Übernehmen" under way (the status stays "done" meanwhile).
+  task?: { status: TaskStatus; working: boolean; applying?: 'queued' | 'conflict' | 'tests' | 'running' | null } | null
   check_of?: string | null  // check chat: "<source channel>:<alert seq>"
   custom?: boolean          // own chat the user opened for a repo
   browser?: string | null   // live view link of the project's persistent browser

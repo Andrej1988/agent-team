@@ -14,11 +14,11 @@ from agent_team.worker import pipeline, worker  # noqa: E402
 @pytest.fixture(autouse=True)
 def _clean_slots():
     for s in (worker._execute_slots, worker._release_slots, worker._release_wait_noted,
-              worker._in_flight_stage_tasks, worker._in_flight_advise):
+              worker._in_flight_stage_tasks, worker._in_flight_advise, worker._in_flight_roles):
         s.clear()
     yield
     for s in (worker._execute_slots, worker._release_slots, worker._release_wait_noted,
-              worker._in_flight_stage_tasks, worker._in_flight_advise):
+              worker._in_flight_stage_tasks, worker._in_flight_advise, worker._in_flight_roles):
         s.clear()
 
 
