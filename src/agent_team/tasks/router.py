@@ -806,7 +806,7 @@ async def propose_task(task_id: int, body: ProposeBody):
 
 
 class AutostartBody(ProposeBody):
-    touches: Optional[list[str]] = Field(None, max_length=10)      # autostart.TOUCHES; [] = checked, none
+    touches: Optional[list[str]] = Field(None, max_length=10)      # red_lines.TOUCHES; [] = checked, none
     same_topic: Optional[list[int]] = Field(None, max_length=20)   # tasks under way on the same topic
     question: Optional[bool] = None                                # must the user answer something first?
     later: Optional[bool] = None                                   # does it have to wait for a date or event?
@@ -1834,7 +1834,9 @@ def stage_answer(task_id: int, seq: int, body: AnswerBody, request: Request):
     stage = tasks_db.get_stage(task_id, seq)
     if not stage:
         raise HTTPException(404, "stage not found")
-    if stage.get("options") or stage["role"] in agent_roles.CONFIRM_ROLES:
+    # A self-started task: the card promised the user that questions come to them.
+    if (stage.get("options") or stage["role"] in agent_roles.CONFIRM_ROLES
+            or (tasks_db.get_task(task_id) or {}).get("self_started")):
         raise HTTPException(403, "Diese Frage beantwortet nur der User selbst in der App (Antwort antippen oder "
                                  "„Eigene Antwort schreiben“) — sag ihm das")
     # The attempt read above: a question asked in between is not answered.

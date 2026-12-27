@@ -29,7 +29,7 @@ import httpx
 from .. import complexity as cx_mod
 from .. import projects, triggers, untrusted
 from ..chat import auth as chat_auth
-from . import agent_roles
+from . import agent_roles, red_lines
 from . import db as tasks_db
 
 log = logging.getLogger("agent_team.mirror")
@@ -281,7 +281,8 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         "buttons": button_rows(available_actions(task, stages))})
         elif nxt is not None:
             out.append({"title": f"⏸ Wartet auf dich: Stufe {nxt['seq']} · {_role_label(nxt['role'])}",
-                        "text": _next_text(stages, nxt),
+                        "text": (f"Der Autopilot hält hier an. Der Plan berührt: {red_lines.label(red)}.\n\n"
+                                 if (red := red_lines.open_in(task)) else "") + _next_text(stages, nxt),
                         "buttons": button_rows(available_actions(task, stages))})
     elif paused and any(s.get("wait_until") for s in stages):
         pass  # the stage's own ⏰ card says it
@@ -518,7 +519,9 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
         if not paused:
             confirm = nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES
             label = f"{_role_label(nxt['role'])} freigeben" if confirm else "Nächste Stufe starten" if nxt else "Weiter"
-            out.append(_action(label, go, "primary"))
+            red = red_lines.open_in(task) if nxt else []
+            out.append(_action(label, go, "primary", confirm=(
+                f"Der Plan berührt: {red_lines.label(red)}. Trotzdem weiter?") if red else None))
         elif paused.startswith("Budget"):
             out.append(_action("Trotzdem jetzt weiter", go, "primary"))
         if nxt is not None and nxt["role"] not in agent_roles.GATE_ROLES:

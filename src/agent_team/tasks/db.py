@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from .. import projects
 from .. import complexity as cx_mod
-from . import agent_roles, stage_result
+from . import agent_roles, red_lines, stage_result
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -324,6 +324,10 @@ def _plan_from_json(raw: Optional[str]) -> dict:
         # Orchestrator's proposal for a brand-new sub-repo (name/based_on/
         # reason) when nothing existing fits; the implement stages scaffold it.
         "new_repo": new_repo,
+        # red_lines.py: what the plan touches (None = planned before it was
+        # asked) and what of it the user has let through with a click.
+        "touches": plan["touches"] if isinstance(plan.get("touches"), list) else None,
+        "touches_ok": plan["touches_ok"] if isinstance(plan.get("touches_ok"), list) else [],
     }
 
 
@@ -1380,6 +1384,8 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
         return False
     if next_stage.get("role") in agent_roles.CONFIRM_ROLES:
         return False  # e.g. deploy: always the user's click
+    if _needs_click(task, next_stage):
+        return False
     if next_stage["kind"] == agent_roles.KIND_IMPLEMENT:
         if level not in ("full", "full-bots"):
             return False
@@ -1388,7 +1394,7 @@ def _autopilot_allows(task: dict, next_stage: dict) -> bool:
         # new bot repo) => the user clicks, at every level.
         if not repos or not repos <= agent_roles.KNOWN_REPOS:
             return False
-        if _needs_click(task, next_stage) or (level == "full" and (repos & agent_roles.LIVE_BOT_REPOS)):
+        if level == "full" and (repos & agent_roles.LIVE_BOT_REPOS):
             return False
     return True
 
@@ -1503,6 +1509,8 @@ def update_plan(
             "max_stages": stage_cap,
             "rationale": plan["rationale"],
             "new_repo": plan.get("new_repo"),
+            "touches": plan["touches"],
+            "touches_ok": plan["touches_ok"],
         })
         _set_task(cx, task_id, now, plan_json=plan_json, budget_usd=budget_usd)
     return get_task(task_id)
@@ -1523,11 +1531,17 @@ def blocking_stage(stages: list[dict]) -> Optional[dict]:
 
 
 def _needs_click(task: dict, stage: dict) -> bool:
-    """An implement stage of a task the autopilot started, in a live or an
-    unknown repo (a later plan may add one): no agent sets it going either."""
+    """A stage of a task the autopilot started that no agent sets going either:
+    the plan touches a red line the user has not seen, or it builds in a live
+    or an unknown repo (a later plan may add one)."""
+    if not task.get("self_started"):
+        return False
+    if red_lines.open_in(task):
+        return True
     repos = set(task.get("repos") or [])
-    return bool(task.get("self_started")) and stage["kind"] == agent_roles.KIND_IMPLEMENT and (
-        not repos or not repos <= agent_roles.KNOWN_REPOS or bool(repos & agent_roles.LIVE_BOT_REPOS))
+    return stage["kind"] == agent_roles.KIND_IMPLEMENT and (
+        not repos or not repos <= agent_roles.KNOWN_REPOS or bool(repos & agent_roles.LIVE_BOT_REPOS)
+        or bool(repos & set(projects.current().autopilot_click_repos)))
 
 
 def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bool = False) -> Optional[dict]:
@@ -1553,8 +1567,9 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
         if agent and first is not None and first["role"] in agent_roles.CONFIRM_ROLES:
             raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User per Klick frei")
         if agent and first is not None and _needs_click(task, first):
-            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) arbeitet in einem Live-Repo und der Task "
-                                "wurde vom Autopiloten gestartet: nur der User gibt sie frei")
+            raise UserOnlyError(f"Stufe {first['seq']} ({first['role']}) gibt nur der User frei: der Task wurde vom "
+                                "Autopiloten gestartet und berührt "
+                                + (red_lines.label(red_lines.open_in(task)) or "ein Live-Repo"))
         if agent and (task.get("paused_reason") or ""):
             # Parked by the budget or a wait period: going on anyway is the
             # user's button („Trotzdem jetzt weiter“).
@@ -1573,6 +1588,11 @@ def request_next_stage(task_id: int, expect_seq: Optional[int] = None, agent: bo
                     f"(Mindestdauer seit der vorigen Stufe) — oder die Stufe überspringen"
                 )
         _set_task(cx, task_id, now, paused_reason=None)
+        if not agent and (seen := red_lines.open_in(task)):
+            # The user's click covers what the button named; a later plan that
+            # names something new asks again.
+            plan = {**json.loads(task["plan_json"]), "touches_ok": sorted({*task["plan"]["touches_ok"], *seen})}
+            _set_task(cx, task_id, now, plan_json=json.dumps(plan))
         if pending:
             _start_stage(cx, task_id, pending[0], now)
         else:
@@ -1705,7 +1725,8 @@ def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
         if agent and task["status"] not in ("failed", "limit_reached"):
             raise UserOnlyError(f"Stufe {seq} erneut versuchen: im Status '{task['status']}' nur per Klick des Users")
         if agent and _needs_click(task, stage):
-            raise UserOnlyError(f"Stufe {seq} erneut versuchen: Live-Repo, nur per Klick des Users")
+            raise UserOnlyError(f"Stufe {seq} erneut versuchen: "
+                                f"{red_lines.label(red_lines.open_in(task)) or 'Live-Repo'}, nur per Klick des Users")
         if any(s["status"] == "running" for s in stages):
             raise TransitionError("another stage is running")
         _start_stage(cx, task_id, stage, now)
@@ -1857,6 +1878,8 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             **({"max_stages_by_user": True} if by_user else {}),
             "rationale": parsed["rationale"] or plan["rationale"],
             "new_repo": parsed.get("new_repo") or plan.get("new_repo"),
+            "touches": parsed["touches"],
+            "touches_ok": plan["touches_ok"],
         })
         limits = _plan_from_json(plan_json)
         repos = _reconcile_repos(task, parsed)

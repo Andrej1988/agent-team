@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
+from . import red_lines
+
 STAGE_RESULT_MARKER = "# Stage result"
 PLAN_MARKER = "# Plan"
 
@@ -414,6 +416,7 @@ def parse_plan(text: str) -> Optional[dict]:
         "budget_usd": _float_or_none(obj.get("budget_usd")),
         "rationale": str(obj.get("rationale") or obj.get("reason") or "").strip(),
         "conclusion": conclusion,
+        "touches": red_lines.from_plan(obj.get("touches")),
         # Optional estimate (low/medium/high + reason) -> task complexity.
         "complexity": str(obj.get("complexity") or "").strip(),
         "complexity_reason": str(obj.get("complexity_reason") or "").strip(),

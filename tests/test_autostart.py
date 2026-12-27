@@ -137,6 +137,109 @@ def test_one_with_a_card_starts_as_from_the_users_tap(on):
     assert ask(on, tid).status_code == 200 and db.get_task(tid)["self_started"] == 1
 
 
+@pytest.mark.parametrize("title,line", [
+    ("Marktdaten-Abo abschließen", "Kosten"), ("Bezahlte API für Bilder nutzen", "Kosten"),
+    ("Firewall-Regel lockern", "Sicherheit"), ("CORS auf * setzen", "Sicherheit"),
+    ("Sicherheit: langsame Anfragen blockieren die App", "Sicherheit"), ("Gäste sehen Listen ohne Anmeldung", "Sicherheit"),
+    ("Admin-Seite im LAN erreichbar machen", "Sicherheit"), ("Bot scharf schalten", "echtes Geld"),
+    ("Strategie auf live umstellen", "echtes Geld"), ("Hebel erhöhen", "echtes Geld")])
+def test_red_lines_by_title(on, title, line):
+    assert line in refused(on, idea(title=title))
+
+
+@pytest.mark.parametrize("touch", ["money", "costs", "security", "delete", "live_data"])
+def test_what_the_lead_names_holds(on, touch):
+    assert "betrifft" in refused(on, idea(), touches=[touch])
+
+
+@pytest.mark.parametrize("title", [
+    "Position 3 auf dem Zettel: Kaufland kaufst du doppelt", "Zucker kostet 11,10 € je kg", "Angebot: Cat Premium fehlt",
+    "Suchtokens falsch getrennt", "DB-Vertrag der Preise verletzt", "Tests: Login ohne Code"])
+def test_wrong_prices_may_start_where_the_project_says_so(on, monkeypatch, title):
+    import dataclasses
+    p = dataclasses.replace(projects._registry["demo"], autopilot_allow=("live_data",))
+    monkeypatch.setitem(projects._registry, "demo", p)
+    r = ask(on, idea(title=title, details="Kein Echtgeld, nichts löschen, .env bleibt."), touches=["live_data"])
+    assert r.status_code == 200, r.text
+
+
+def test_a_repo_that_needs_the_users_click(on, monkeypatch):
+    import dataclasses
+    p = dataclasses.replace(projects._registry["demo"], autopilot_click_repos=("demo-monitoring",))
+    monkeypatch.setitem(projects._registry, "demo", p)
+    assert "nur mit deinem Klick" in refused(on, idea())
+    with projects.use(p):
+        assert not db._autopilot_allows({"autopilot": "full-bots", "repos": ["demo-monitoring"], "self_started": 1},
+                                        {"role": "implementation-engineer", "kind": "implement"})
+
+
+def plan(tid, touches=None, **more):
+    import json
+    body = {"exit_criteria": ["ok"], "stages": [{"role": "reviewer", "goal": "g"}, {"role": "reviewer", "goal": "h"}],
+            "repos": ["demo-monitoring"], **more}
+    if touches is not None:
+        body["touches"] = touches
+    with projects.use(projects.get("demo")):
+        return db.complete_plan(tid, f"# Plan\n```json\n{json.dumps(body)}\n```")
+
+
+@pytest.mark.parametrize("touches,waits", [
+    (["security"], "Sicherheit"), (["costs", "live_data"], "Kosten"), (["neu"], "unklar"), (None, "unklar"),
+    ([], ""), (["live_data", "legal"], "")])
+def test_a_plan_that_crosses_a_red_line_waits_for_the_user(on, touches, waits):
+    from agent_team.tasks import mirror, red_lines
+    tid = idea()
+    assert ask(on, tid).status_code == 200
+    t = plan(tid, touches)
+    assert t["status"] == ("plan_ready" if waits else "running")
+    if not waits:
+        return
+    stages = db.list_stages(tid)
+    first = mirror.available_actions(t, stages)[0]
+    assert waits in first["confirm"]
+    assert any("hält hier an" in a["text"] and waits in a["text"] for a in mirror.changes(t, stages, None))
+    url = f"/p/demo/api/tasks/{tid}/stages/next"
+    assert on.client.post(url, json={"seq": 1}).status_code == 403
+    assert on.user("POST", url, {"seq": 1}).status_code == 200
+    assert red_lines.open_in(db.get_task(tid)) == []                # seen: the rest of this plan goes on
+    sql("UPDATE tasks SET status='planning' WHERE id=?", tid)
+    sql("UPDATE task_stages SET status='done', verdict='fail' WHERE task_id=? AND seq=1", tid)
+    assert plan(tid, touches)["status"] == "running"
+    sql("UPDATE tasks SET status='planning' WHERE id=?", tid)
+    sql("UPDATE task_stages SET status='done', verdict='fail' WHERE task_id=? AND status='running'", tid)
+    assert plan(tid, ["money"])["status"] == "plan_ready"           # something new: asks again
+
+
+def test_the_users_own_task_and_an_older_plan_go_on(on):
+    from agent_team.tasks import red_lines
+    tid = idea()
+    db.request_plan(tid)
+    assert plan(tid, ["security"])["status"] == "running"
+    assert red_lines.open_in({"self_started": 1, "plan": db._plan_from_json("{}")}) == []
+
+
+@pytest.mark.parametrize("own,status", [(1, 403), (0, 200)])
+def test_no_agent_answers_for_the_user_in_a_self_started_task(on, own, status):
+    tid = idea()
+    db.request_plan(tid)
+    sql("UPDATE tasks SET status='awaiting_input', self_started=? WHERE id=?", own, tid)
+    sql("INSERT INTO task_stages (task_id, seq, role, kind, goal, status, attempt, created_at, updated_at) "
+        "VALUES (?, 1, 'reviewer', 'advise', 'x', 'awaiting_input', 1, '', '')", tid)
+    r = on.client.post(f"/p/demo/api/tasks/{tid}/stages/1/answer", json={"text": "Ja."})
+    assert r.status_code == status, r.text
+
+
+@pytest.mark.parametrize("cfg", [{"allow": ["money"]}, {"allow": "live_data"}, {"alow": []}, ["live_data"]])
+def test_a_wrong_setting_stops_the_app_instead_of_opening_it(cfg):
+    with pytest.raises(ValueError):
+        projects._autopilot("shop", cfg)
+
+
+def test_the_setting(on):
+    assert projects._autopilot("shop", {"allow": ["live_data"], "click_repos": ["shop-infra"]}) == (("live_data",), ("shop-infra",))
+    assert projects._autopilot("shop", None) == ((), ())
+
+
 def test_deleting_and_live_data_are_the_leads_to_say(on):
     assert ask(on, idea(details="Doppelte nur melden, nicht in der Live-DB löschen.")).status_code == 200
 
@@ -307,7 +410,7 @@ def test_no_agent_sets_a_live_stage_going_either(on, own, status):
 
 
 
-@pytest.mark.parametrize("text", ["Publish the package", "Privacy policy text",
+@pytest.mark.parametrize("text", ["Paid API plan", "Privacy policy text",
                                   "Terms of service", "Zahlung auslösen",
                                   "Überweisung anstoßen"])
 def test_risky_words_in_english_and_german(on, text):

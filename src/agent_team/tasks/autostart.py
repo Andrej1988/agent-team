@@ -25,8 +25,8 @@ import re
 import time
 from typing import Any, Optional
 
-from .. import complexity
-from . import agent_roles, autoclose, decide, similar
+from .. import complexity, projects
+from . import agent_roles, autoclose, red_lines, similar
 from . import db as tasks_db
 
 MAX_PER_DAY = 3
@@ -34,11 +34,6 @@ DAY_S = 24 * 3600.0
 MAX_RUNNING = 2
 LEVELS = ("low", "medium")
 BUSY = ("refining", "planning", "running")
-# Not "Rollout": nearly every task names its own, and that is a release stage.
-# "Löschen" and "Live-Daten" are the lead's to say (``touches``): the words also
-# stand in "nothing is deleted" (user 2026-12-27).
-_WORDS = tuple((name, rx) for name, rx in decide._WORDS if name not in ("Rollout", "Löschen", "Live-Daten"))
-TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
 _DAY = r"\b(?P<d>\d{1,2})\.\s?(?P<m>\d{1,2}(?=\.)|(?:" + "|".join(_MONTHS) + r")[a-zä]*)\.?(?:\s?(?P<y>20\d\d))?"
@@ -115,6 +110,8 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append("betroffene Repos unbekannt")
     else:
         out += autoclose._repo_refusals(task)
+        if click := sorted(set(task["repos"]) & set(projects.current().autopilot_click_repos)):
+            out.append(f"Repo nur mit deinem Klick: {', '.join(click)}")
     if task.get("complexity_by") == "user":
         level = task.get("complexity")
     lv = complexity.normalize(level)
@@ -122,15 +119,14 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append(f"Aufwand {complexity.LABEL[lv] if lv else 'unbekannt'}")
     if question is not False:
         out.append("es gibt noch eine Frage an dich")
-    words = "\n".join(str(w or "") for w in (task["title"], task.get("details"), task.get("refined_spec"), note))
     if later is not False or _dated(task["title"]):
         out.append("er ist erst später dran")
-    if not isinstance(touches, list) or any(t not in TOUCHES for t in touches):
+    if not isinstance(touches, list) or any(t not in red_lines.TOUCHES for t in touches):
         out.append("unklar, was der Task berührt")
         touches = []
-    hit = {TOUCHES[t] for t in touches} | {name for name, rx in _WORDS if re.search(rx, words, re.I)}
+    hit = (set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"], note)
     if hit:
-        out.append(f"betrifft: {', '.join(sorted(hit))}")
+        out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
     active = [t for t in tasks_db.list_tasks() if t["id"] != tid and (
         t["status"] in BUSY or t["status"] in ("plan_ready", "awaiting_input", "blocked", "failed", "limit_reached"))]
     if not isinstance(same_topic, list):

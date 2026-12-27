@@ -230,10 +230,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Lauf, welche Empfehlung klar nötig ist, und im kleinen Lauf, welche der gerade
   angelegten Folge-Ideen es ist (`POST …/tasks/<id>/autostart`), die
   Web-App prüft: neue Idee; Aufwand niedrig oder mittel; Repos bekannt und nicht
-  in `live_repos`; weder der Lead noch der Wortlaut nennt echtes Geld,
-  Rechtstexte, Zugangsdaten oder eine Veröffentlichung; der Lead nennt weder
-  Löschen noch Live-Daten (hier zählt nur sein Urteil, denn die Wörter stehen auch
-  in „nichts löschen“);
+  in `live_repos`; keine rote Linie (nächster Punkt);
   keine Frage an den User; nicht erst später dran (sagt der
   Lead, oder der Titel nennt einen künftigen Tag zum Nachsehen); nichts Ähnliches in Arbeit; vom User nicht schon
   weggelegt. Höchstens 3 Starts in 24 Stunden, 2 gleichzeitig, und nur mit Luft
@@ -244,6 +241,24 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
+- **Rote Linien** (`tasks/red_lines.py`): Nie von selbst geht, was nicht
+  zurückzuholen ist oder wirklich schadet: echtes Geld, Kosten und Abos,
+  Sicherheit (Login, Zugriff, Firewall, Zugangsdaten, Erreichbarkeit), Löschen
+  ohne Rückweg, dazu Rechtstexte und Veröffentlichen. Dreimal geprüft:
+  1. beim Start: Antwort des Leads (`touches`), dazu wenige Wörter im Titel
+     als Netz;
+  2. nach jedem Plan: Der Planer nennt selbst, was der Plan berührt. Bei Geld,
+     Kosten, Sicherheit, Löschen oder fehlender Angabe wartet ein selbst
+     gestarteter Task vor der nächsten Stufe auf den Klick des Users; der Klick
+     gilt für das Genannte, Neues fragt wieder;
+  3. in jeder Stufe jedes Tasks: feste Verbote im Auftrag (`RED_LINES`), im
+     Zweifel fragt die Stufe. Fragen eines selbst gestarteten Tasks beantwortet
+     nur der User.
+  Pro Projekt in `projects.yaml`: `autopilot: {allow: [live_data],
+  click_repos: [...]}`. `allow` lässt Korrekturen falscher Live-Daten zu (mehr
+  geht dort nicht), `click_repos` behandelt Repos wie Live-Repos. **Grenze:** 3 ist
+  eine Anweisung, keine technische Wand; Stufen haben weiter Shell und
+  Docker-Zugriff auf die Container ihres Projekts.
 - **Offene Karten:** Sind beide Schalter an, geht der Lead auch die Karten durch,
   die schon im Lead-Chat stehen, so wie es der User täte (`lead.run_cards`,
   Liste: `GET …/tasks/startable`). Es gelten dieselben Prüfungen und Grenzen;

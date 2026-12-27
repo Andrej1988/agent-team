@@ -86,6 +86,11 @@ class Project:
     # The project's own MCP servers (names as in its .mcp.json, e.g.
     # "playwright"): their tools stay usable in its chats (mcp_guard.py).
     mcp_servers: tuple[str, ...] = ()
+    # Lead autopilot (tasks/red_lines.py): what does not block a start here,
+    # and repos in which a self-started task needs the user's click like in a
+    # live repo. Here and not in team.yaml, which the agents can write.
+    autopilot_allow: tuple[str, ...] = ()
+    autopilot_click_repos: tuple[str, ...] = ()
 
     @property
     def control_dir(self) -> Path:
@@ -108,6 +113,7 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
         if not PROJECT_ID_RE.match(pid):
             raise ValueError(f"invalid project id {pid!r}")
         cfg = cfg or {}
+        allow, click_repos = _autopilot(pid, cfg.get("autopilot"))
         out[pid] = Project(
             id=pid,
             name=str(cfg.get("name") or pid),
@@ -117,10 +123,25 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             channels=_channels(pid, cfg.get("chat") or {}),
             tasks=bool(cfg.get("tasks", True)),
             mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
+            autopilot_allow=allow,
+            autopilot_click_repos=click_repos,
         )
     _registry.clear()
     _registry.update(out)
     return dict(out)
+
+
+def _autopilot(pid: str, cfg) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from .tasks.red_lines import ALLOWABLE
+    cfg = cfg or {}
+    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos"}:
+        raise ValueError(f"project {pid!r}: autopilot knows only allow and click_repos")
+    lists = [cfg.get(k) or [] for k in ("allow", "click_repos")]
+    if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in lists):
+        raise ValueError(f"project {pid!r}: autopilot.allow and click_repos are lists of names")
+    if bad := set(lists[0]) - set(ALLOWABLE):
+        raise ValueError(f"project {pid!r}: autopilot.allow must not contain {', '.join(sorted(bad))}")
+    return tuple(lists[0]), tuple(lists[1])
 
 
 CHANNEL_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")

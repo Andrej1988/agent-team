@@ -433,25 +433,34 @@ FOLLOW = """  Work or a later check that somebody should really do needs a task,
   that belongs in "decision". Do not invent work to get a task closed, and do
   not cover a point with a task that is merely about something similar."""
 
-# The app has no word lock behind these two: the lead's answer is the only one.
-TOUCHES_NOTE = """Whether a task touches "live_data" or "delete" is yours alone to say, nothing
-checks it after you: name "live_data" when it changes or corrects existing live
-data by hand, script or migration (not what the normal jobs write once the fix
-is out), "delete" when it removes data, files, backups or volumes (not code, not
-a sentence that says nothing is deleted). In doubt name it."""
+# tasks/red_lines.py: the app only has a few words as a net under this answer.
+TOUCHES_NOTE = """What "touches" may name, for the work itself and for what it does once it is
+rolled out:
+  - "money": a strategy, bot or account that trades or pays with real money: switching it
+    on or off, its code, limits, amounts, or data it trades on (paper and demo are not)
+  - "costs": a subscription, a paid plan, API or data source, a purchase, a new account, a
+    higher paid limit, a dearer model, a bulk run on a paid API
+  - "security": login, sessions, access rules, rate limits, firewall, ports, networks,
+    tunnels, secrets, anything newly reachable from outside, also when it closes a gap
+  - "delete": something that cannot be restored: user data, backups, volumes, history (not
+    wrong rows that a job writes again or that are saved first)
+  - "live_data": existing live data corrected by hand, script or migration
+  - "legal": texts with legal meaning
+  - "publish": something leaves this server for others (not the release's own git push)
+  For "money", "costs", "security" and "delete": in doubt name it, these are the user's.
+  A price or product that is wrong in the app is none of these four. Wrong or missing data
+  that users see now is clearly needed work: put it first."""
 
 AUTO = """"auto": null, or — only when it is clearly
 needed: a real problem you verified again just now, one obvious way to solve
-it, nothing for the user to weigh — {"touches": every one the work touches out
-of "money" (real money), "live_data" (writes to live data outside its rollout),
-"delete", "legal" (texts with legal meaning), "credentials", "publish" ([] = you
-checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
+it, nothing for the user to weigh — {"touches": every one the work touches, see
+below ([] = you checked, none), "same_topic": ids of tasks under way on the same topic ([] = you
 checked, none), "question": true when the user must answer something first, else
 false, "later": true when it only makes sense after a date or event still to
 come (a next run, a release, a first use), else false; a date that only says
 since when prices are wrong is no reason to wait}. The app may then start
 it without the user's tap; its rollout stays theirs. New features, matters of
-taste, cost or priority: null. """ + TOUCHES_NOTE
+taste or priority: null. """ + TOUCHES_NOTE
 
 STILL_TRUE = """Only report what is still true NOW: the watchdog report and logs cover a past
 window — before you mention a finding, check the current logs / state and the
@@ -935,10 +944,8 @@ deploys, never print secrets).
 ## Output contract
 One "recommend" entry per card, the most useful first (starts are limited).
 Check against the current code, logs and data that the problem still exists.
-- Start it: "auto" = {{"touches": every one the work touches out of "money"
-  (real money), "live_data" (writes to live data outside its rollout),
-  "delete", "legal" (texts with legal meaning), "credentials", "publish" ([] =
-  you checked, none), "same_topic": ids of tasks under way on the same topic
+- Start it: "auto" = {{"touches": every one the work touches, see below
+  ([] = you checked, none), "same_topic": ids of tasks under way on the same topic
   ([] = you checked, none), "question": true when the user must answer
   something first, else false, "later": true when the work itself only makes
   sense after a date or event still to come, else false. A date that only says
