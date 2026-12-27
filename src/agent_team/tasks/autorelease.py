@@ -29,6 +29,9 @@ log = logging.getLogger("agent_team.autorelease")
 
 DAY_S = 24 * 3600.0
 QUIET_S = 120.0       # the task chat may still be writing its summary
+# Reasons that pass by themselves: the release still comes without the user.
+APPLYING = "„Übernehmen“ läuft gerade"
+WORKING = "im Task-Chat arbeitet gerade ein Agent"
 CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 
 _TEST = re.compile(r"(^|/)(tests?|__tests__|fixtures)/|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[a-z]+$", re.I)
@@ -130,7 +133,7 @@ def _branch_refusals(task_id: int) -> list[str]:
     if any(r.get("unsaved") for r in repos.values()):
         return ["nicht gespeicherte Änderungen im Arbeitsordner"]
     if (triggers.web_dir(projects.current()) / "worktrees" / f"{task_id}.apply").exists() or mirror.apply_step(task_id):
-        return ["„Übernehmen“ läuft gerade"]
+        return [APPLYING]
     changed = {n for n, r in repos.items() if r.get("ahead")}
     if not changed:
         return ["keine Änderung im Task-Branch"]
@@ -161,7 +164,7 @@ def _chat_refusals(task_id: int, since: Optional[float], now: float) -> list[str
     if chatlog.open_requests(channel):
         out.append("offene Frage im Task-Chat")
     if autoclose.working(events):
-        out.append("im Task-Chat arbeitet gerade ein Agent")
+        out.append(WORKING)
     if any(e.get("type") == "user" and (autoclose._when(e.get("ts")) or now) > since for e in events):
         out.append("du hast nach der letzten Stufe noch etwas geschrieben")
     return out
@@ -202,10 +205,26 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     return out
 
 
+def _day_full(rows: list[dict], now: float) -> bool:
+    return (sum(r.get("event") == "releasing" and now - float(r.get("ts") or 0) < DAY_S for r in rows)
+            >= projects.current().autopilot_max_per_day)
+
+
+def pending(task: dict, stages: list[dict], now: Optional[float] = None) -> bool:
+    """The autopilot will roll this out by itself: no card, no push for the
+    user. Asked anew each time, so a reason that turns up brings them back."""
+    try:
+        now = time.time() if now is None else now
+        return (_waiting(task, stages) is not None and load() and not _day_full(autoclose.audit(), now)
+                and not set(refusals(task, stages, now)) - {APPLYING, WORKING})
+    except Exception:  # noqa: BLE001 — in doubt the user is asked
+        log.exception("release of #%s: cannot tell who starts it", task.get("id"))
+        return False
+
+
 def _limit(rows: list[dict], now: float) -> str:
-    per_day = projects.current().autopilot_max_per_day
-    if sum(r.get("event") == "releasing" and now - float(r.get("ts") or 0) < DAY_S for r in rows) >= per_day:
-        return f"schon {per_day} Rollouts in 24 Stunden"
+    if _day_full(rows, now):
+        return f"schon {projects.current().autopilot_max_per_day} Rollouts in 24 Stunden"
     if (tid := tasks_db.release_open()) is not None:
         return f"der Rollout von #{tid} ist noch nicht fertig"
     ok, why = tasks_db.budget_gate()

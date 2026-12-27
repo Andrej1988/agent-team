@@ -273,6 +273,9 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
   Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Ein
   Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
+  Solange er den Rollout selbst startet, kommen dafür keine Karte des Leads, kein
+  Eintrag in der Inbox und kein Push (`autorelease.pending`); spricht später etwas
+  dagegen, erscheinen sie wieder.
   **Rückweg** (`worker/release_watch.py`): Der Worker merkt sich vorher das Image
   jedes laufenden Compose-Dienstes aus dem Projektordner und sieht danach selbst
   nach, mindestens eine Minute lang. Läuft ein Dienst nicht oder endet die Stufe

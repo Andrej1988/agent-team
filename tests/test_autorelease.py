@@ -238,3 +238,33 @@ def test_the_user_stops_it(on):
     autorelease.tick()
     autostart.users_no(db.get_task(tid))
     assert not autoclose.load_config()["release"]
+
+
+def asked(env, tid):  # noqa: F811
+    """(card of the lead, inbox, title in the task chat): who has to act."""
+    from agent_team import inbox
+    rows = env.client.get("/p/demo/api/tasks/closeout").json()
+    t, stages = db.get_task(tid), db.list_stages(tid)
+    old = {**mirror.snapshot(t, stages), "status": "running"}
+    (card,) = mirror.changes(t, stages, old)
+    return (tid in [r["id"] for r in rows], tid in [i["task_id"] for i in inbox.items_for(projects.current())],
+            card["title"].startswith("🔐 Freigabe nötig"))
+
+
+def test_nobody_is_asked_for_what_it_rolls_out_itself(on):
+    tid = ready()
+    assert asked(on, tid) == (False, False, False)
+    say(tid, (0.1, "busy", {"busy": True}))              # its summary is being written: passes by itself
+    assert asked(on, tid) == (False, False, False)
+    say(tid, (0.05, "busy", {"busy": False}), (0.04, "user", {"text": "Moment"}))
+    assert asked(on, tid) == (True, True, True)
+
+
+def test_asked_again_when_it_is_off_or_full(on):
+    tid = ready()
+    object.__setattr__(projects.current(), "autopilot_max_per_day", 0)
+    assert asked(on, tid) == (True, True, True)
+    object.__setattr__(projects.current(), "autopilot_max_per_day", 3)
+    assert asked(on, tid) == (False, False, False)
+    autoclose.set_release(False)
+    assert asked(on, tid) == (True, True, True)
