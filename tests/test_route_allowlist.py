@@ -178,7 +178,7 @@ OUTSIDE_THE_PROJECT_API = {
     ("POST", "/api/chat/{channel}/{action}"), ("POST", "/api/chat/{channel}/{kind}/{req_id}"),
     ("GET", "/api/chat-models"), ("GET", "/api/claude-auth"), ("POST", "/api/claude-auth/{action}"),
     ("GET", "/api/service-channels"), ("POST", "/api/service/{channel}/command"),
-    ("GET", "/api/deploy"), ("POST", "/api/deploy"),
+    ("GET", "/api/deploy"), ("POST", "/api/deploy"), ("POST", "/api/deploy/force"),
     ("GET", "/api/system/containers"), ("GET", "/api/system/logs/{name}"), ("GET", "/api/system/logs/{name}/stream"),
     ("GET", "/api/system/docker/containers"), ("GET", "/api/system/docker/disk"),
     ("GET", "/api/system/host"), ("GET", "/api/system/host/{kind}"),

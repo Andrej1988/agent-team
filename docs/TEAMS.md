@@ -400,9 +400,17 @@ eigener Suite-Läufe, die ein Neustart abgeschnitten hat (`task-…-suite-…` m
 dem `at.project` des Projekts und `at.suite`, das nur der Worker setzt). Beim
 Beenden beginnt kein wartender Lauf mehr. Solange `<control>/drain` liegt,
 schreibt der Worker `<control>/in-flight.json` (`at`, `work` = Stufen, Pläne und
-„Übernehmen“, `suites` = laufende und wartende Läufe); ein Deployer wartet, bis
-beides 0 ist. Ein trotzdem abgebrochenes „Übernehmen“ wird im Task-Chat gemeldet
-und nie von selbst wiederholt.
+„Übernehmen“, `suites` = laufende und wartende Läufe, `careful` = davon
+Freigabe-Stufen und „Übernehmen“, `tasks` = Paare aus Task und Rolle für die
+Anzeige); ein Deployer wartet, bis `work` und `suites` 0 sind, und bricht nie
+von selbst ab, was in `careful` steht. Ein trotzdem abgebrochenes „Übernehmen“
+wird im Task-Chat gemeldet und nie von selbst wiederholt.
+
+**Unterbrochene Stufen:** Wird der Lauf einer Stufe abgeschnitten, macht sie
+nach dem Neustart in derselben Claude-Sitzung weiter (`session_attempt` =
+`attempt`), höchstens zweimal je Versuch, danach mit einem neuen Agenten. Beide
+bekommen gesagt, dass sie erst nach laufenden Containern und schon wirksamen
+Befehlen sehen sollen. Die Endprüfung und Codex beginnen immer neu.
 
 **Verlauf:** `<control>/suites/history.jsonl` bekommt je Suite-Lauf eine Zeile
 (Anlass, Task, Repo, Commit, Art, Dauer, Wartezeiten, Zahlen, rote Tests; keine

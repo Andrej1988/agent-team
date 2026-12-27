@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS task_stages (
     tokens INTEGER,
     wait_until TEXT,
     wait_count INTEGER NOT NULL DEFAULT 0,
+    session_attempt INTEGER,
+    session_cuts INTEGER NOT NULL DEFAULT 0,
     ask_json TEXT,
     error TEXT,
     created_at TEXT NOT NULL,
@@ -256,6 +258,12 @@ def _ensure_db() -> Path:
             # awaiting_input); wait_count = waits in a row without the user.
             cx.execute("ALTER TABLE task_stages ADD COLUMN wait_until TEXT")
             cx.execute("ALTER TABLE task_stages ADD COLUMN wait_count INTEGER NOT NULL DEFAULT 0")
+        if "session_attempt" not in {r[1] for r in cx.execute("PRAGMA table_info(task_stages)")}:
+            # session_attempt = the attempt session_id belongs to (a retry keeps
+            # the old id); session_cuts = how often that attempt began again
+            # because its run was cut off (worker restart).
+            cx.execute("ALTER TABLE task_stages ADD COLUMN session_attempt INTEGER")
+            cx.execute("ALTER TABLE task_stages ADD COLUMN session_cuts INTEGER NOT NULL DEFAULT 0")
         if scols and "ask_json" not in scols:
             # What explains the question of an awaiting stage (_ask_json).
             cx.execute("ALTER TABLE task_stages ADD COLUMN ask_json TEXT")
@@ -1928,10 +1936,13 @@ def plan_fail(task_id: int, error: str) -> Optional[dict]:
 def set_stage_session(
     task_id: int, seq: int, attempt: int, session_id: Optional[str], backend: Optional[str],
 ) -> bool:
+    """Called once per agent run: a second time within one attempt means the
+    first run was cut off."""
     now = _now()
     with _connect() as cx:
         cur = cx.execute(
             "UPDATE task_stages SET session_id=?, session_backend=COALESCE(?, session_backend), "
+            "session_cuts=CASE WHEN session_attempt=attempt THEN session_cuts+1 ELSE 0 END, session_attempt=attempt, "
             "updated_at=? WHERE task_id=? AND seq=? AND attempt=?",
             (session_id, (backend or None), now, task_id, seq, attempt),
         )

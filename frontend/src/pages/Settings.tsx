@@ -104,14 +104,21 @@ function DeploySection() {
     } catch (e) { setErr(String(e)) }
   }
   const job = st.job
+  const force = async () => {
+    if (!job || !window.confirm('Trotzdem neu starten? Laufende Stufen werden unterbrochen. Ein Rollout oder „Übernehmen“ kann dabei halb fertig stehen bleiben.')) return
+    setErr(null)
+    try { await api.deploy.force(job.id); await load() } catch (e) { setErr(String(e)) }
+  }
+  const services = Object.entries(job?.services ?? {})
   const when = (t?: number) => (t ? new Date(t * 1000).toLocaleString('de-DE') : '')
   return (
     <section className="rounded-lg border border-slate-700 bg-slate-800/60 p-4">
       <h2 className="font-semibold text-slate-100">Agenten-Team deployen</h2>
       <p className="mt-1 text-sm text-slate-400">
         Baut den angezeigten Commit und startet {(st.services ?? []).join(', ') || 'die Dienste'} neu.
-        Normal wartet der Deploy, bis laufende Task-Stufen fertig sind (es starten keine neuen, höchstens 90 min)
-        und gibt laufenden Chat-Antworten bis zu 10 min. „Sofort“ startet gleich neu und bricht alles Laufende ab.
+        Erst Web und Chat, sobald keine Chat-Antwort läuft. Dann jedes Projekt für sich, sobald dort Ruhe ist; solange
+        startet dort keine neue Stufe. Nach höchstens 90 min geht es trotzdem weiter, unterbrochene Stufen machen danach
+        weiter. Rollouts und „Übernehmen“ bricht der Deploy nie von selbst ab. „Sofort“ bricht alles Laufende ab.
       </p>
       {st.error && <div className="mt-2 text-xs text-rose-300">Deployer: {st.error}</div>}
       {!p ? <div className="mt-2 text-sm text-amber-300">Noch kein Status vom Deployer.</div> : (
@@ -162,6 +169,23 @@ function DeploySection() {
             {job.state === 'running' ? '⏳ Deploy läuft' : job.state === 'done' ? '✓ Zuletzt deployt' : '✗ Deploy fehlgeschlagen'}
             {' '}<code>{job.commit?.slice(0, 10)}</code> · {when(job.finished ?? job.started)} · {job.by}
           </div>
+          {services.length > 0 && job.state !== 'done' && (
+            <ul className="mt-1 space-y-0.5 text-xs text-slate-300">
+              {services.map(([name, s]) => (
+                <li key={name}>
+                  {s.state === 'new' ? '✓' : s.state === 'starting' ? '⏳' : '·'} {name.replace(/^agent-team-/, '')}:{' '}
+                  {s.state === 'new' ? 'neu' : s.state === 'starting' ? 'startet neu' : s.state === 'old' ? 'noch alter Stand'
+                    : `wartet${s.on?.length ? ` auf ${s.on.join(', ')}` : ''}${s.careful ? ' (wird nicht von selbst abgebrochen)'
+                      : s.latest ? `, spätestens ${new Date(s.latest * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}` : ''}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          {job.state === 'running' && services.some(([, s]) => s.state === 'waiting') && (
+            <button onClick={force} className="mr-3 mt-1 rounded border border-rose-600 px-2 py-1 text-xs text-rose-200 hover:bg-rose-900/40">
+              Trotzdem neu starten
+            </button>
+          )}
           <button onClick={() => setShowLog(!showLog)} className="text-xs text-slate-400 underline">{showLog ? 'Log ausblenden' : 'Log anzeigen'}</button>
           {showLog && <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-900/60 p-2 text-xs text-slate-400">{(job.log ?? []).slice(-80).join('\n')}</pre>}
         </div>

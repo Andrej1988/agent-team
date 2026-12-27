@@ -53,13 +53,16 @@ HEADLESS_DISALLOWED_TOOLS: tuple[str, ...] = ("Monitor", "ScheduleWakeup", "Cron
 NO_BACKGROUND_REASON = (
     "No background jobs here: this run is headless and nothing wakes you up after your turn. "
     "Run it in the foreground (Bash timeout up to 600000 ms; repeat the wait if it takes longer), "
-    "or start it detached with docker and wait for it in the foreground (`docker wait`, or a loop with a timeout)."
+    "or start it detached with docker and wait for it in the foreground (`docker wait`, or a loop with a timeout). "
+    "Expected to run longer than about 20 more minutes: do not sit it out, end the stage with verdict `wait` (see "
+    "\"Waiting for a time window or a long job\")."
 )
 WAIT_NUDGE = (
     "[Automatic message from the worker] Your turn ended without the `{marker}` block, so this stage "
     "cannot finish. Nothing wakes you up after your turn: background jobs, Monitor and \"I'll report back\" "
     "do not work here. If you are waiting for something, wait for it now in the foreground (Bash with a "
-    "timeout up to 600000 ms, repeated if needed), finish the work, and end with the `{marker}` block."
+    "timeout up to 600000 ms, repeated if needed), finish the work, and end with the `{marker}` block. For a detached "
+    "container that still needs more than about 20 minutes, end with the `{marker}` block and verdict `wait` instead."
 )
 
 # Autopilot level that also chains implement stages on live-bot repos
@@ -96,7 +99,8 @@ real bots. Edit files in the working tree only:
 - Do not touch existing containers: no `docker compose up/down/stop/restart`,
   no `docker restart/stop/kill/rm/update`, no `docker exec` that changes
   state (only read-only commands and test runs inside them).
-- New throwaway containers for tests are fine: `docker run --rm` with a
+- New throwaway containers for tests are fine: `docker run --rm` (a long job
+  you wait for with verdict `wait`: `-d` without `--rm`) with a
   unique `--name task-<id>-...`, no `--restart`, no broker keys / `.env`
   of a live or paper bot, and never a name of an existing service.
 - Give every container a memory limit: `--memory 2g` for tests, scripts and
@@ -123,7 +127,7 @@ real bots. Edit files in the working tree only:
   need no test."""
 
 
-WAIT_RULES = """### Waiting for a time window
+WAIT_RULES = """### Waiting for a time window or a long job
 If the only thing in the way is the clock (a rule allows the rest only later,
 e.g. a restart after closing time), do not ask the user. Finish what can be
 done now, then end with `"verdict": "wait"` and one extra key
@@ -132,7 +136,22 @@ start of the next allowed window); say in `summary`, in plain German for
 somebody who has not followed the task, what is done, what you are waiting for
 (with progress and expected end if you know them) and what follows. After
 several waits in a row the user is asked with this text. This stage then resumes by itself at that time. Use `needs_input`
-only for a real decision."""
+only for a real decision.
+
+The same goes for a job that runs in its own container and needs more than
+about 20 more minutes (a backtest, a training, a big data load). This replaces
+any other instruction to block on `docker wait` until such a job ends: a stage
+that only sits and waits holds a place and stops updates of this system.
+- Start it with `docker run -d --name task-<id>-<what>`, without `--rm` (its
+  logs would be gone), results and logs in a mounted folder that git ignores.
+- Several jobs in a row: one container that runs them all. A script, loop or
+  `nohup` job in your own container dies when your stage ends or restarts.
+- Check once that it runs and gets ahead, estimate its end from the progress,
+  then end with verdict `wait`, `wait_until` = that end plus a little reserve,
+  and name the container in `summary`. When you are back, look at
+  `docker ps -a` and the logs first; still running: wait again.
+- Shorter waits stay in the foreground. Never wait this way in the middle of a
+  deploy or while something live is only half done."""
 
 
 QUESTION_RULES = """### Asking the user (`needs_input`)
@@ -567,6 +586,33 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         "Do the work for this stage now. Then end your turn with "
         f"`{STAGE_RESULT_MARKER}` followed by the JSON block from the output contract.",
     ]
+    return "\n".join(lines)
+
+
+def build_cut_prompt(tid: int, stage: dict, answer: str, *, release: bool, fresh: bool) -> str:
+    """The stage's last run was cut off, usually by a worker restart.
+    ``fresh``: a new agent takes over; otherwise the same session goes on."""
+    lines = [
+        "### The previous run of this stage was interrupted" if fresh else "[Automatic message from the worker]",
+        "Your previous run of this stage was interrupted before its result arrived, usually because the worker was "
+        "restarted. " + ("You are a new agent without its memory: its unfinished work may be in the working tree "
+                         "(`git status`, `git diff`)." if fresh else
+                         "Continue where you were; the last command may have been cut off, its outcome is unknown."),
+        f"- Containers it started may still run or have ended: look at `docker ps -a --filter name=task-{tid}-`, their "
+        "logs and results before you start anything. Never start the same job a second time.",
+        "- Scripts, loops and `nohup` jobs inside this container are gone, and so are files under `/tmp`.",
+        "- Before you repeat anything with a lasting effect (database write, deploy, restart, commit), check whether "
+        "it already took effect.",
+    ]
+    if release:
+        lines.append("- The worker has just checked again that the task's branch is in the live checkout. Compare every "
+                     "service with the target state before you deploy or restart it.")
+    if (answer or "").strip():
+        lines += ["", "This was the last message to you. You may already have acted on it:", "",
+                  build_resume_prompt(stage, answer, fresh=False)]
+    else:
+        lines += ["", "If you were already finished, give the complete result again. End your turn with a complete "
+                      f"`{STAGE_RESULT_MARKER}` block."]
     return "\n".join(lines)
 
 

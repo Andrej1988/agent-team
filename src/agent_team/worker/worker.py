@@ -575,6 +575,10 @@ def headless_hooks() -> dict:
                                        timeout=mcp_guard.HOOK_TIMEOUT_S, on_failure="block")]}
 
 
+class DeadResume(Exception):
+    """The stored agent session could not be continued; nothing was said yet."""
+
+
 async def _run_agent_session(
     task: dict,
     *,
@@ -590,6 +594,7 @@ async def _run_agent_session(
     backend: str | None = None,
     on_session: "callable[[str, str], object] | None" = None,
     require_marker: str | None = None,
+    raise_dead_resume: bool = False,
 ) -> tuple[str | None, str]:
     """Drive one Claude session for a task, streaming events as <kind>.jsonl
     and posting the extracted final section to the monitoring backend on
@@ -601,7 +606,10 @@ async def _run_agent_session(
 
     `on_session(session_id, backend)` is called once the agent minted its
     session id (pipeline stages persist it per stage so a needs_input
-    answer can resume); refine keeps its task-level persistence."""
+    answer can resume); refine keeps its task-level persistence.
+
+    `raise_dead_resume`: a resumed session that breaks before the agent said
+    anything raises DeadResume instead of failing the task."""
     # Backend comes from the caller, which resolved it from the task's own
     # model override (_backend_for). Falls back to the env default only when
     # the caller didn't resolve one.
@@ -620,6 +628,7 @@ async def _run_agent_session(
     # Terminal state reported by the SDK's ResultMessage. Far more reliable
     # than sniffing assistant text, which is why it is checked first below.
     result_meta: dict[str, object] = {}
+    saved_sid, spoke = None, False
     client = ClaudeSDKClient(options=options)
     try:
         await client.connect()
@@ -653,13 +662,15 @@ async def _run_agent_session(
                             task["session_backend"] = "claude"
                         except Exception:
                             log.exception("[task %s] failed to persist session_id", tid)
-                    elif on_session is not None and sid:
+                    elif on_session is not None and sid and sid != saved_sid:   # every query says init again
+                        saved_sid = sid
                         try:
                             await asyncio.to_thread(on_session, sid, "claude")
                         except Exception:
                             log.exception("[task %s] %s: failed to persist session_id", tid, kind)
                     await _safe_append(tid, kind, _event("init", model=model, session_id=sid))
                 elif isinstance(msg, AssistantMessage):
+                    spoke = True
                     for blk in msg.content:
                         if isinstance(blk, TextBlock):
                             text = blk.text.rstrip()
@@ -724,6 +735,8 @@ async def _run_agent_session(
                 log.info("[task %s] %s ended without %r — nudging once", tid, kind, require_marker)
                 await _safe_append(tid, kind, _event("user_reply", text=pending))
     except Exception as e:
+        if raise_dead_resume and not spoke and not _is_limit_error(e) and not claude_login.is_auth_error(str(e)):
+            raise DeadResume(str(e)) from e
         if _is_limit_error(e):
             log.warning("[task %s] %s hit Anthropic usage limit: %s", tid, kind, e)
             await _safe_append(
@@ -813,6 +826,9 @@ async def _run_agent_session(
             except Exception:
                 pass
         return None, full
+
+    if result_is_error and raise_dead_resume and not spoke and api_status is None:
+        raise DeadResume(subtype or "error")
 
     if result_is_error:
         # Errored run that isn't a usage cap (max turns, execution error).
@@ -1224,6 +1240,10 @@ async def plan_one(task: dict) -> None:
     )
 
 
+# A session that breaks the worker each time must not come back forever.
+MAX_CUT_RESUMES = 2
+
+
 async def stage_one(task: dict, stage: dict) -> None:
     tid = task["id"]
     seq = int(stage["seq"])
@@ -1279,12 +1299,31 @@ async def stage_one(task: dict, stage: dict) -> None:
     # everything else (Codex, cross-backend switch) starts fresh with the
     # previous output + questions + answer in the prompt.
     can_resume = bool(answer) and bool(sid) and backend == "claude" and session_backend != "codex"
-    if can_resume:
+    # A session of this very attempt: its run was cut off (worker restart, or
+    # its end never reached the web app). Go on in it, without a new answer.
+    cut = bool(sid) and stage.get("session_attempt") == attempt
+    release = role.id in CONFIRM_ROLES
+    if cut:
+        can_resume = (backend == "claude" and session_backend != "codex"
+                      and int(stage.get("session_cuts") or 0) < MAX_CUT_RESUMES
+                      # The final review first takes in the live branch again: what it read before is no longer it.
+                      and (role.id != FINAL_ROLE or bool(answer)))
+
+    def _fresh_prompt() -> str:
+        p = pipeline.build_stage_prompt(task, stage, stages, role, CONFIRM_ROLES, HANDS_OFF_ALLOW)
+        if answer:
+            p += pipeline.build_resume_prompt(stage, answer, fresh=True)
+        if cut:
+            p += "\n\n" + pipeline.build_cut_prompt(tid, stage, "", release=release, fresh=True)
+        return p
+
+    if can_resume and cut:
+        prompt = pipeline.build_cut_prompt(tid, stage, answer, release=release, fresh=False)
+    elif can_resume:
         prompt = pipeline.build_resume_prompt(stage, answer, fresh=False)
     else:
-        prompt = pipeline.build_stage_prompt(task, stage, stages, role, CONFIRM_ROLES, HANDS_OFF_ALLOW)
-        if answer:
-            prompt += pipeline.build_resume_prompt(stage, answer, fresh=True)
+        prompt = _fresh_prompt()
+    own_len = len(prompt)     # what is added below goes with a fresh start, too
 
     # Task worktree: implement/advise stages work in it; a confirm stage
     # (release) first brings the branch into the live checkout and deploys
@@ -1413,13 +1452,14 @@ async def stage_one(task: dict, stage: dict) -> None:
         "[task %s] %s %s %s model=%s backend=%s resume=%s",
         tid, kind, role.id, role.kind, model or "<cli default>", backend, can_resume,
     )
-    if answer:
+    if cut:
+        await _safe_append(tid, kind, _event("text", text=(
+            "↻ Der letzte Lauf wurde unterbrochen (Neustart) — es geht in derselben Sitzung weiter." if can_resume
+            else "↻ Der letzte Lauf wurde unterbrochen (Neustart) — die Stufe beginnt mit einem neuen Agenten.")))
+    elif answer:
         await _safe_append(tid, kind, _event("user_reply", text=answer))
-    await _run_agent_session(
-        task,
+    run = dict(
         kind=kind,
-        prompt=prompt,
-        options=opts,
         extract=lambda full: pipeline.extract_last_section(full, pipeline.STAGE_RESULT_MARKER),
         require_marker=pipeline.STAGE_RESULT_MARKER,
         complete_fn=_complete,
@@ -1430,7 +1470,18 @@ async def stage_one(task: dict, stage: dict) -> None:
         backend=backend,
         on_session=_on_session,
     )
-    if isolated and role.kind == pipeline.KIND_IMPLEMENT:
+    try:
+        section, _ = await _run_agent_session(task, prompt=prompt, options=opts, raise_dead_resume=can_resume, **run)
+    except DeadResume as e:
+        log.warning("[task %s] %s: session %s cannot be continued (%s) — starting a new one", tid, kind, sid, e)
+        await _safe_append(tid, kind, _event("text", text="↻ Die alte Sitzung ließ sich nicht fortsetzen — die "
+                                                          "Stufe beginnt mit einem neuen Agenten."))
+        opt_kwargs.pop("resume")
+        section, _ = await _run_agent_session(task, prompt=_fresh_prompt() + prompt[own_len:],
+                                              options=ClaudeAgentOptions(**opt_kwargs), **run)
+    # A stage that only waits may have a job still writing in the worktree:
+    # its files are committed when the stage has really ended.
+    if isolated and role.kind == pipeline.KIND_IMPLEMENT and not _waits(section):
         goal = (stage.get("goal") or "").strip()[:1500]
         try:
             repos = await asyncio.to_thread(
@@ -1445,6 +1496,10 @@ async def stage_one(task: dict, stage: dict) -> None:
                     + ". Keine Stufe kann das committen — bitte von Hand prüfen und committen.")))
         except Exception:  # noqa: BLE001 — never lose the stage result over this
             log.exception("[task %s] %s: commit on the task branch failed", tid, kind)
+
+
+def _waits(section: str | None) -> bool:
+    return bool(section) and stage_result.parse_stage_result(section).verdict == "wait"
 
 
 CONFLICT_PROMPT = """Task #{tid}: merge conflict with the live branch — not a new stage, a repair step.
@@ -2171,6 +2226,7 @@ _execute_slots: list[tuple[int, frozenset[str] | None]] = []
 _in_flight_plans: set[int] = set()
 _in_flight_advise: set[tuple[int, int]] = set()   # (task_id, seq)
 _in_flight_stage_tasks: set[int] = set()
+_in_flight_roles: dict[int, str] = {}   # task_id -> role, for the deployer's report
 # Release stages (confirm roles) bring the task's repos into the live
 # checkout and deploy. Two releases may run at once only when both name their
 # repos and the sets are disjoint (only those repos are task worktrees; the
@@ -2310,6 +2366,7 @@ def _claim_stage_slot(task: dict, stage: dict, isolated: bool = False):
     repos: frozenset[str] | None = frozenset() if isolated else (frozenset(task.get("repos") or []) or None)
     slot = (tid, repos)
     _in_flight_stage_tasks.add(tid)
+    _in_flight_roles[tid] = str(stage.get("role") or "")
     if implement:
         _execute_slots.append(slot)
     else:
@@ -2322,6 +2379,7 @@ def _claim_stage_slot(task: dict, stage: dict, isolated: bool = False):
 def _release_stage_slot(task: dict, stage: dict, slot, implement: bool) -> None:
     tid, seq = task["id"], int(stage["seq"])
     _in_flight_stage_tasks.discard(tid)
+    _in_flight_roles.pop(tid, None)
     if implement:
         try:
             _execute_slots.remove(slot)
@@ -2514,12 +2572,17 @@ def _in_flight_file() -> Path:
 def _write_in_flight() -> None:
     """For the deployer while a deploy waits: what this worker still has to
     finish. Containers alone do not show it: between two queued suites none
-    runs. Written only while draining, so the file also says "drain seen"."""
+    runs. Written only while draining, so the file also says "drain seen".
+    ``careful``: release stages and "Übernehmen", which a deploy never cuts off
+    by itself; ``tasks``: what to name in the wait message."""
     work = (len(_in_flight_stage_tasks) + len(_in_flight_plans) + len(_in_flight_refines) + len(_in_flight_advise)
             + len(_applying))
     try:
         tmp = _in_flight_file().with_suffix(".tmp")
-        tmp.write_text(json.dumps({"at": time.time(), "work": work, "suites": suites.active()}))
+        tmp.write_text(json.dumps({"at": time.time(), "work": work, "suites": suites.active(),
+                                   "careful": len(_release_slots) + len(_applying),
+                                   "tasks": [*([t, r] for t, r in sorted(_in_flight_roles.items())),
+                                             *([t, "Übernehmen"] for t in sorted(_applying))][:20]}))
         tmp.replace(_in_flight_file())
     except OSError as e:
         log.warning("in-flight file: %s", e)

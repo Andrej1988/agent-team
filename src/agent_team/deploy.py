@@ -7,6 +7,8 @@ queue directory that only this web app mounts:
 
 * ``status.json`` (written by the deployer): deployed commit, the branch head,
   commits in between, the last job with its log.
+* ``force.json`` (written here on a click): ``{id, by, ts}`` — the running job
+  ``id`` stops waiting and restarts what is left, whatever still runs there.
 * ``request.json`` (written here on a click): ``{id, by, commit, ts, wait}`` —
   the deployer builds exactly that commit, the one the user saw; ``wait``
   (default) lets running stages finish first, ``false`` restarts at once.
@@ -104,6 +106,25 @@ async def deploy_request(request: Request) -> dict:
     tmp.write_text(json.dumps(req), encoding="utf-8")
     os.replace(tmp, DEPLOY_DIR / "request.json")
     return {"queued": req}
+
+
+@router.post("/api/deploy/force")
+async def deploy_force(request: Request) -> dict:
+    """Stop waiting for running work. The user's click only: it is the one way
+    a release stage or an "Übernehmen" gets cut off."""
+    if DEPLOY_DIR is None:
+        raise HTTPException(404, "deploy not configured")
+    user = getattr(request.state, "user", None)
+    if not user or user in NOT_A_USER:
+        raise HTTPException(403, "only the user can deploy")
+    body = await request.json()
+    job = _read("status.json").get("job") or {}
+    if job.get("state") != "running" or not job.get("id") or body.get("id") != job["id"]:
+        raise HTTPException(409, "Dieser Deploy läuft nicht mehr — Seite neu laden")
+    tmp = DEPLOY_DIR / "force.json.tmp"
+    tmp.write_text(json.dumps({"id": job["id"], "by": user, "ts": time.time()}), encoding="utf-8")
+    os.replace(tmp, DEPLOY_DIR / "force.json")
+    return {"forced": job["id"]}
 
 
 

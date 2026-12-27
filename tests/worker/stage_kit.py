@@ -33,6 +33,7 @@ class Kit:
         self.task = {"id": 7, "title": "Aufgabe", "details": "", "repos": ["app", "lib"], "status": "running"}
         self.stages: list[dict] = []
         self.runs, self.done, self.failed, self.notes, self.events = [], [], [], [], []
+        self.resumed, self.dead = [], False
         self.agent = lambda cwd: None
         self.result = section()
         for k, v in dict(WS=self.ws, CWD=str(self.live), FINAL_ROLE="reviewer", CODE_ONLY_ROLES=set(),
@@ -69,6 +70,10 @@ class Kit:
 
     async def _session(self, task, *, prompt, options, complete_fn, fail_fn, **kw):
         self.runs.append(prompt)
+        self.resumed.append(options.resume)
+        if self.dead and options.resume:
+            assert kw["raise_dead_resume"]
+            raise worker.DeadResume("no conversation found")
         self.agent(options.cwd)
         try:
             complete_fn(task["id"], self.result)

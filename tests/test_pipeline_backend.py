@@ -799,6 +799,17 @@ def test_set_stage_session_is_attempt_scoped(db):
     assert db.set_stage_session(t["id"], 1, 2, "sess-x", "codex") is False
     st = _stages(db, t["id"])[1]
     assert st["session_id"] == "sess-1" and st["session_backend"] == "claude"
+    # a second start within one attempt: the first run was cut off
+    assert (st["session_attempt"], st["session_cuts"]) == (1, 0)
+    db.set_stage_session(t["id"], 1, 1, "sess-1", "claude")
+    assert _stages(db, t["id"])[1]["session_cuts"] == 1
+    db.fail_stage(t["id"], 1, 1, "x")
+    db.retry_stage(t["id"], 1)
+    st = _stages(db, t["id"])[1]
+    assert (st["attempt"], st["session_attempt"], st["session_id"]) == (2, 1, "sess-1")   # the old one is known as old
+    db.set_stage_session(t["id"], 1, 2, "sess-2", "claude")
+    st = _stages(db, t["id"])[1]
+    assert (st["session_attempt"], st["session_cuts"]) == (2, 0)
 
 
 # ---------------------------------------------------------------------------

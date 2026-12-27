@@ -289,7 +289,9 @@ Pro Task gibt es zwei Stufen:
 
 **Warten auf ein Zeitfenster:** Darf eine Stufe den Rest erst später machen
 (z. B. Neustart erst nach Geschäftsschluss), endet sie mit dem Verdikt `wait`
-und `wait_until` (Europe/Berlin, höchstens 7 Tage voraus). Der Task steht dann
+und `wait_until` (Europe/Berlin, höchstens 7 Tage voraus). Dasselbe gilt für
+lange Läufe in einem eigenen Container (Backtest, Training): Die Stufe wartet
+nicht im Vordergrund, sondern parkt bis zum erwarteten Ende. Der Task steht dann
 auf „Pausiert: Wartet bis …“, und genau diese Stufe macht zur Uhrzeit von
 selbst weiter, auch eine schon freigegebene Deploy-Stufe. Früher weitermachen,
 überspringen oder stoppen geht jederzeit.

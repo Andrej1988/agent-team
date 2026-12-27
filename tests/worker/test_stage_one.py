@@ -305,3 +305,83 @@ def test_a_result_survives_a_web_app_restart(kit, monkeypatch):
         post(kit, monkeypatch, Err("409 stale", 409))
     with pytest.raises(Err):
         post(kit, monkeypatch, Err("a"), Err("b"), Err("c"))
+
+
+# ---- cut off by a restart -------------------------------------------------------
+
+def cut(kit, *roles, running=1, **over):
+    stage = kit.plan(*roles, running=running)
+    stage.update(session_id="s1", session_backend="claude", session_attempt=1, session_cuts=0, **over)
+    return stage
+
+
+def test_a_cut_off_stage_goes_on_in_its_session(kit):
+    run(kit, cut(kit, IMPL))
+    assert kit.resumed == ["s1"]
+    assert "was interrupted" in kit.runs[0] and "--filter name=task-7-" in kit.runs[0] and "/tmp" in kit.runs[0]
+    assert "has just checked again" not in kit.runs[0] and any("derselben Sitzung" in e for e in kit.events)
+
+
+def test_the_last_answer_is_quoted_not_given_again(kit):
+    run(kit, cut(kit, IMPL, pending_answer="Ja, Variante B"))
+    assert kit.resumed == ["s1"] and "You may already have acted on it" in kit.runs[0] and "Variante B" in kit.runs[0]
+
+
+@pytest.mark.parametrize("over", [dict(session_attempt=0), dict(session_attempt=None)])
+def test_a_retry_does_not_go_on_in_the_old_session(kit, over):
+    stage = cut(kit, IMPL)
+    stage.update(over)
+    run(kit, stage)
+    assert kit.resumed == [None] and "interrupted" not in kit.runs[0]
+
+
+@pytest.mark.parametrize("case", ["cap", "codex", "final review"])
+def test_new_agent_with_the_warning(kit, case):
+    stage = cut(kit, IMPL, REVIEW, running=2) if case == "final review" else cut(kit, IMPL)
+    stage.update({"cap": {"session_cuts": worker.MAX_CUT_RESUMES}, "codex": {"session_backend": "codex"}}.get(case, {}))
+    run(kit, stage)
+    assert kit.resumed == [None] and "You are a new agent without its memory" in kit.runs[0]
+
+
+def test_an_answer_goes_on_as_before(kit):
+    stage = cut(kit, IMPL, pending_answer="Ja")
+    stage.update(attempt=2)                      # the answer started the next attempt
+    run(kit, stage)
+    assert kit.resumed == ["s1"] and "interrupted" not in kit.runs[0]
+
+
+@pytest.mark.parametrize("answer", ["", "Variante B"])
+def test_a_dead_session_starts_a_new_agent_once(kit, answer):
+    kit.dead = True
+    run(kit, cut(kit, IMPL, pending_answer=answer))
+    assert kit.resumed == ["s1", None] and len(kit.done) == 1 and not kit.failed
+    assert "You are a new agent" in kit.runs[1] and answer in kit.runs[1]
+    assert kit.runs[1].count("Test") >= kit.runs[0].count("Test")    # the additions came along
+
+
+def test_a_waiting_stage_commits_nothing_yet(kit, monkeypatch):
+    made = []
+    monkeypatch.setattr(workspace, "commit", lambda *a: made.append(a) or [])
+    kit.agent, kit.result = edits(), section("wait", wait_until="2099-01-01T10:00")
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert not made
+    kit.result = section()
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert made
+
+
+def test_the_report_names_what_must_not_be_cut_off(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(worker.monitor_control, "CONTROL_DIR", tmp_path)
+    slots = [worker._claim_stage_slot({"id": i, "repos": ["app"]}, {"seq": 1, "role": r, "kind": "implement"})
+             for i, r in ((7, IMPL), (8, RELEASE))]
+    try:
+        worker._write_in_flight()
+        d = json.loads((tmp_path / "in-flight.json").read_text())
+        assert (d["work"], d["careful"], d["tasks"]) == (2, 1, [[7, IMPL], [8, RELEASE]])
+    finally:
+        for i, r, s in ((7, IMPL, slots[0]), (8, RELEASE, slots[1])):
+            worker._release_stage_slot({"id": i}, {"seq": 1, "role": r}, *s)
+    worker._write_in_flight()
+    d = json.loads((tmp_path / "in-flight.json").read_text())
+    assert (d["work"], d["careful"], d["tasks"]) == (0, 0, [])

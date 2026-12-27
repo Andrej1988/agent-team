@@ -56,8 +56,8 @@ class _Client:
                                 num_turns=0 if text is None else 1, session_id="s")
 
 
-def _run(monkeypatch, answers):
-    client = _Client(answers)
+def _run(monkeypatch, answers, client=None, **more):
+    client = client or _Client(answers)
     monkeypatch.setattr(worker, "ClaudeSDKClient", lambda options: client)
 
     async def _noop(*_a, **_k):
@@ -70,7 +70,7 @@ def _run(monkeypatch, answers):
         extract=lambda full: pipeline.extract_last_section(full, pipeline.STAGE_RESULT_MARKER),
         require_marker=pipeline.STAGE_RESULT_MARKER,
         complete_fn=lambda tid, text: done.append(text), fail_fn=lambda *a: failed.append(a),
-        no_output_msg="none", complete_label="complete", complete_field="result_chars", backend="claude"))
+        no_output_msg="none", complete_label="complete", complete_field="result_chars", backend="claude", **more))
     return client, done, failed
 
 
@@ -100,3 +100,39 @@ def test_empty_resumed_turn_resends_the_same_message_once(monkeypatch):
     client, done, _ = _run(monkeypatch, [None, None, RESULT])
     assert client.queries[:2] == ["p", "p"] and "Automatic message from the worker" in client.queries[2]
     assert done
+
+
+class _Broken(_Client):
+    """Breaks after ``said`` answers: as an exception or as an error result."""
+
+    def __init__(self, said, how):
+        super().__init__([])
+        self.said, self.how = said, how
+
+    async def receive_response(self):
+        for text in self.said:
+            yield sdk.AssistantMessage(content=[sdk.TextBlock(text=text)], model="m")
+        if self.how == "raise":
+            raise RuntimeError("No conversation found with session ID")
+        yield sdk.ResultMessage(subtype="error_during_execution", duration_ms=1, duration_api_ms=1, is_error=True,
+                                num_turns=0, session_id="s")
+
+
+@pytest.mark.parametrize("how", ["raise", "result"])
+def test_a_dead_session_is_told_apart_from_a_failed_run(monkeypatch, how):
+    with pytest.raises(worker.DeadResume):
+        _run(monkeypatch, [], _Broken([], how), raise_dead_resume=True)
+    for said, more in ((["schon etwas gesagt"], {"raise_dead_resume": True}), ([], {})):
+        _, done, failed = _run(monkeypatch, [], _Broken(said, how), **more)
+        assert failed and not done
+
+
+def test_the_session_is_reported_once_per_run(monkeypatch):
+    class Inits(_Client):
+        async def receive_response(self):
+            yield sdk.SystemMessage(subtype="init", data={"session_id": "s1"})
+            async for m in super().receive_response():
+                yield m
+    seen = []
+    _run(monkeypatch, [], Inits(["ich melde mich", RESULT]), on_session=lambda *a: seen.append(a))
+    assert seen == [("s1", "claude")]

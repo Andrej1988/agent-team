@@ -11,11 +11,13 @@ process and sets each bot's project URL around its calls.
 from __future__ import annotations
 
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from contextvars import ContextVar
+from http.client import HTTPException
 from json import dumps, loads
 from typing import Any, Iterator, Optional
 
@@ -69,6 +71,30 @@ def _request(method: str, path: str, payload: Optional[dict] = None) -> Any:
         raise TasksApiError(f"connection failed: {e.reason}") from e
 
 
+# A deploy restarts the web app while the workers go on: what they report must
+# not get lost in that gap.
+RETRY_S: tuple[float, ...] = (5, 15, 40, 90, 150)
+SHORT_RETRY_S: tuple[float, ...] = (2, 5, 15)   # where somebody waits for the answer
+
+
+def _patient(method: str, path: str, payload: Optional[dict] = None,
+             waits: Optional[tuple[float, ...]] = None) -> Any:
+    """``_request``, repeated while the web app is away. When an earlier try
+    got no answer, "no longer in that state" (409) means it arrived: None."""
+    unclear = False
+    for wait in (*(RETRY_S if waits is None else waits), None):
+        try:
+            return _request(method, path, payload)
+        except (TasksApiError, OSError, HTTPException) as e:
+            status = getattr(e, "status", None)
+            if status == 409 and unclear:
+                return None
+            if wait is None or (status is not None and status < 500):
+                raise
+            unclear = True
+            time.sleep(wait)
+
+
 def list_tasks(status: Optional[str] = None) -> list[dict]:
     qs = f"?status={urllib.parse.quote(status)}" if status else ""
     return _request("GET", f"/api/tasks{qs}") or []
@@ -115,13 +141,13 @@ def append_event(task_id: int, kind: str, event: dict) -> None:
 
 
 def refine_complete(task_id: int, refined_spec: str) -> dict:
-    return _request(
+    return _patient(
         "POST", f"/api/tasks/{task_id}/refine/complete", {"refined_spec": refined_spec}
     )
 
 
 def refine_fail(task_id: int, error: str) -> dict:
-    return _request("POST", f"/api/tasks/{task_id}/refine/fail", {"error": error})
+    return _patient("POST", f"/api/tasks/{task_id}/refine/fail", {"error": error})
 
 
 def mark_limit_reached(task_id: int, error: str, kind: Optional[str] = None) -> dict:
@@ -132,7 +158,7 @@ def mark_limit_reached(task_id: int, error: str, kind: Optional[str] = None) -> 
     payload: dict = {"error": error}
     if kind:
         payload["kind"] = kind
-    return _request("POST", f"/api/tasks/{task_id}/limit_reached", payload)
+    return _patient("POST", f"/api/tasks/{task_id}/limit_reached", payload)
 
 
 def reopen_task(task_id: int) -> dict:
@@ -173,11 +199,11 @@ def list_stages(task_id: int) -> list[dict]:
 
 def plan_complete(task_id: int, text: str) -> dict:
     """Orchestrator's full final text; the backend parses `# Plan`."""
-    return _request("POST", f"/api/tasks/{task_id}/plan/complete", {"text": text})
+    return _patient("POST", f"/api/tasks/{task_id}/plan/complete", {"text": text})
 
 
 def plan_fail(task_id: int, error: str) -> dict:
-    return _request("POST", f"/api/tasks/{task_id}/plan/fail", {"error": error})
+    return _patient("POST", f"/api/tasks/{task_id}/plan/fail", {"error": error})
 
 
 def stage_complete(task_id: int, seq: int, attempt: int, output: str,
@@ -192,7 +218,7 @@ def stage_complete(task_id: int, seq: int, attempt: int, output: str,
 
 
 def stage_fail(task_id: int, seq: int, attempt: int, error: str) -> dict:
-    return _request(
+    return _patient(
         "POST", f"/api/tasks/{task_id}/stages/{seq}/fail",
         {"attempt": attempt, "error": error},
     )
@@ -204,7 +230,7 @@ def set_stage_session(
     payload: dict = {"attempt": attempt, "session_id": session_id}
     if backend:
         payload["backend"] = backend
-    _request("POST", f"/api/tasks/{task_id}/stages/{seq}/session", payload)
+    _patient("POST", f"/api/tasks/{task_id}/stages/{seq}/session", payload, SHORT_RETRY_S)
 
 
 def retry_stage(task_id: int, seq: int) -> dict:
@@ -216,7 +242,7 @@ def retry_stage(task_id: int, seq: int) -> dict:
 def apply_taken(task_id: int, stamp: str) -> dict:
     """Worker: the "Übernehmen" trigger with this stamp is picked up — the
     web app removes it (409 when it is gone or a newer tap replaced it)."""
-    return _request("POST", f"/api/tasks/{task_id}/apply/taken", {"stamp": stamp})
+    return _patient("POST", f"/api/tasks/{task_id}/apply/taken", {"stamp": stamp}, SHORT_RETRY_S)
 
 
 def retry_plan(task_id: int) -> dict:

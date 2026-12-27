@@ -117,6 +117,7 @@ export const api = {
   deploy: {
     status: () => get<DeployStatus>('/api/deploy'),
     start: (commit: string, wait = true) => send<{ queued: unknown }>('/api/deploy', 'POST', { commit, wait }),
+    force: (id: string) => send<{ forced: string }>('/api/deploy/force', 'POST', { id }),
   },
   projects: () => get<ProjectInfo[]>('/api/projects'),
   leadAutopilot: {
@@ -766,7 +767,8 @@ export interface DeployStatus {
   pending?: { branch: string; head: string; head_subject: string; deployed: string | null
     commits: { sha: string; author: string; subject: string }[]; files: string[] } | null
   job?: { id: string; by: string; commit: string; state: 'running' | 'done' | 'failed'
-    started: number; finished?: number; log: string[] } | null
+    started: number; finished?: number; log: string[]
+    services?: Record<string, { state: 'old' | 'waiting' | 'starting' | 'new'; on?: string[]; careful?: boolean; latest?: number | null }> } | null
   queued?: { id: string; by: string; commit: string; ts: number } | null
   updated?: number
   error?: string | null
