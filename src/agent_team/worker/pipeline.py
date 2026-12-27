@@ -599,8 +599,9 @@ def build_cut_prompt(tid: int, stage: dict, answer: str, *, release: bool, fresh
                          "(`git status`, `git diff`)." if fresh else
                          "Continue where you were; the last command may have been cut off, its outcome is unknown."),
         f"- Containers it started may still run or have ended: look at `docker ps -a --filter name=task-{tid}-`, their "
-        "logs and results before you start anything. Never start the same job a second time.",
-        "- Scripts, loops and `nohup` jobs inside this container are gone, and so are files under `/tmp`.",
+        "logs and results before you start anything. Still running: wait for it, never start the same job next to it.",
+        "- Commands, scripts, loops and `nohup` jobs that ran inside this container are dead, and files under `/tmp` "
+        "are gone. Work that ended without its result has to be done again: finish it, do not just report it.",
         "- Before you repeat anything with a lasting effect (database write, deploy, restart, commit), check whether "
         "it already took effect.",
     ]
