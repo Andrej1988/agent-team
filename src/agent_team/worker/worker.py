@@ -581,7 +581,8 @@ def headless_hooks(stage: bool = False) -> dict:
 
 def _stays_running(kind: str, e: Exception) -> bool:
     """A stage whose result found no web app is not failed: it stays running
-    and the next poll asks its session for the result again."""
+    and the next poll asks its session for the result again. (Not for Codex:
+    it would start anew, a release a second time.)"""
     return (kind.startswith("stage_") and getattr(e, "status", None) is None
             and isinstance(e, (tasks_api.TasksApiError, OSError, http.client.HTTPException)))
 
@@ -874,7 +875,7 @@ async def _run_agent_session(
         log.exception("[task %s] %s complete POST failed", tid, kind)
         await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {e}"))
         if _stays_running(kind, e):
-            return None, full
+            return section, full
         try:
             await asyncio.to_thread(fail_fn, tid, str(e))
         except Exception:
@@ -1053,8 +1054,6 @@ async def _run_codex_agent_session(
     except Exception as exc:
         log.exception("[task %s] %s complete POST failed", tid, kind)
         await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {exc}"))
-        if _stays_running(kind, exc):
-            return None, full
         await asyncio.to_thread(fail_fn, tid, str(exc))
         return None, full
 
@@ -1389,6 +1388,8 @@ async def stage_one(task: dict, stage: dict) -> None:
             await asyncio.to_thread(workspace.write_state, WS, tid)
         except Exception as e:  # noqa: BLE001
             log.exception("[task %s] %s: repeated test gate failed", tid, kind)
+            if _stays_running(kind, e):
+                return
             try:
                 await asyncio.to_thread(_fail, tid, f"Tests noch einmal messen ist gescheitert: {e}")
             except Exception:  # noqa: BLE001 — already completed, or the web app is down

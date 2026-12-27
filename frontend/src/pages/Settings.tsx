@@ -108,10 +108,12 @@ function DeploySection() {
   // First web and chat wait for chat answers, then the projects for their work:
   // one tap never cuts off what was not on the screen yet.
   const chatPhase = services.some(([n, s]) => !n.startsWith('agent-team-worker-') && s.state === 'waiting')
-  const careful = services.some(([, s]) => s.careful)
+  // A project that has not said yet what runs there may be in a rollout.
+  const careful = services.some(([, s]) => s.careful
+    || (s.state === 'waiting' && (!s.on?.length || s.on.includes('Rückmeldung des Workers'))))
   const force = async () => {
     if (!job || !window.confirm(chatPhase ? 'Laufende Chat-Antwort abbrechen und Web und Chat jetzt neu starten? Die Projekte warten weiter auf ihre Arbeiten.'
-      : `Trotzdem neu starten? Laufende Stufen werden unterbrochen und machen danach weiter.${careful ? ' Achtung: Ein Rollout oder „Übernehmen“ läuft und kann halb fertig stehen bleiben.' : ''}`)) return
+      : `Trotzdem neu starten? Laufende Stufen werden unterbrochen und machen danach weiter.${careful ? ' Achtung: Dort läuft vielleicht ein Rollout oder „Übernehmen“, das dann halb fertig stehen bleibt.' : ''}`)) return
     setErr(null)
     try { await api.deploy.force(job.id, chatPhase ? 'chat' : 'workers'); await load() } catch (e) { setErr(String(e)) }
   }
