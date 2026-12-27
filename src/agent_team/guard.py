@@ -553,6 +553,34 @@ def docker_env(project: str) -> dict[str, str]:
     return {"DOCKER_HOST": f"unix://{d.rstrip('/')}/{project}/docker.sock"}
 
 
+# Workers: the socket for every run that rolls nothing out (planner, normal
+# stages, scouts, lead). Env ``AT_STAGE_DOCKER_HOST`` = a DOCKER_HOST value; the
+# proxy behind it lets them read the project's services but change only their
+# own throwaway containers. Release stages keep the worker's DOCKER_HOST, which
+# the other runs may not name in a command (a slip, not a determined attempt:
+# they live in the same container). Unset = one socket for all.
+STAGE_HOST_ENV = "AT_STAGE_DOCKER_HOST"
+
+
+def stage_docker_env() -> dict[str, str]:
+    host = os.environ.get(STAGE_HOST_ENV, "").strip()
+    return {"DOCKER_HOST": host} if host else {}
+
+
+def release_socket_violation(tool: str, tool_input: dict) -> Optional[str]:
+    """Reason why a command that names another socket next to the stages' one
+    (``<dir>/<project>/docker.sock``) is refused, or None."""
+    own = re.sub(r"^unix://", "", os.environ.get(STAGE_HOST_ENV, "").strip())
+    base = os.path.dirname(os.path.dirname(own))
+    if tool != "Bash" or len(base) < 2:
+        return None
+    cmd = str((tool_input or {}).get("command") or "")
+    if any(m != own for m in re.findall(re.escape(base) + r"/[^\s/\"']+/docker\.sock", cmd)):
+        return ("der Befehl nennt den Docker-Zugang der Rollout-Stufen. Dienste ändert nur die Rollout-Stufe nach "
+                "Freigabe des Users; im Ergebnis nennen, was dort zu tun ist")
+    return None
+
+
 def deny_reason(why: str) -> str:
     return (f"Blockiert (Deploy-Sperre): {why}. Agenten deployen nie — kein Deploy-Profil, "
             "nichts auf das Deploy-Laufwerk. Baue und teste ohne Deploy-Profil "
@@ -581,7 +609,8 @@ def _check(d: dict, g: Optional[Guard], lim: Optional[DockerLimits] = None) -> O
     why = g.violation(tool, inp) if g else None
     if why:
         return deny_reason(why)
-    why = worktree_violation(tool, inp, d.get("cwd")) or nested_claude_violation(tool, inp)
+    why = worktree_violation(tool, inp, d.get("cwd")) or nested_claude_violation(tool, inp) \
+        or release_socket_violation(tool, inp)
     if why:
         return f"Blockiert: {why}."
     why = lim.violation(tool, inp) if lim else None

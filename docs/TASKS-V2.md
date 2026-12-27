@@ -229,11 +229,11 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Standard aus, nur bei eingeschaltetem Autopiloten. Der Lead nennt im täglichen
   Lauf, welche Empfehlung klar nötig ist, und im kleinen Lauf, welche der gerade
   angelegten Folge-Ideen es ist (`POST …/tasks/<id>/autostart`), die
-  Web-App prüft: neue Idee; Aufwand niedrig oder mittel; Repos bekannt und nicht
+  Web-App prüft: neue Idee; Aufwand niedrig oder mittel (`autopilot.max_level`); Repos bekannt und nicht
   in `live_repos`; keine rote Linie (nächster Punkt);
   keine Frage an den User; nicht erst später dran (sagt der
   Lead, oder der Titel nennt einen künftigen Tag zum Nachsehen); nichts Ähnliches in Arbeit; vom User nicht schon
-  weggelegt. Höchstens 3 Starts in 24 Stunden, 2 gleichzeitig, und nur mit Luft
+  weggelegt. Höchstens 3 Starts in 24 Stunden (`autopilot.max_per_day`), 2 gleichzeitig, und nur mit Luft
   im Budget. Sonst kommt die normale Karte; eine Folge-Idee
   aus dem kleinen Lauf bleibt für den täglichen liegen. Dort geht höchstens eine
   je fertigem Task, und nur, wenn der übernommen ist und keine Entscheidung offen hat. Zuerst steht der Eintrag „Selbst
@@ -241,6 +241,11 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   bleiben beim User, ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
+- **Dienste nur im Rollout** (`AT_STAGE_DOCKER_HOST` beim Worker, optional):
+  Planer, normale Stufen, Prüfläufe und Lead bekommen einen eigenen
+  Docker-Zugang, über den der Proxy laufende Dienste nur lesen lässt. Nur
+  Release-Stufen behalten den vollen. Schützt vor Versehen, nicht vor Absicht:
+  beide laufen im selben Worker-Container.
 - **Rote Linien** (`tasks/red_lines.py`): Nie von selbst geht, was nicht
   zurückzuholen ist oder wirklich schadet: echtes Geld, Kosten und Abos,
   Sicherheit (Login, Zugriff, Firewall, Zugangsdaten, Erreichbarkeit), Löschen

@@ -368,7 +368,7 @@ export interface LeadAutopilot {
   note: string
   max_closes: number
   /** Starts clearly needed ideas by itself; own switch, needs `on`. */
-  start?: { on: boolean; note: string; today: number; per_day: number; running: number; live_data?: boolean }
+  start?: { on: boolean; note: string; today: number; per_day: number; running: number; live_data?: boolean; max_level?: Complexity }
   trial: { cases: number; needed: number; objections: number[] }
   /** Trial only: what it would have answered to stopped tasks, next to what I did. */
   answers?: { same: number; different: number; unclear: number; open: number; void: number; left: number

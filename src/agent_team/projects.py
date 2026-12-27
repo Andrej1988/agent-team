@@ -88,9 +88,12 @@ class Project:
     mcp_servers: tuple[str, ...] = ()
     # Lead autopilot (tasks/red_lines.py): what does not block a start here,
     # and repos in which a self-started task needs the user's click like in a
-    # live repo. Here and not in team.yaml, which the agents can write.
+    # live repo; the highest effort it starts and how many a day (autostart.py).
+    # Here and not in team.yaml, which the agents can write.
     autopilot_allow: tuple[str, ...] = ()
     autopilot_click_repos: tuple[str, ...] = ()
+    autopilot_max_level: str = "medium"
+    autopilot_max_per_day: int = 3
 
     @property
     def control_dir(self) -> Path:
@@ -113,7 +116,6 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
         if not PROJECT_ID_RE.match(pid):
             raise ValueError(f"invalid project id {pid!r}")
         cfg = cfg or {}
-        allow, click_repos = _autopilot(pid, cfg.get("autopilot"))
         out[pid] = Project(
             id=pid,
             name=str(cfg.get("name") or pid),
@@ -123,25 +125,31 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             channels=_channels(pid, cfg.get("chat") or {}),
             tasks=bool(cfg.get("tasks", True)),
             mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
-            autopilot_allow=allow,
-            autopilot_click_repos=click_repos,
+            **_autopilot(pid, cfg.get("autopilot")),
         )
     _registry.clear()
     _registry.update(out)
     return dict(out)
 
 
-def _autopilot(pid: str, cfg) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _autopilot(pid: str, cfg) -> dict:
+    from .complexity import LEVELS
     from .tasks.red_lines import ALLOWABLE
     cfg = cfg or {}
-    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos"}:
-        raise ValueError(f"project {pid!r}: autopilot knows only allow and click_repos")
+    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos", "max_level", "max_per_day"}:
+        raise ValueError(f"project {pid!r}: autopilot knows only allow, click_repos, max_level and max_per_day")
     lists = [cfg.get(k) or [] for k in ("allow", "click_repos")]
     if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in lists):
         raise ValueError(f"project {pid!r}: autopilot.allow and click_repos are lists of names")
     if bad := set(lists[0]) - set(ALLOWABLE):
         raise ValueError(f"project {pid!r}: autopilot.allow must not contain {', '.join(sorted(bad))}")
-    return tuple(lists[0]), tuple(lists[1])
+    level, per_day = cfg.get("max_level", "medium"), cfg.get("max_per_day", 3)
+    if level not in LEVELS:
+        raise ValueError(f"project {pid!r}: autopilot.max_level is one of {', '.join(LEVELS)}")
+    if type(per_day) is not int or not 1 <= per_day <= 20:
+        raise ValueError(f"project {pid!r}: autopilot.max_per_day is a number from 1 to 20")
+    return {"autopilot_allow": tuple(lists[0]), "autopilot_click_repos": tuple(lists[1]),
+            "autopilot_max_level": level, "autopilot_max_per_day": per_day}
 
 
 CHANNEL_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")

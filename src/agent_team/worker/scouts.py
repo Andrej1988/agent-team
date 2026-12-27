@@ -289,7 +289,8 @@ async def _run_agent(prompt: str, model: Optional[str], cwd: str,
     # it and takes one more turn — whose "it was stopped" text became the report.
     # No account connectors; of the MCP tools only the run's own server (the
     # browser above) and the project's pass the hook (mcp_guard.py).
-    env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", **mcp_guard.headless_env(own)}
+    env = {**os.environ, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", **mcp_guard.headless_env(own),
+           **guard.stage_docker_env()}
     if scout_id:      # its containers are throwaways: docker_gc.scout_plan
         env.update(docker_gc.scout_label_env(
             os.environ.get("TASKS_API_URL", "").rstrip("/").rpartition("/p/")[2], scout_id))

@@ -59,7 +59,7 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
   const st = s.start
   const toggleStart = () => {
     if (!st) return
-    if (!st.on && !window.confirm(`Klare Tasks selbst starten? Der Lead startet dann ohne deinen Tipp, was klar nötig ist: Aufwand niedrig oder mittel, kein echtes Geld, keine Kosten oder Abos, nichts an der Sicherheit, nichts endgültig löschen, keine Rechtstexte. ${st.live_data ? 'Falsche Live-Daten darf er korrigieren.' : 'Live-Daten ändert er nicht.'} Höchstens ${st.per_day} am Tag und ${st.running} gleichzeitig. Rückfragen und Rollouts bleiben bei dir.`)) return
+    if (!st.on && !window.confirm(`Klare Tasks selbst starten? Der Lead startet dann ohne deinen Tipp, was klar nötig ist: ${st.max_level === 'high' ? 'jeder Aufwand' : st.max_level === 'low' ? 'Aufwand niedrig' : 'Aufwand niedrig oder mittel'}, kein echtes Geld, keine Kosten oder Abos, nichts an der Sicherheit, nichts endgültig löschen, keine Rechtstexte. ${st.live_data ? 'Falsche Live-Daten darf er korrigieren.' : 'Live-Daten ändert er nicht.'} Höchstens ${st.per_day} am Tag und ${st.running} gleichzeitig. Rückfragen und Rollouts bleiben bei dir.`)) return
     setError('')
     api.leadAutopilot.setStart(project, !st.on).then(setS, (e) => setError(String(e)))
   }

@@ -92,3 +92,26 @@ def test_force_is_the_users_and_only_for_the_running_job(monkeypatch, tmp_path):
     assert (d["id"], d["scope"]) == ("j1", "chat")
     c = _client(monkeypatch, tmp_path, {"job": {"id": "j1", "state": "done"}})
     assert c.post("/api/deploy/force", json={"id": "j1", "scope": "chat"}, headers={"x-user": "me"}).status_code == 409
+
+
+def test_stages_get_their_own_socket(monkeypatch):
+    monkeypatch.delenv(guard.STAGE_HOST_ENV, raising=False)
+    cmd = lambda c: guard._check({"tool_name": "Bash", "tool_input": {"command": c}}, None)  # noqa: E731
+    other = "docker -H unix:///run/x/shop/docker.sock ps"
+    assert guard.stage_docker_env() == {} and cmd(other) is None
+    monkeypatch.setenv(guard.STAGE_HOST_ENV, "unix:///run/x/shop-stages/docker.sock")
+    assert guard.stage_docker_env() == {"DOCKER_HOST": "unix:///run/x/shop-stages/docker.sock"}
+    for c in (other, "export DOCKER_HOST='unix:///run/x/shop/docker.sock'; docker restart shop-app",
+              "curl --unix-socket /run/x/shop/docker.sock http://d/info"):
+        assert "Rollout-Stufe" in cmd(c), c
+    for c in ("docker ps", 'echo "$DOCKER_HOST"; ls /run/x', "curl --unix-socket /run/x/shop-stages/docker.sock http://d/info",
+              "ls -la /var/run/docker.sock"):
+        assert cmd(c) is None, c
+
+
+def test_what_stages_are_told_about_services(monkeypatch):
+    from agent_team.worker import pipeline
+    monkeypatch.setenv(guard.STAGE_HOST_ENV, "unix:///run/x/shop-stages/docker.sock")
+    assert "Only a release stage can change" in pipeline.build_plan_prompt({"id": 1, "title": "x"}, [], [])
+    monkeypatch.delenv(guard.STAGE_HOST_ENV)
+    assert "Only a release stage can change" not in pipeline.build_plan_prompt({"id": 1, "title": "x"}, [], [])

@@ -1231,6 +1231,7 @@ async def plan_one(task: dict) -> None:
         max_buffer_size=SDK_MAX_BUFFER_BYTES,
         cwd=str(WS.ws(tid)) if WS and WS.ws(tid).is_dir() else CWD,
         model=model,
+        env=guard.stage_docker_env(),
         system_prompt={
             "type": "preset",
             "preset": "claude_code",
@@ -1377,6 +1378,8 @@ async def stage_one(task: dict, stage: dict) -> None:
                                     "\n".join(applied) + "\n\nDeployt wird jetzt aus diesem Stand.")
     # Whatever the stage creates in Docker carries the task's labels (docker_gc).
     env = {**env, **docker_gc.label_env(PROJECT_ID, tid, role.id)}
+    if role.id not in CONFIRM_ROLES:   # reads the running services, changes only its own containers
+        env.update(guard.stage_docker_env())
     if role.id in CONFIRM_ROLES:   # before the deploy: today's images are the rollback states
         await asyncio.to_thread(_gc_snapshot, tid, role.id)
     if isolated and role.kind == pipeline.KIND_IMPLEMENT and stage.get("output") \
@@ -1560,7 +1563,8 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
     stage limit over a merge (#89). Returns an error text, or None when the
     branch now contains the live branch everywhere."""
     tid = task["id"]
-    env = {**workspace.stage_env(WS, tid, identity), **docker_gc.label_env(PROJECT_ID, tid, "merge")}
+    env = {**workspace.stage_env(WS, tid, identity), **docker_gc.label_env(PROJECT_ID, tid, "merge"),
+           **guard.stage_docker_env()}
     try:
         conflicts = await asyncio.to_thread(workspace.sync_live, WS, tid, env)
     except (workspace.GitError, OSError) as e:

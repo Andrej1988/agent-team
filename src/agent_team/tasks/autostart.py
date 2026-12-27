@@ -29,10 +29,8 @@ from .. import complexity, projects
 from . import agent_roles, autoclose, red_lines, similar
 from . import db as tasks_db
 
-MAX_PER_DAY = 3
 DAY_S = 24 * 3600.0
 MAX_RUNNING = 2
-LEVELS = ("low", "medium")
 BUSY = ("refining", "planning", "running")
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
@@ -58,11 +56,17 @@ def _started(rows: list[dict]) -> list[dict]:
     return out
 
 
+def levels() -> tuple[str, ...]:
+    """The efforts it may start here, up to the project's highest."""
+    return complexity.LEVELS[:complexity.LEVELS.index(projects.current().autopilot_max_level) + 1]
+
+
 def limits(rows: list[dict], now: Optional[float] = None) -> list[str]:
     now = time.time() if now is None else now
     ours = _started(rows)
-    if sum(now - float(r.get("ts") or 0) < DAY_S for r in ours) >= MAX_PER_DAY:
-        return [f"schon {MAX_PER_DAY} Starts in 24 Stunden"]
+    per_day = projects.current().autopilot_max_per_day
+    if sum(now - float(r.get("ts") or 0) < DAY_S for r in ours) >= per_day:
+        return [f"schon {per_day} Starts in 24 Stunden"]
     busy = [t for t in (tasks_db.get_task(i) for i in {r["task"] for r in ours}) if t and t["status"] in BUSY]
     if len(busy) >= MAX_RUNNING:
         return [f"es laufen schon {MAX_RUNNING} selbst gestartete Tasks"]
@@ -118,7 +122,7 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     if task.get("complexity_by") == "user":
         level = task.get("complexity")
     lv = complexity.normalize(level)
-    if lv not in LEVELS:
+    if lv not in levels():
         out.append(f"Aufwand {complexity.LABEL[lv] if lv else 'unbekannt'}")
     if question is not False:
         out.append("es gibt noch eine Frage an dich")
@@ -188,5 +192,6 @@ def users_no(task: Optional[dict], ticked: bool = False) -> None:
 
 def status(cfg: dict, rows: list[dict]) -> dict:
     recent = [r for r in _started(rows) if time.time() - float(r.get("ts") or 0) < DAY_S]
-    return {"on": cfg["on"] and cfg["start"], "note": cfg["start_note"], "today": len(recent), "per_day": MAX_PER_DAY,
-            "running": MAX_RUNNING, "live_data": "live_data" in projects.current().autopilot_allow}
+    return {"on": cfg["on"] and cfg["start"], "note": cfg["start_note"], "today": len(recent),
+            "per_day": projects.current().autopilot_max_per_day, "running": MAX_RUNNING, "max_level": levels()[-1],
+            "live_data": "live_data" in projects.current().autopilot_allow}

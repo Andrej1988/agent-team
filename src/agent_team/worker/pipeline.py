@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from .. import guard
 from ..tasks import red_lines
 from ..tasks.stage_result import AGENT_ANSWER_MARK, WAIT_OVER_MARK, parse_stage_result
 
@@ -246,6 +247,14 @@ fast-forward) right before your stage — that is what you deploy. The task's
 work is committed already: ignore the commit instructions above for it and
 commit only fixes you make during the deploy (same rules: only your files,
 no secrets, no push)."""
+
+
+SERVICES_RULE = """### Running services (binding, enforced)
+You can read this project's running services (logs, inspect, exec for looking),
+but not start, stop, recreate or remove them or replace their images; a service
+that trades real money also refuses exec. Your own containers `task-<id>-...`
+are free. If the work needs more, say in your result what the release stage has
+to do; do not look for a way around it."""
 
 
 def is_hands_off(task: dict, kind: str, role_id: Optional[str] = None,
@@ -519,6 +528,10 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> st
             "with a `conclusion` only if nothing is left to do or the task "
             "cannot succeed within the limits.",
         ]
+    if guard.stage_docker_env():
+        lines += ["", "Only a release stage can change the project's running services (start, stop, "
+                      "recreate, rebuild their images); every other stage only reads them. Put such "
+                      "steps into the release stage."]
     lines += ["", "### Roles available (`role` values)"]
     for r in catalog:
         if r.is_stage:
@@ -631,6 +644,8 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [_RELEASE_DOCKER_RULES.format(root=f" (`{root}`)" if root else ""), ""]
     elif confirm_roles:
         lines += [DEPLOY_SCRIPT_RULE, ""]
+        if guard.stage_docker_env():
+            lines += [SERVICES_RULE, ""]
     lines += [red_lines_section(task, role.id in confirm_roles), "", WAIT_RULES, "", QUESTION_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "

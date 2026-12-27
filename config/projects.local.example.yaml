@@ -10,7 +10,9 @@
 #             its own servers (docs/DOCKER.md, "Konnektoren und MCP-Werkzeuge")
 #   autopilot: lead autopilot (docs/TASKS-V2.md): `allow: [live_data]` lets it
 #             correct wrong live data on its own, `click_repos: [name]` = repos
-#             in which its tasks wait for your click
+#             in which its tasks wait for your click, `max_level: high`
+#             (default medium) and `max_per_day: 8` (default 3) = what it
+#             starts on its own
 projects:
   webapp:
     name: My Webapp
