@@ -433,6 +433,13 @@ FOLLOW = """  Work or a later check that somebody should really do needs a task,
   that belongs in "decision". Do not invent work to get a task closed, and do
   not cover a point with a task that is merely about something similar."""
 
+# The app has no word lock behind these two: the lead's answer is the only one.
+TOUCHES_NOTE = """Whether a task touches "live_data" or "delete" is yours alone to say, nothing
+checks it after you: name "live_data" when it changes or corrects existing live
+data by hand, script or migration (not what the normal jobs write once the fix
+is out), "delete" when it removes data, files, backups or volumes (not code, not
+a sentence that says nothing is deleted). In doubt name it."""
+
 AUTO = """"auto": null, or — only when it is clearly
 needed: a real problem you verified again just now, one obvious way to solve
 it, nothing for the user to weigh — {"touches": every one the work touches out
@@ -444,7 +451,7 @@ false, "later": true when it only makes sense after a date or event still to
 come (a next run, a release, a first use), else false; a date that only says
 since when prices are wrong is no reason to wait}. The app may then start
 it without the user's tap; its rollout stays theirs. New features, matters of
-taste, cost or priority: null."""
+taste, cost or priority: null. """ + TOUCHES_NOTE
 
 STILL_TRUE = """Only report what is still true NOW: the watchdog report and logs cover a past
 window — before you mention a finding, check the current logs / state and the
@@ -936,6 +943,7 @@ Check against the current code, logs and data that the problem still exists.
   something first, else false, "later": true when the work itself only makes
   sense after a date or event still to come, else false. A date that only says
   since when or until when prices are wrong is no reason to wait}}.
+  {TOUCHES_NOTE}
   "note" = two German sentences for the phone: why now and what will be done.
 - Leave the card: "auto": null, only for a reason: the problem is gone, the
   work exists already, or the user really has to weigh something. "note" = one

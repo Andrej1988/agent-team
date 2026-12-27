@@ -545,7 +545,9 @@ def tick(team: dict, team_dir: Path, control: Path, label: str, cwd: str, api_ba
                     continue
             else:
                 continue
-        ok, reason = _budget_ok(api_base)
+        # Cards: the web app has checked the budget (startable); like a start itself
+        # they do not wait while the user chats (user 2026-12-27).
+        ok, reason = (True, "") if cards else _budget_ok(api_base)
         if not ok and not ((manual or scout.get("always")) and reason != "manuell pausiert"):
             continue
         if manual:

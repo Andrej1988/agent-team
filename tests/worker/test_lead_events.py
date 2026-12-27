@@ -347,3 +347,13 @@ def test_finished_tasks_come_before_the_cards(cards):
     cards.rows, cards.answer = [DONE], None
     cards.tick()
     assert "Open cards" not in cards.prompts[0]
+
+
+def test_cards_do_not_wait_while_the_user_chats(cards):
+    cards.budget = (False, "du arbeitest gerade selbst")        # the web app answered with "limits": []
+    assert cards.tick() == 1
+
+
+def test_the_lead_is_told_that_only_it_checks_deleting(cards):
+    cards.tick()
+    assert lead.TOUCHES_NOTE in cards.prompts[0] and lead.TOUCHES_NOTE in lead.AUTO

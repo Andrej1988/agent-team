@@ -86,8 +86,8 @@ REFUSED = {
     "live repo": ({}, dict(repos=["demo-swing"]), "Live-Repo"),
     "no repo": ({}, dict(repos=[]), "unbekannt"),
     "unknown repo": ({}, dict(repos=["elsewhere"]), "unbekannt"),
-    "deletes": ({}, dict(details="Alte Zeilen löschen"), "Löschen"),
-    "live data": ({}, dict(details="Werte in die Live-DB schreiben"), "Live-Daten"),
+    "deletes": (dict(touches=["delete"]), {}, "Löschen"),
+    "live data": (dict(touches=["live_data"]), {}, "Live-Daten"),
     "legal": ({}, dict(title="Datenschutz anpassen"), "Rechtstexte"),
     "money in the note": (dict(note="Betrifft das Live-Konto"), {}, "echtes Geld"),
     "stale": (dict(updated_at=iso(9)), {}, "inzwischen geändert"),
@@ -137,8 +137,12 @@ def test_one_with_a_card_starts_as_from_the_users_tap(on):
     assert ask(on, tid).status_code == 200 and db.get_task(tid)["self_started"] == 1
 
 
+def test_deleting_and_live_data_are_the_leads_to_say(on):
+    assert ask(on, idea(details="Doppelte nur melden, nicht in der Live-DB löschen.")).status_code == 200
+
+
 def test_open_cards_for_the_lead(on):
-    good, bad, plain = idea(title="Alpha kaputt"), idea(title="Alte Zeilen löschen"), idea(title="Bravo fehlt")
+    good, bad, plain = idea(title="Alpha kaputt"), idea(title="Echtgeld-Konto falsch"), idea(title="Bravo fehlt")
     gone = idea(title="Charlie leer")
     for t in (good, bad, gone):
         db.propose_task(t, "Risiko: nichts zu löschen", "high")     # the note is written anew, the estimate too
@@ -146,7 +150,7 @@ def test_open_cards_for_the_lead(on):
     got = on.client.get("/p/demo/api/tasks/startable").json()
     assert got["on"] is True and got["limits"] == []
     assert [t["id"] for t in got["cards"]] == [good] and got["cards"][0]["details"] == "x"
-    assert [(t["id"], t["reasons"]) for t in got["kept"]] == [(bad, ["betrifft: Löschen"])]
+    assert [(t["id"], t["reasons"]) for t in got["kept"]] == [(bad, ["betrifft: echtes Geld"])]
     autoclose.set_start(False)
     assert on.client.get("/p/demo/api/tasks/startable").json()["on"] is False
 
@@ -303,8 +307,8 @@ def test_no_agent_sets_a_live_stage_going_either(on, own, status):
 
 
 
-@pytest.mark.parametrize("text", ["Remove stale rows", "Purge old records", "Publish the package", "Privacy policy text",
-                                  "Terms of service", "Write to the production database", "Zahlung auslösen",
+@pytest.mark.parametrize("text", ["Publish the package", "Privacy policy text",
+                                  "Terms of service", "Zahlung auslösen",
                                   "Überweisung anstoßen"])
 def test_risky_words_in_english_and_german(on, text):
     assert "betrifft" in refused(on, idea(title=text))

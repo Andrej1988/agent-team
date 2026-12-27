@@ -35,7 +35,9 @@ MAX_RUNNING = 2
 LEVELS = ("low", "medium")
 BUSY = ("refining", "planning", "running")
 # Not "Rollout": nearly every task names its own, and that is a release stage.
-_WORDS = tuple((name, rx) for name, rx in decide._WORDS if name != "Rollout")
+# "Löschen" and "Live-Daten" are the lead's to say (``touches``): the words also
+# stand in "nothing is deleted" (user 2026-12-27).
+_WORDS = tuple((name, rx) for name, rx in decide._WORDS if name not in ("Rollout", "Löschen", "Live-Daten"))
 TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
