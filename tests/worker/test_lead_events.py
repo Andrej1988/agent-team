@@ -223,10 +223,13 @@ CLOSE = {"id": 1, "note": "n", "did": "d", "why": "w", "open": [], "decision": [
 @pytest.mark.parametrize("case,over,entry", [
     ("started", {}, {}), ("refused", {}, {}),
     ("not nominated", {"auto": None}, {}), ("no note", {"note": ""}, {}), ("malformed", {"auto": "ja"}, {}),
-    ("later check", {"covers": ["Rest", "Lauf ansehen"]}, {}), ("lists missing", {}, {"check_later": None}),
+    ("later check", {"covers": ["Rest", "Lauf  ansehen"]}, {}), ("no points", {"covers": []}, {}),
+    ("other words", {"covers": ["Der Rest"]}, {}), ("later missing", {"auto": {**AUTO, "later": None}}, {}),
+    ("decision open", {}, {"decision": ["Farbe?"]}), ("to discuss", {}, {"discuss": True}), ("unmerged", {}, {}),
+    ("lists missing", {}, {"check_later": None}),
     ("not of a finished task", {"from": 2}, {})])
 def test_a_clearly_needed_follow_up_is_nominated_last(world, monkeypatch, case, over, entry):
-    world.rows = [DONE, WAIT]
+    world.rows = [{**DONE, "unmerged": case == "unmerged"}, WAIT]
     world.answer = {"closeout": [{**CLOSE, **entry}], "waiting": [], "create": [{**FOLLOW, **over}]}
 
     def post(base, path, body):
@@ -251,3 +254,8 @@ def test_both_prompts_explain_the_start(world):
     world.tick()
     for p in (world.prompts[0], lead.build_prompt(LEAD, "x", [], [], "", {}, "", "")):
         assert p.count('"later": true when') == 1 and "{AUTO}" not in p and '"later": false}' in p
+
+
+def test_one_start_per_finished_task():
+    rows = [{**FOLLOW, "task": {"id": i}} for i in (51, 52)]
+    assert [t["id"] for t, _ in lead.startable(rows, [({"id": 1}, {"raw": CLOSE})])] == [51]

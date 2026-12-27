@@ -37,7 +37,9 @@ _WORDS = tuple((name, rx) for name, rx in decide._WORDS if name != "Rollout")
 TOUCHES = {k: v for k, v in decide.TOUCHES.items() if k != "rollout"}
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
-_DATE = re.compile(r"\b(\d{1,2})\.\s?(\d{1,2}(?=\.)|(?:" + "|".join(_MONTHS) + r")[a-zä]*)\.?(?:\s?(20\d\d))?", re.I)
+_DAY = r"\b(?P<d>\d{1,2})\.\s?(?P<m>\d{1,2}(?=\.)|(?:" + "|".join(_MONTHS) + r")[a-zä]*)\.?(?:\s?(?P<y>20\d\d))?"
+_DATE = re.compile(_DAY, re.I)
+_FROM_DATE = re.compile(r"\b(?:ab|am|nach|erst|frühestens)\s+(?:am\s+|ab\s+)?(?:dem\s+|den\s+)?(?:[a-zä]+,?\s+(?:dem\s+|den\s+)?)?" + _DAY, re.I)
 
 
 def load() -> bool:
@@ -68,20 +70,29 @@ def limits(rows: list[dict], now: Optional[float] = None) -> list[str]:
     return [] if ok else [f"Budget: {why}"]
 
 
-def _dated(title: str, today: Optional[dt.date] = None) -> bool:
-    """Does the title name a day still to come ("Ab 7. Januar prüfen")? Without
-    a year, the nearest such day counts."""
-    today = today or dt.date.today()
-    for d, m, y in _DATE.findall(title):
-        month = int(m) if m.isdigit() else _MONTHS.index(m[:3].lower()) + 1
-        for year in ([int(y)] if y else [today.year - 1, today.year, today.year + 1]):
-            try:
-                ahead = (dt.date(year, month, int(d)) - today).days
-            except ValueError:
-                continue
-            if ahead > 0 and (y or ahead <= 183):
-                return True
+def _ahead(d: str, m: str, y: str, today: dt.date) -> bool:
+    month = int(m) if m.isdigit() else _MONTHS.index(m[:3].lower()) + 1
+    for year in ([int(y)] if y else [today.year - 1, today.year, today.year + 1]):
+        try:
+            days = (dt.date(year, month, int(d)) - today).days
+        except ValueError:
+            continue
+        if days > 0 and (y or days <= 183):
+            return True
     return False
+
+
+def _dated(title: str, text: str = "", today: Optional[dt.date] = None) -> bool:
+    """Is a day still to come named in the title ("Ab 7. Januar prüfen"), or in
+    the text as the time to do it ("ab dem 7. Januar")? Without a year, the
+    nearest such day counts."""
+    today = today or dt.date.today()
+    return any(_ahead(*m.group("d", "m"), m.group("y") or "", today) for m in _DATE.finditer(_iso(title))) \
+        or any(_ahead(*m.group("d", "m"), m.group("y") or "", today) for m in _FROM_DATE.finditer(_iso(text)))
+
+
+def _iso(text: str) -> str:
+    return re.sub(r"\b(20\d\d)-(\d\d)-(\d\d)", r"\3.\2.\1", text)
 
 
 def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, question: Any,
@@ -108,12 +119,12 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append(f"Aufwand {complexity.LABEL[lv] if lv else 'unbekannt'}")
     if question is not False:
         out.append("es gibt noch eine Frage an dich")
-    if later is not False or _dated(task["title"]):
+    words = "\n".join(str(w or "") for w in (task["title"], task.get("details"), task.get("refined_spec"), note))
+    if later is not False or _dated(task["title"], words):
         out.append("er ist erst später dran")
     if not isinstance(touches, list) or any(t not in TOUCHES for t in touches):
         out.append("unklar, was der Task berührt")
         touches = []
-    words = "\n".join(str(w or "") for w in (task["title"], task.get("details"), task.get("refined_spec"), note))
     hit = {TOUCHES[t] for t in touches} | {name for name, rx in _WORDS if re.search(rx, words, re.I)}
     if hit:
         out.append(f"betrifft: {', '.join(sorted(hit))}")

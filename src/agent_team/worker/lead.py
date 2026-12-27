@@ -212,7 +212,7 @@ def parse_lead(text: str) -> Optional[dict]:
 def autostart(api_base: str, t: dict, r: dict) -> bool:
     """Nominate a recommendation or a new follow-up for a start without the
     user's tap. False = refused, switched off or an older web app."""
-    if not r.get("auto"):
+    if not r.get("auto") or r["auto"].get("later") is not False:   # an older web app does not ask for "later"
         return False
     try:
         out = _post(api_base, f"/api/tasks/{t['id']}/autostart",
@@ -225,15 +225,26 @@ def autostart(api_base: str, t: dict, r: dict) -> bool:
 
 
 def startable(create: list[dict], closeouts: list[tuple[dict, dict]]) -> list[tuple[dict, dict]]:
-    """The follow-ups just made that may be nominated for a start: (task, row).
-    One that takes over a later check waits for its date, whatever "auto" says."""
-    checks = {t["id"]: (r.get("raw") or {}).get("check_later") for t, r in closeouts}
+    """The follow-ups just made that may be nominated for a start: (task, row),
+    at most one per finished task (they cannot name each other as the same
+    topic). Not when the finished task still needs the user or is not merged
+    (the new branch would lack its work), and never for a later check: each
+    point taken over must be one of the task's points that are due now."""
+    def points(value: Any) -> set[str]:
+        return {" ".join(x.split()) for x in _texts(value)}
+
+    due: dict[int, set[str]] = {}
+    for t, r in closeouts:
+        raw = r.get("raw") or {}
+        if not t.get("unmerged") and raw.get("discuss") is False and raw.get("decision") == [] \
+                and isinstance(raw.get("check_later"), list):
+            due[t["id"]] = (points(raw.get("open")) | points(raw.get("leftover"))) - points(raw["check_later"])
     out = []
     for c in create:
-        later = checks.get(c["from"])
-        if c.get("task") and c["auto"] and c["note"] and isinstance(later, list) \
-                and not set(c["covers"]) & set(_texts(later)):
+        covers = points(c["covers"])
+        if c.get("task") and c["auto"] and c["note"] and covers and covers <= due.get(c["from"], set()):
             out.append((c["task"], c))
+            del due[c["from"]]
     return out
 
 
@@ -769,7 +780,8 @@ edits, no git mutations, no deploys, never print secrets).
 {SITTING_RULES.format(follow=FOLLOW)}
 
 Every "create" entry also carries {AUTO}
-With "auto" it needs a "note" (two German sentences for the phone: why it is
+Always null while the finished task still needs a decision, is not merged yet,
+or the follow-up takes over a point from "check_later". With "auto" it needs a "note" (two German sentences for the phone: why it is
 needed now and what will be done) and "complexity": "low" | "medium" | "high"
 with "complexity_reason" (one short German sentence): a small, clearly scoped
 fix is low; new logic across a few files is medium; subtle data work,

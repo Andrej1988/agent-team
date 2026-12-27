@@ -293,9 +293,16 @@ def test_risky_words_in_english_and_german(on, text):
 @pytest.mark.parametrize("title,ahead", [
     ("Ab 7. Januar prüfen, ob das Heft da ist", True), ("Preise ab 30.12. falsch", True), ("Lauf am 3.1.2027 ansehen", True),
     ("Am 27.12. heute", False), ("Fehler seit 17.12. im Log", False), ("Ausfall am 3. Januar 2026", False),
-    ("Tag 31.2. gibt es nicht", False), ("99. 99. Unsinn", False), ("Python 3.12 und 7 Maile", False), ("Kein Datum", False)])
+    ("Tag 31.2. gibt es nicht", False), ("99. 99. Unsinn", False), ("Python 3.12 und 7 Maile", False), ("Kein Datum", False), ("Stand 2027-01-07 ansehen", True), ("Stand 2026-12-01", False)])
 def test_a_day_to_come_in_the_title(title, ahead):
-    assert autostart._dated(title, dt.date(2026, 12, 27)) is ahead
+    assert autostart._dated(title, today=dt.date(2026, 12, 27)) is ahead
+
+
+@pytest.mark.parametrize("text,ahead", [
+    ("Ersten Lauf ansehen, ab 7. Januar.", True), ("Erst am Montag, den 28.12. prüfen", True), ("nach dem 2027-01-07", True),
+    ("Das Heft gilt 28.12. bis 05.01.", False), ("Der Fehler kam am 17.12. zuerst", False)])
+def test_a_day_to_come_in_the_text(text, ahead):
+    assert autostart._dated("Titel", text, dt.date(2026, 12, 27)) is ahead
 
 
 def test_dated_follow_up_waits(on):
