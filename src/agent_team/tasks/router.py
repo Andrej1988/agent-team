@@ -524,11 +524,12 @@ def closeout():
                 continue   # the autopilot measures again first; the user's card only when that fails
         except Exception:  # noqa: BLE001 — in doubt the user's card
             pass
+        gone = autoclose.corrected(stages)
         findings = [{"stage": s["seq"], "role": s["role"], "id": f.get("id"), "severity": f.get("severity"),
                      "label": autoclose.finding_label(s["seq"], f),
                      "text": str(f.get("text") or "")[:600]}
                     for s in stages for f in (s.get("findings") or [])
-                    if isinstance(f, dict) and not f.get("resolved")
+                    if isinstance(f, dict) and not f.get("resolved") and f.get("id") not in gone
                     and str(f.get("severity") or "").lower() in autoclose.OPEN_SEVERITIES]
         last = next((s for s in reversed(stages) if s["status"] == "done"), None)
         events = list(chatlog.iter_tail(channel))
@@ -557,6 +558,7 @@ def closeout():
                 default=str).encode()).hexdigest()[:16]
         if row["state"] == "waiting":
             row["waits_for"] = _waits_for(t, stages)
+            row["not_released"] = autorelease.why_user(t, stages)
             row["choices"], row["questions"] = decide.choices(t, stages), decide.questions(stages)
         out.append(row)
     return out
@@ -1013,11 +1015,18 @@ class CoveredPoint(BaseModel):
     task: int
 
 
+class SettledPoint(BaseModel):
+    """An open point and what the lead saw that settles it (autoclose.proven)."""
+    point: str = Field(..., min_length=1, max_length=2000)
+    proof: str = Field(..., min_length=1, max_length=1000)
+
+
 class AutocloseBody(BaseModel):
     did: str = Field(..., min_length=1, max_length=1000)
     why: str = Field(..., min_length=1, max_length=1000)
     open: StillOpen
     covered: list[CoveredPoint] = Field(default_factory=list, max_length=60)
+    settled: list[SettledPoint] = Field(default_factory=list, max_length=60)
 
 
 _autoclose_lock = asyncio.Lock()
@@ -1035,7 +1044,8 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
             raise HTTPException(404, "task not found")
         stages = tasks_db.list_stages(task_id)
         lead_open, claims = body.open.model_dump(), [c.model_dump() for c in body.covered]
-        why_not = autoclose.refusals(t, stages, lead_open, claims=claims)
+        settled = [{"point": s.point, "proof": redact(s.proof)} for s in body.settled]
+        why_not = autoclose.refusals(t, stages, lead_open, claims=claims, settled=settled)
         on = autoclose.load_config()["on"]
         if on and not why_not and autoclose.cap_reached(autoclose.audit()):
             why_not = [f"schon {autoclose.MAX_CLOSES} Abschlüsse in diesem Lauf"]
@@ -1050,7 +1060,7 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
         lead = projects.lead_channel(pid)
         if lead is None:
             raise HTTPException(409, {"refused": ["kein Lead-Kanal für das Protokoll"]})
-        card = autoclose.log_card(t, stages, did, why, tasks_db.follow_ups(task_id), lead_open, claims)
+        card = autoclose.log_card(t, stages, did, why, tasks_db.follow_ups(task_id), lead_open, claims, settled)
         # The record first: without it the task stays open (user 2026-12-26).
         autoclose.record("closing", task=task_id, title=t["title"], did=did, why=why, text=card["text"])
         from ..chat import log as chatlog, web as chat_web  # late: chat.web imports this router's package
@@ -1073,7 +1083,7 @@ async def autoclose_task(task_id: int, body: AutocloseBody):
             raise HTTPException(502, "Protokoll im Lead-Chat nicht geschrieben — Task bleibt offen")
         # Posting took a moment: look again, with nothing in between the answer and the marker.
         now = tasks_db.get_task(task_id)
-        why_not = (autoclose.refusals(now, tasks_db.list_stages(task_id), lead_open, claims=claims)
+        why_not = (autoclose.refusals(now, tasks_db.list_stages(task_id), lead_open, claims=claims, settled=settled)
                    if now else ["Task fehlt"])
         if not autoclose.load_config()["on"]:
             why_not.append("Autopilot inzwischen ausgeschaltet")

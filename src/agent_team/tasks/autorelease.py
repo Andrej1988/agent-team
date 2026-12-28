@@ -189,7 +189,8 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     if not gates or gates[-1].get("verdict") != "pass" or ran[-1].get("verdict") != "pass":
         out.append("die letzte Prüfung ist nicht bestanden")
     last = max((s["seq"] for s in gates), default=0)
-    if any(isinstance(f, dict) and not f.get("resolved") and str(f.get("severity") or "").lower() in ("high", "critical")
+    # ``by_release`` in the last gate's own words: this very release corrects it (db._release_gate asks for proof).
+    if any(isinstance(f, dict) and not f.get("resolved") and not f.get("by_release") and str(f.get("severity") or "").lower() in ("high", "critical")
            for s in ran if s["seq"] >= last for f in s.get("findings") or []):
         out.append("offene schwere Befunde")
     touches = (task.get("plan") or {}).get("touches")
@@ -220,6 +221,20 @@ def pending(task: dict, stages: list[dict], now: Optional[float] = None) -> bool
     except Exception:  # noqa: BLE001 — in doubt the user is asked
         log.exception("release of #%s: cannot tell who starts it", task.get("id"))
         return False
+
+
+def why_user(task: dict, stages: list[dict], now: Optional[float] = None) -> str:
+    """For the card: why a release that the autopilot could do stays the
+    user's click; "" where that is no question (switched off, not its task)."""
+    try:
+        now = time.time() if now is None else now
+        if _waiting(task, stages) is None or not load():
+            return ""
+        full = [f"schon {projects.current().autopilot_max_per_day} Rollouts in 24 Stunden"] if _day_full(autoclose.audit(), now) else []
+        return "; ".join([*refusals(task, stages, now), *full])
+    except Exception:  # noqa: BLE001 — only the explanation is missing
+        log.exception("release of #%s: no reason for the card", task.get("id"))
+        return ""
 
 
 def _limit(rows: list[dict], now: float) -> str:

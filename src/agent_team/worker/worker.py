@@ -1272,7 +1272,10 @@ async def stage_one(task: dict, stage: dict) -> None:
         # (the backend only uses them for roles with metric_files).
         ev = {**evidence.collect(Path(cwd), tid), **_gate_evidence(task, stage, kind, role, env, isolated, section)}
         if watched:
-            ev["release"] = _look_after(stage_result.parse_stage_result(section).verdict)
+            res = stage_result.parse_stage_result(section)
+            # The backend fails such a pass (db._release_gate): then the old images belong back, too.
+            left = stage_result.not_corrected(stage_result.release_owes(stages, seq), res.findings)
+            ev["release"] = _look_after("fail" if res.verdict == "pass" and left else res.verdict)
         return _post_complete(t, seq, attempt, section, ev)
 
     def _fail(t: int, err: str):

@@ -268,3 +268,42 @@ def test_asked_again_when_it_is_off_or_full(on):
     assert asked(on, tid) == (False, False, False)
     autoclose.set_release(False)
     assert asked(on, tid) == (True, True, True)
+
+
+def found(tid, seq, **f):
+    sql("UPDATE task_stages SET findings_json=? WHERE task_id=? AND seq=?",
+        json.dumps([{"id": "DAT-2", "severity": "high", "text": "zwei falsche Zeilen", "resolved": False, **f}]), tid, seq)
+
+
+def test_a_finding_the_release_corrects_does_not_hold_it_up(on):
+    tid = ready()
+    found(tid, 1, by_release=True)
+    found(tid, 2)                       # the last gate does not say so: a defect
+    assert why(tid) == "offene schwere Befunde"
+    found(tid, 2, by_release=True)
+    assert why(tid) == "" and autorelease.tick() == tid
+
+
+@pytest.mark.parametrize("findings,good", [([], False), ([{"id": "DAT-2", "resolved": False}], False),
+                                           ([{"id": "DAT-2", "severity": "high", "text": "0 Zeilen", "resolved": True}], True)])
+def test_the_release_has_to_prove_the_correction(on, findings, good):
+    tid = ready()
+    found(tid, 2, by_release=True)
+    autorelease.tick()
+    out = "# Stage result\n```json\n" + json.dumps({"verdict": "pass", "summary": "ok", "findings": findings}) + "\n```"
+    db.complete_stage(tid, 3, 1, out, {"release": {"ok": True, "text": ""}})
+    s = db.list_stages(tid)[2]
+    assert s["verdict"] == ("pass" if good else "fail")
+    assert good or "DAT-2" in s["summary"]
+    assert autoclose._finding_refusals(db.list_stages(tid), {}) == [] or not good
+
+
+def test_the_users_card_says_why_the_autopilot_leaves_it(on):
+    tid = ready()
+    found(tid, 2)
+    task, stages = db.get_task(tid), db.list_stages(tid)
+    assert autorelease.why_user(task, stages) == "offene schwere Befunde"
+    row = next(r for r in on.client.get("/p/demo/api/tasks/closeout").json() if r["id"] == tid)
+    assert row["not_released"] == "offene schwere Befunde"
+    autoclose.set_release(False)
+    assert autorelease.why_user(task, stages) == ""

@@ -1785,17 +1785,22 @@ def start_release(task_id: int, seq: int, updated_at: str) -> Optional[dict]:
     return get_task(task_id)
 
 
-def _release_gate(res: "stage_result.StageResult", stage: dict, evidence: Optional[dict]) -> None:
+def _release_gate(res: "stage_result.StageResult", stage: dict, evidence: Optional[dict], stages: list[dict]) -> None:
     """A release the autopilot started counts only with the worker's own look
-    at the services (worker/release_watch.py); it can only tighten."""
+    at the services (worker/release_watch.py) and with a word on every finding
+    it was there to correct; it can only tighten."""
     if stage.get("released_by") != stage_result.BY_AUTOPILOT:
         return
     seen = (evidence or {}).get("release")
     if not isinstance(seen, dict):
         seen = {"ok": False, "text": "Der Worker hat nach dem Rollout nicht nachgesehen, ob alles läuft."}
-    if seen.get("ok") is True:
+    texts = [] if seen.get("ok") is True else [str(seen.get("text") or "")]
+    if res.verdict == "pass" and (left := stage_result.not_corrected(
+            stage_result.release_owes(stages, stage["seq"]), res.findings)):
+        texts.insert(0, f"Der Rollout sollte {', '.join(left)} beheben, belegt das aber nicht.")
+    if not texts:
         return
-    text = str(seen.get("text") or "")
+    text = " ".join(t for t in texts if t)
     if res.verdict not in ("fail", "blocked"):
         res.verdict = "fail"
         res.questions, res.options = [], []
@@ -2470,7 +2475,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                 res.summary = (res.summary + " — Kennzahl-Prüfung: " + "; ".join(failed)).strip(" —")
         _evidence_gate(res, stage, _stage_rows(cx, task_id), evidence)
         _suite_gate(res, evidence)
-        _release_gate(res, stage, evidence)
+        _release_gate(res, stage, evidence, _stage_rows(cx, task_id))
         if res.verdict == "wait":
             _check_wait(stage, res)
         if res.metrics:

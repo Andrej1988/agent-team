@@ -259,8 +259,30 @@ def _normalise_findings(v: Any, role_prefix: str = "F") -> list[dict]:
             "severity": sev,
             "text": str(text).strip(),
             "resolved": bool(item.get("resolved", False)),
+            # Still true, but no more work: the release stage itself corrects it.
+            **({"by_release": True} if item.get("by_release") is True else {}),
         })
     return out
+
+
+def release_owes(stages: list[dict], seq: int) -> dict[str, str]:
+    """id -> text of the findings the release stage ``seq`` is there to correct:
+    last named by a stage before it as open and ``by_release``."""
+    out: dict[str, str] = {}
+    for s in sorted((s for s in stages if s["seq"] < seq and s["status"] == "done"), key=lambda s: s["seq"]):
+        for f in s.get("findings") or []:
+            if not isinstance(f, dict) or not f.get("id"):
+                continue
+            out.pop(f["id"], None)
+            if f.get("by_release") and not f.get("resolved"):
+                out[f["id"]] = str(f.get("text") or "")
+    return out
+
+
+def not_corrected(owes: dict[str, str], findings: list[dict]) -> list[str]:
+    """Ids of ``owes`` that the release did not report as resolved."""
+    state = {f.get("id"): bool(f.get("resolved")) for f in findings if isinstance(f, dict)}
+    return sorted(i for i in owes if not state.get(i))
 
 
 def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:

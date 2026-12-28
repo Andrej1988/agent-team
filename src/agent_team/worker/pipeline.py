@@ -20,7 +20,7 @@ from typing import Callable, Iterable, Optional
 
 from .. import guard
 from ..tasks import red_lines
-from ..tasks.stage_result import AGENT_ANSWER_MARK, BY_AUTOPILOT, WAIT_OVER_MARK, parse_stage_result
+from ..tasks.stage_result import AGENT_ANSWER_MARK, BY_AUTOPILOT, WAIT_OVER_MARK, parse_stage_result, release_owes
 
 CWD = os.environ.get("WORKER_CWD", "/workspace")
 # The project's role prompts (its team definition, mounted read-only); there
@@ -431,7 +431,7 @@ def _fmt_findings(findings: Iterable[dict]) -> list[str]:
     for f in findings or []:
         if not isinstance(f, dict):
             continue
-        flag = "resolved" if f.get("resolved") else "open"
+        flag = "resolved" if f.get("resolved") else "open, the release corrects it" if f.get("by_release") else "open"
         out.append(f"    - [{f.get('id', '?')} {f.get('severity', 'med')} {flag}] {f.get('text', '')}")
     return out
 
@@ -612,6 +612,25 @@ says "after approval" or "the user clicked", that means these checks.
 - The goal needs more than this, or a decision: stop before the first change and end with `needs_input`."""
 
 
+# A finding like "the two wrong rows are corrected in the release" is no defect
+# of the work, but it held up the release that was to correct it.
+BY_RELEASE_RULE = """### Findings that only the release corrects
+Something is still wrong live, the work for it is finished and checked, and the goal of the release stage names the
+step that corrects it (a prepared script, a rebuild): keep the finding with `"resolved": false` and add
+`"by_release": true`. The release then has to prove that it is gone. Never use it for a defect in the work, for
+something nobody has tested, or for a step the release goal does not name."""
+
+
+def by_release_notes(stage: dict, stages: list[dict]) -> list[str]:
+    owes = release_owes(stages, stage["seq"])
+    if not owes:
+        return []
+    return ["### Findings this release has to correct",
+            "Look at each one live after the rollout. Put it into your `findings` with the same id: `\"resolved\": true` "
+            "and what you saw (query, number) only when it is really gone, else `false`. One you leave out counts as not corrected.",
+            *(f"- {i}: {' '.join(text.split())[:600]}" for i, text in owes.items()), ""]
+
+
 def red_lines_section(task: dict, release: bool, auto: bool = False) -> str:
     text = _EXCEPT_SELF_STARTED if task.get("self_started") else _EXCEPT_OWN
     if seen := [t for t in (task.get("plan") or {}).get("touches_ok") or [] if t in red_lines.TOUCHES]:
@@ -668,8 +687,9 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [_RELEASE_COMMIT_RULES.format(id=task["id"], title=task.get("title") or ""), ""]
         root = (os.environ.get("WORKER_HOST_ROOT") or "").strip()
         lines += [_RELEASE_DOCKER_RULES.format(root=f" (`{root}`)" if root else ""), ""]
+        lines += by_release_notes(stage, stages)
     elif confirm_roles:
-        lines += [DEPLOY_SCRIPT_RULE, ""]
+        lines += [DEPLOY_SCRIPT_RULE, "", BY_RELEASE_RULE, ""]
         if guard.stage_docker_env():
             lines += [SERVICES_RULE, ""]
     auto = role.id in confirm_roles and stage.get("released_by") == BY_AUTOPILOT

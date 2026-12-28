@@ -186,6 +186,32 @@ def test_lead_run_proposes_and_parks_only_scout_tasks(tmp_path, monkeypatch):
     assert "1 deiner Tasks würde ich aufräumen" in text
 
 
+@pytest.mark.parametrize("on,entry,note,looked", [
+    (True, {"auto_why": "Geschmackssache."}, "N\n\nDer Autopilot startet ihn nicht selbst, weil: Geschmackssache.", True),
+    (True, {}, "N", False),                       # no reason given: a card run looks again soon
+    (False, {"auto_why": "Geschmackssache."}, "N", True)])
+def test_lead_says_why_it_does_not_start_a_task_itself(tmp_path, monkeypatch, on, entry, note, looked):
+    import asyncio
+
+    from agent_team.worker import lead
+    team = tmp_path / "team"
+    (team / "scouts").mkdir(parents=True)
+    monkeypatch.setattr(lead.pipeline, "load_role", lambda r: type("R", (), {"body": "LEAD"})())
+    monkeypatch.setattr(lead.tasks_api, "list_tasks", lambda *a: [{"id": 3, "status": "new", "prio": 1, "title": "C", "details": ""}])
+    monkeypatch.setattr(lead, "_budget", lambda base: {})
+    monkeypatch.setattr(lead, "_get", lambda b, path, timeout=30: {"on": on} if path.endswith("startable") else [])
+    posts = []
+    monkeypatch.setattr(lead, "_post", lambda b, path, body, *a: posts.append((path, body)) or {"id": 3, "updated_at": "u2"})
+    monkeypatch.setattr(lead.scouts, "_notify", lambda *a: None)
+
+    async def fake_agent(prompt, *a, **k):
+        return "# Lead\n```json\n" + json.dumps({"recommend": [{"id": 3, "note": "N", "auto": None, **entry}]}) + "\n```", {}
+    monkeypatch.setattr(lead.scouts, "_run_agent", fake_agent)
+    asyncio.run(lead.run_lead({"id": "lead", "channel": "demo-lead"}, team, tmp_path / "ctl", "x", str(tmp_path), "http://api"))
+    assert posts[0] == ("/api/tasks/3/propose", {"note": note})
+    assert ("3" in (lead.scouts.load_state(tmp_path / "ctl", "lead").get("card_looks") or {})) is looked
+
+
 def test_lead_creates_follow_ups_once(tmp_path, monkeypatch):
     import asyncio
 

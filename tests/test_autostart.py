@@ -284,6 +284,16 @@ def test_open_cards_for_the_lead(on):
     assert on.client.get("/p/demo/api/tasks/startable").json()["on"] is False
 
 
+def test_urgent_ideas_of_agents_come_without_a_card(on):
+    mark = "x\n\n(Vorschlag des Scouts qa)"
+    urgent, users = idea(title="Alpha kaputt", details=mark), idea(title="Bravo fehlt")
+    later, money = idea(title="Charlie leer", details=mark), idea(title="Echtgeld-Konto falsch", details=mark)
+    for t, prio in ((urgent, 1), (users, 1), (later, 2), (money, 1)):
+        db.update_task(t, prio=prio)
+    got = on.client.get("/p/demo/api/tasks/startable").json()
+    assert [t["id"] for t in got["ideas"]] == [urgent] and got["cards"] == got["kept"] == []
+
+
 def test_no_room_is_told_apart_from_a_refusal(on, monkeypatch):
     tid = idea()
     assert ask(on, tid, question=True).json()["detail"]["limit"] is False

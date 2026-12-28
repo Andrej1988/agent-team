@@ -198,6 +198,17 @@ def test_plan_prompt_modes():
     assert "GATE mode" in g and "REPLACEMENT" in g
 
 
+def test_what_the_release_corrects():
+    role = pipeline.load_role("backtest-auditor")
+    f = {"id": "DAT-2", "severity": "high", "text": "two wrong rows", "resolved": False, "by_release": True}
+    stages = [_stage(1, "backtest-engineer", "done", verdict="pass", findings=[f, {**f, "id": "DAT-3", "by_release": False}]),
+              _stage(2, "backtest-auditor", "running")]
+    release = pipeline.build_stage_prompt(_task(), stages[1], stages, role, frozenset({"backtest-auditor"}))
+    assert "- DAT-2: two wrong rows" in release and "- DAT-3:" not in release and pipeline.BY_RELEASE_RULE not in release
+    other = pipeline.build_stage_prompt(_task(), stages[1], stages, role, frozenset({"ops"}))
+    assert pipeline.BY_RELEASE_RULE in other and "has to correct" not in other
+
+
 def test_stage_prompt_and_resume_variants():
     role = pipeline.load_role("backtest-auditor")
     stages = [_stage(1, "backtest-engineer", "done", verdict="pass"), _stage(2, "backtest-auditor", "running", attempt=2)]

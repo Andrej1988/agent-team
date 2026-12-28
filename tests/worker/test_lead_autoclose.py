@@ -185,3 +185,10 @@ def test_answers_of_the_web_app(monkeypatch):
     for code, body in ((502, b'{"detail": "x"}'), (500, b"oops"), (422, b'{"detail": [1]}')):
         monkeypatch.setattr(lead, "_post", refuse(code, body))
         assert lead.autoclose("b", 1, {})[0] == "error"
+
+
+def test_a_point_settled_since_is_nominated_with_its_proof():
+    entry = {**CLEAN, "leftover": ["Dienste neu bauen"], "settled": [{"point": "Dienste  neu bauen", "proof": "Laufen neu."}]}
+    assert lead.nomination(entry)["settled"] == [{"point": "Dienste neu bauen", "proof": "Laufen neu."}]
+    assert lead.nomination({**entry, "settled": [{"point": "Dienste neu bauen"}]}) is None
+    assert lead.nomination({**entry, "decision": ["Dienste neu bauen"]}) is None

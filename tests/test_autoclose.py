@@ -300,6 +300,29 @@ def test_what_a_follow_up_cannot_cover(env, case):
     env.refused(tid, open={**NOTHING, **lists}, covered=[{"point": point, "task": f}])
 
 
+PROOF = "Alle sieben Dienste laufen seit 01:29 auf dem neuen Image."
+
+
+def test_points_settled_since_do_not_hold_the_task(env):
+    tid = finished()
+    summarized(tid, leftover=["Übrige Dienste  neu bauen"])
+    env.refused(tid)
+    said = [{"point": "Übrige Dienste neu bauen", "proof": PROOF}]
+    assert env.close(tid, settled=said).json() == {"result": "closed"}
+    text = env.cards[0][0]["text"]
+    assert f"Übrige Dienste neu bauen → {PROOF}" in text and "inzwischen erledigt" in text
+
+
+@pytest.mark.parametrize("lists,point,proof", [
+    ({"decision": ["Preis?"]}, "Preis?", PROOF), ({"leftover": ["Punkt"]}, "Punkt", "erledigt"),
+    ({"leftover": ["Punkt"]}, "Anderer", PROOF),
+    ({"check_later": ["Am 03.01.2099 prüfen"]}, "Am 03.01.2099 prüfen", PROOF)])
+def test_what_no_proof_settles(env, lists, point, proof):
+    tid = finished()
+    summarized(tid, **lists)
+    env.refused(tid, settled=[{"point": point, "proof": proof}])
+
+
 def test_the_lead_must_send_all_lists(env):
     tid = finished()
     assert env.close(tid, open={"decision": [], "check_later": []}).status_code == 422

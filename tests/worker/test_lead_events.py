@@ -357,3 +357,24 @@ def test_cards_do_not_wait_while_the_user_chats(cards):
 def test_the_lead_is_told_that_only_it_checks_deleting(cards):
     cards.tick()
     assert lead.TOUCHES_NOTE in cards.prompts[0] and lead.TOUCHES_NOTE in lead.AUTO
+
+
+IDEA = {"id": 11, "title": "Tee falsch", "status": "new", "prio": 1, "details": "x", "updated_at": "u1", "repos": ["app"]}
+
+
+def test_urgent_ideas_are_looked_at_and_bundled(cards):
+    cards.open.update(cards=[], ideas=[IDEA], kept=[{"id": 8, "title": "Alt", "updated_at": "u", "reasons": ["betrifft: Löschen"]}])
+    cards.answer = {"recommend": [{"id": 11, **GO, "auto": None, "note": "Geschmackssache."}]}
+    assert cards.tick() == 1 and "have not judged it yet" in cards.prompts[0]
+    text = cards.posts[-1][1]["text"]
+    assert "Neue dringende Ideen" in text and "Geschmackssache" in text and "#8" not in text
+    cards.open["ideas"] = [IDEA, {**IDEA, "id": 12}]
+    assert cards.tick(1) == 1                                    # waits for the bundle
+    cards.answer = {"recommend": [{"id": 12, **GO}]}
+    assert cards.tick(1.1) == 2 and "Gestartet: #12" in cards.posts[-1][1]["text"]
+
+
+def test_the_waiting_card_says_why_it_was_not_released(cards):
+    cards.rows, cards.answer = [{**WAIT, "not_released": "offene schwere Befunde"}], {"waiting": [{"id": 2, "note": "Fertig."}]}
+    cards.tick()
+    assert "nicht selbst aus, weil: offene schwere Befunde." in cards.posts[-1][1]["text"]

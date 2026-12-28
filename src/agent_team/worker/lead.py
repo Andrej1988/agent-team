@@ -104,9 +104,16 @@ def _claims(rows: Any) -> list[dict]:
             and type(r.get("task")) is int]
 
 
+def _proofs(rows: Any) -> list[dict]:
+    """The usable {point, proof} pairs: this open point is settled by now."""
+    return [{"point": " ".join(r["point"].split())[:2000], "proof": r["proof"].strip()[:1000]}
+            for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and all(isinstance(r.get(k), str) and r[k].strip() for k in ("point", "proof"))]
+
+
 def nomination(c: Optional[dict], made: Iterable[dict] = ()) -> Optional[dict]:
     """What POST /autoclose needs, or None when the entry leaves something to
-    the user: a decision, or a point without a task that takes care of it.
+    the user: a decision, or a point that is neither settled nor has a task that takes care of it.
     ``made``: {point, task} of the follow-ups just created for it. A missing
     or malformed field is not a "no"."""
     if not c or c.get("discuss") is not False or c.get("decision") != []:
@@ -115,7 +122,8 @@ def nomination(c: Optional[dict], made: Iterable[dict] = ()) -> Optional[dict]:
     if any(not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v) for v in lists.values()):
         return None
     covered = [*_claims(c.get("covered")), *made]
-    known = {x["point"] for x in covered}
+    settled = _proofs(c.get("settled"))
+    known = {x["point"] for x in [*covered, *settled]}
     if any(" ".join(x.split()) not in known for v in lists.values() for x in v):
         return None
     later = lists["check_later"]
@@ -124,6 +132,7 @@ def nomination(c: Optional[dict], made: Iterable[dict] = ()) -> Optional[dict]:
     if not (isinstance(did, str) and did.strip() and isinstance(why, str) and why.strip()):
         return None
     return {"did": did.strip()[:1000], "why": why.strip()[:1000], "covered": covered,
+            **({"settled": settled} if settled else {}),
             "open": {"decision": [], "check_later": later, "leftover": left}}
 
 
@@ -188,6 +197,7 @@ def parse_lead(text: str) -> Optional[dict]:
         r["complexity"] = str(src.get("complexity") or "").strip()
         r["complexity_reason"] = str(src.get("complexity_reason") or "").strip()
         r["auto"] = src.get("auto") if isinstance(src.get("auto"), dict) else None
+        r["auto_why"] = str(src.get("auto_why") or "").strip()[:500]
         r["update"] = str(src.get("update") or "").strip()[:3000]
     closeout = []
     for c in raw.get("closeout") or []:
@@ -217,7 +227,7 @@ def nominate(api_base: str, t: dict, r: dict) -> tuple[str, list[str]]:
     """Nominate an idea for a start without the user's tap: ("started" |
     "limit" (no room right now) | "refused" | "error", why not)."""
     if not r.get("auto") or r["auto"].get("later") is not False:   # an older web app does not ask for "later"
-        return "refused", []
+        return "refused", ["er ist erst später dran"] if r.get("auto") else []
     try:
         out = _post(api_base, f"/api/tasks/{t['id']}/autostart",
                     {"note": r["note"], **_complexity_fields(r), "updated_at": t.get("updated_at") or "",
@@ -236,6 +246,14 @@ def nominate(api_base: str, t: dict, r: dict) -> tuple[str, list[str]]:
     except Exception as e:  # noqa: BLE001
         log.info("[lead] #%s not started by itself: %s", t["id"], e)
         return "error", [str(e)]
+
+
+def _starts_itself(api_base: str) -> bool:
+    """Is the switch on? Else a card need not say why the user has to tap."""
+    try:
+        return bool(_get(api_base, "/api/tasks/startable", timeout=8).get("on"))
+    except Exception:  # noqa: BLE001 — also an older web app
+        return False
 
 
 def autostart(api_base: str, t: dict, r: dict) -> bool:
@@ -440,6 +458,11 @@ FOLLOW = """  Work or a later check that somebody should really do needs a task,
     without the user's approval only the app may, where "auto" allows it.
   - A task that is not finished yet has it already (read it first): add {"point": word for word,
     "task": number} to this entry's "covered".
+  - You verified now that it is settled since (rolled out in the meantime, the
+    number was right after all, the run it waited for went well): add {"point": word for word,
+    "proof": one German sentence with what you looked at and saw} to this entry's
+    "settled", and leave it out of your own lists. Not for "probably", and not
+    for a look whose date or event is still to come.
   Never do this with a decision, a go-ahead, or a step only the user can do:
   that belongs in "decision". Do not invent work to get a task closed, and do
   not cover a point with a task that is merely about something similar."""
@@ -472,8 +495,10 @@ checked, none), "question": true when the user must answer something first, else
 false, "later": true when it only makes sense after a date or event still to
 come (a next run, a release, a first use), else false; a date that only says
 since when prices are wrong is no reason to wait}. The app may then start
-it without the user's tap; its rollout stays theirs. New features, matters of
-taste or priority: null. """ + TOUCHES_NOTE
+it without the user's tap. New features, matters of
+taste or priority: null. A high effort or work on several places is no reason
+for null: the app itself knows which effort it may start. With null also give
+"auto_why": one short German sentence with the reason. """ + TOUCHES_NOTE
 
 STILL_TRUE = """Only report what is still true NOW: the watchdog report and logs cover a past
 window — before you mention a finding, check the current logs / state and the
@@ -578,7 +603,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}, {{"id": 13, "note": "...", "complexity": "high", "complexity_reason": "...", "auto": null}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
+{{"recommend": [{{"id": 12, "note": "...", "complexity": "medium", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}, {{"id": 13, "note": "...", "complexity": "low", "complexity_reason": "...", "auto": null, "auto_why": "Neue Funktion, das ist Geschmackssache."}}], "park": [{{"id": 3, "reason": "...", "into": 7}}, {{"id": 4, "reason": "...", "done": true}}, {{"id": 5, "reason": "...", "close": true}}, {{"id": 6, "reason": "..."}}], "create": [{{"from": 109, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"]}}], "waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": [], "leftover": [], "discuss": false}}, {{"id": 22, "note": "...", "did": "...", "why": "...", "open": ["Monitoring auf dem Host neu starten"], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "settled": [{{"point": "...", "proof": "..."}}], "discuss": false}}], "watchdog": [{{"group": "kurzer Name", "alerts": [101, 102], "action": "dismiss", "reason": "..."}}, {{"group": "...", "alerts": [103], "action": "fix", "reason": "...", "task": {{"title": "...", "details": "...", "prio": 1, "repos": ["..."]}}}}], "summary": "2-4 Sätze auf Deutsch: Lage, was du empfiehlst, was du aufgeräumt / neu angelegt hast"}}
 ```
 """
 
@@ -755,6 +780,8 @@ async def _post_waitings(api_base: str, channel: str, sitting: Sitting, waitings
     for t, r in waitings:
         try:
             line = await asyncio.to_thread(would_answer, api_base, t, r.get("answer"))
+            if t.get("not_released"):
+                line = "\n\n".join(x for x in (f"Der Autopilot rollt das nicht selbst aus, weil: {t['not_released']}.", line) if x)
             await asyncio.to_thread(_post, api_base, f"/api/notify/{channel}", waiting_card(t, r, line))
             sitting.carded(t)
         except Exception as e:  # noqa: BLE001
@@ -844,7 +871,7 @@ End with exactly this block, nothing after it:
 
 # Lead
 ```json
-{{"waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"], "auto": null}}, {{"from": 21, "title": "...", "details": "...", "prio": 2, "repos": ["..."], "covers": ["..."], "note": "...", "complexity": "low", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}]}}
+{{"waiting": [{{"id": 8, "note": "...", "answer": {{"data": "opt:8:2:1:0", "text": "", "why": "...", "touches": []}}}}, {{"id": 9, "note": "...", "answer": null}}], "closeout": [{{"id": 21, "note": "...", "did": "...", "why": "...", "open": [], "decision": [], "check_later": ["ersten Lauf am Dienstag ansehen"], "leftover": [], "covered": [{{"point": "...", "task": 12}}], "settled": [{{"point": "...", "proof": "..."}}], "discuss": false}}], "create": [{{"from": 21, "title": "...", "details": "problem, scope, how to verify", "prio": 2, "repos": ["..."], "covers": ["ersten Lauf am Dienstag ansehen"], "auto": null}}, {{"from": 21, "title": "...", "details": "...", "prio": 2, "repos": ["..."], "covers": ["..."], "note": "...", "complexity": "low", "complexity_reason": "...", "auto": {{"touches": [], "same_topic": [], "question": false, "later": false}}}}]}}
 ```
 """
 
@@ -910,12 +937,15 @@ def cards(scout: dict, state: dict, now: float, api_base: str) -> dict:
     if not got.get("on") or got.get("limits"):
         return {}
     looks = state.get("card_looks") or {}
+    # Urgent ideas come along with cards, alone only every EVENT_GAP_S: what turns up meanwhile is bundled.
+    bundle = now - max(float(state.get("last_run") or 0), float(state.get("last_ideas") or 0)) >= EVENT_GAP_S
+    ideas = [{**t, "idea": True} for t in got.get("ideas") or []]
 
     def new(t: dict) -> bool:
         seen, at, answered = looks.get(str(t["id"])) or (None, 0, False)
         return seen != str(t.get("updated_at")) or now - at >= (CARD_AGAIN_S if answered else CARD_RETRY_S)
-    todo = sorted((t for t in got.get("cards") or [] if new(t)), key=lambda t: (t.get("prio") or 2, t["id"]))
-    if not todo:
+    todo = sorted((t for t in [*(got.get("cards") or []), *ideas] if new(t)), key=lambda t: (t.get("prio") or 2, t["id"]))
+    if not todo or (not bundle and all(t.get("idea") for t in todo)):
         return {}
     return {"cards": todo[:CARDS_MAX], "kept": got.get("kept") or []}
 
@@ -924,13 +954,16 @@ def note_cards(state: dict, rows: dict, now: float) -> None:
     """Before the run, so that one that dies is not repeated at once."""
     for t in rows["cards"]:
         _look(state, t, now, False)
+    if any(t.get("idea") for t in rows["cards"]):
+        state["last_ideas"] = now
 
 
 def _card_block(t: dict) -> str:
     text = " ".join(str(t.get("refined_spec") or t.get("details") or "").split())[:3000]
     return (f"- #{t['id']} [prio {t.get('prio')}, repos {', '.join(t.get('repos') or [])}, estimate "
-            f"{t.get('complexity') or '?'}] {t['title']}\n  {text}\n  Your note on the card: "
-            + " ".join(str(t.get("lead_note") or "").split())[:1000])
+            f"{t.get('complexity') or '?'}] {t['title']}\n  {text}\n  "
+            + ("New idea of an agent, you have not judged it yet." if t.get("idea") else
+               "Your note on the card: " + " ".join(str(t.get("lead_note") or "").split())[:1000]))
 
 
 def build_cards_prompt(label: str, rows: list[dict], active: list[dict], assignment: str, persona: str,
@@ -938,8 +971,10 @@ def build_cards_prompt(label: str, rows: list[dict], active: list[dict], assignm
     return f"""You are the team lead for {label}. This is a small run. The cards below
 stand in your lead channel with a start button. The user switched the
 autopilot on so that you go through them the way they would and start what
-should be started; you recommended every one of them yourself. Look only at
-these cards. Investigate read-only (no file edits, no git mutations, no
+should be started; you recommended every one of them yourself. Among them may
+be new urgent ideas of agents (marked) that have no card yet: check them as
+strictly as in your daily run, prio 1 is only their author's word. Look only at
+these entries. Investigate read-only (no file edits, no git mutations, no
 deploys, never print secrets).
 
 {untrusted.NOTE}
@@ -966,7 +1001,8 @@ Check against the current code, logs and data that the problem still exists.
   {TOUCHES_NOTE}
   "note" = two German sentences for the phone: why now and what will be done.
 - Leave the card: "auto": null, only for a reason: the problem is gone, the
-  work exists already, or the user really has to weigh something. "note" = one
+  work exists already, or the user really has to weigh something. A high effort
+  is no reason, the app itself knows which effort it may start. "note" = one
   German sentence with that reason.
 - Part of the task is done or changed since it was written: "update" = the
   German text added to the task, saying what is done and what remains. The
@@ -1049,13 +1085,19 @@ async def run_cards(scout: dict, team_dir: Path, control: Path, label: str, cwd:
                      + " — je ein Eintrag darüber, mit „Task stoppen“.")
     if later:
         lines.append("Kommt dran, sobald Platz ist: " + ", ".join(f"#{t['id']}" for t in later) + f" ({'; '.join(room)}).")
-    left += [(t, "; ".join(t["reasons"])) for t in rows["kept"]]
+    new = [(t, why) for t, why in left if t.get("idea")]
+    left = [(t, why) for t, why in left if not t.get("idea")]
+    if new:
+        lines.append("Neue dringende Ideen, nicht gestartet (der tägliche Lauf sieht sie noch einmal an):\n" + "\n".join(
+            f"· #{t['id']} {t['title'][:70]} — {why}" for t, why in new))
+    if any(not t.get("idea") for t in rows["cards"]):
+        left += [(t, "; ".join(t["reasons"])) for t in rows["kept"]]
     if left:
         lines.append("Nicht gestartet, die Karte gilt weiter:\n" + "\n".join(
             f"· #{t['id']} {t['title'][:70]} — {why}" for t, why in left))
     if lines:
         await asyncio.to_thread(_post, api_base, f"/api/notify/{scout['channel']}", {
-            "title": f"Autopilot: Karten durchgesehen, {len(started)} gestartet", "source": "lead", "level": "info",
+            "title": f"Autopilot: Vorschläge durchgesehen, {len(started)} gestartet", "source": "lead", "level": "info",
             "text": "\n\n".join(lines)})
 
 
@@ -1115,6 +1157,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
     by_id = {t["id"]: t for t in ideas}
     parked_ids = {t["id"]: t for t in backlog}
     limit = int(scout.get("max_proposals") or 3)  # new per run; earlier ones may still wait
+    starts = bool(out["recommend"]) and await asyncio.to_thread(_starts_itself, api_base)
     proposed, started, parked, closed, ticked, kept = [], [], [], [], [], []
     for r in out["recommend"][:limit]:
         t = by_id.get(r["id"]) or parked_ids.get(r["id"])
@@ -1124,16 +1167,19 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             if t["id"] in parked_ids:
                 # Back from "later": an idea again, then proposed as usual.
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/restore", {})
-                result = "refused"
+                result, why = "refused", ["er kommt gerade aus dem Backlog"]
             else:
-                result, _ = await asyncio.to_thread(nominate, api_base, t, r)   # never one from "later"
+                result, why = await asyncio.to_thread(nominate, api_base, t, r)   # never one from "later"
             if result == "started":
                 started.append(t)
                 continue
+            reason = "; ".join(why) or r["auto_why"]
+            note = r["note"] + (f"\n\nDer Autopilot startet ihn nicht selbst, weil: {reason}" if starts and reason else "")
             card = await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
-                                           {"note": r["note"], **_complexity_fields(r)})
+                                           {"note": note[:4000], **_complexity_fields(r)})
             proposed.append(t)
-            if result == "refused" and (card or {}).get("updated_at"):   # just judged: no card run for it today
+            # Just judged: no card run for it today. Left without a reason: one looks again soon.
+            if result == "refused" and reason and (card or {}).get("updated_at"):
                 _look(state, card, time.time(), True)
         except Exception as e:  # noqa: BLE001
             log.warning("[lead %s] propose #%s failed: %s", sid, t["id"], e)

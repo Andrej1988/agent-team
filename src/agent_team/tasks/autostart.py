@@ -35,6 +35,7 @@ from . import db as tasks_db
 
 DAY_S = 24 * 3600.0
 MAX_RUNNING = 2
+AGENT_MADE = ("(Vorschlag des Scouts", "(Folge-Task von #")   # what the lead and the scouts put into the details
 BUSY = ("refining", "planning", "running")
 
 _MONTHS = ("jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez")
@@ -155,23 +156,28 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
 
 def open_cards() -> dict:
     """The ideas with a card in the lead chat, for the lead to go through:
-    ``cards`` may start if it agrees, ``kept`` cannot whatever it says."""
+    ``cards`` may start if it agrees, ``kept`` cannot whatever it says.
+    ``ideas``: urgent ones (prio 1) of agents without a card yet, so that they
+    do not wait for the daily run; those that cannot start are its business."""
     limit = limits(autoclose.audit())
-    cards, kept = [], []
+    cards, kept, ideas = [], [], []
     for t in tasks_db.list_tasks():
-        if not t.get("proposed_at") or t["status"] not in ("new", "refined"):
+        if t["status"] not in ("new", "refined") or not (t.get("proposed_at") or t.get("prio") == 1):
             continue
         t = tasks_db.get_task(t["id"])
-        if not t:
+        idea = bool(t) and not t.get("proposed_at")
+        if not t or (idea and not any(m in (t.get("details") or "") for m in AGENT_MADE)):
             continue
         # The lead's own part of the checks answered as well as it could.
         why = refusals(t, "", "medium", [], [], False, False)
+        if why and idea:
+            continue
         if why:
             kept.append({**{k: t[k] for k in ("id", "title", "updated_at")}, "reasons": why})
         else:
-            cards.append({k: t.get(k) for k in ("id", "title", "status", "prio", "details", "refined_spec", "repos",
+            (ideas if idea else cards).append({k: t.get(k) for k in ("id", "title", "status", "prio", "details", "refined_spec", "repos",
                                                 "lead_note", "complexity", "updated_at", "proposed_at")})
-    return {"on": load(), "limits": limit, "cards": cards, "kept": kept}
+    return {"on": load(), "limits": limit, "cards": cards, "kept": kept, "ideas": ideas}
 
 
 def card(task: dict, note: str, models: str) -> dict:

@@ -175,7 +175,10 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   (`covered`: Punkt und Task-Nummer). Die Web-App prüft, dass jeder Punkt aus
   `check_later` und `leftover` beider Quellen einen Task hat, der existiert und
   weder erledigt noch geschlossen ist. Der Eintrag im Lead-Chat zeigt die Zuordnung. Ob der
-  Task inhaltlich passt, beurteilt nur der Lead. Eine Entscheidung ist nur, was mit einer
+  Task inhaltlich passt, beurteilt nur der Lead. Hat sich ein Punkt inzwischen
+  erledigt, nennt er stattdessen, was er gesehen hat (`settled`: Punkt und
+  Nachweis); auch das steht im Eintrag. Für Entscheidungen, Befunde ab „high“
+  und Termine in der Zukunft geht das nicht. Eine Entscheidung ist nur, was mit einer
   anderen Antwort anders ausginge (Geld, Risiko, Geschmack, Löschen, Live-Freigabe);
   was geprüfte Fakten schon klären, steht als Tatsache in der Zusammenfassung, und
   „nur wenn gewünscht“ ist ein Rest für einen Folge-Task. „Später prüfen“ ist nur,
@@ -242,7 +245,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   aus dem kleinen Lauf bleibt für den täglichen liegen. Dort geht höchstens eine
   je fertigem Task, und nur, wenn der übernommen ist und keine Entscheidung offen hat. Zuerst steht der Eintrag „Selbst
   gestartet“ im Lead-Chat, dann läuft der Planer. Rückfragen und Release-Stufen
-  bleiben beim User (Ausnahme: nächster Punkt), ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
+  bleiben beim User (Ausnahme: „Fertige Tasks selbst ausrollen“), ebenso jede umsetzende Stufe in einem Live-Repo, auch wenn
   es erst ein späterer Plan dazunimmt (`self_started`). Stoppt, schließt, parkt
   oder löscht der User so einen Task, geht der Schalter aus.
 - **Tasks aus Nutzer-Feedback** (`origin: outside`, gesetzt vom Scout mit
@@ -273,9 +276,15 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
   Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Ein
   Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
+  **Was erst der Rollout behebt** (z. B. falsche Zeilen, für die ein geprüftes
+  Skript bereitliegt): Die Stufen markieren so einen Befund mit `"by_release":
+  true`. Steht das auch im Ergebnis der letzten Prüfung, hält er den Rollout
+  nicht auf. Die Release-Stufe muss ihn danach mit derselben ID als behoben
+  melden und sagen, was sie gesehen hat; sonst zählt sie als gescheitert
+  (`db._release_gate`), mit Rückweg wie unten.
   Solange er den Rollout selbst startet, kommen dafür keine Karte des Leads, kein
   Eintrag in der Inbox und kein Push (`autorelease.pending`); spricht später etwas
-  dagegen, erscheinen sie wieder.
+  dagegen, erscheinen sie wieder. Die Karte nennt dann den Grund.
   **Rückweg** (`worker/release_watch.py`): Der Worker merkt sich vorher das Image
   jedes laufenden Compose-Dienstes aus dem Projektordner und sieht danach selbst
   nach, mindestens eine Minute lang. Läuft ein Dienst nicht oder endet die Stufe
@@ -313,10 +322,13 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   die schon im Lead-Chat stehen, so wie es der User täte (`lead.run_cards`,
   Liste: `GET …/tasks/startable`). Es gelten dieselben Prüfungen und Grenzen;
   er wartet auch nicht, während der User selbst chattet;
+  startet er eine nicht, muss er sagen, warum (hoher Aufwand allein ist kein Grund);
   eine Karte ist keine Entscheidung des Users, erst Schließen, Parken oder
   Zusammenlegen. Er schaut alle 10 Minuten nach neuen Karten, jede einmal pro
   Stand und Tag, und nur solange ein Start möglich wäre. Eine Nachricht sagt,
-  was gestartet ist und warum der Rest nicht.
+  was gestartet ist und warum der Rest nicht. Neue Ideen von Agenten mit Prio 1
+  sieht er sich auf demselben Weg an, auch ohne Karte, höchstens alle 2 Stunden
+  gebündelt; was er nicht startet, bleibt für den täglichen Lauf.
 - **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
   Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
   Chat-Dienst nur lesbar).
