@@ -294,6 +294,16 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Live-Ordner und Datenänderungen bleiben bestehen (die Stufe sichert sie vorher).
   Rollt zur selben Zeit jemand anderes einen Dienst des Projekts aus, geht der
   bei einem Fehlschlag mit zurück.
+- **Push nach dem Rollout** (`tasks/push_requests.py`, `push_released: true` in
+  `projects.yaml`, Standard aus): Agenten haben keine Zugangsdaten für GitHub
+  und bekommen keine. Die Web-App schreibt für jeden erledigten Task, dessen
+  Branch übernommen und, wo nötig, ausgerollt ist, eine Notiz nach
+  `<data>/push/<projekt>/`: Repo, Branch, Commit. Das gilt auch nach einem
+  Klick des Users. Pushen muss ein Dienst des Deployments außerhalb der
+  Container; er prüft die Notiz gegen die Repos, die er kennt, pusht nie mit
+  Gewalt und legt sie danach in `done/` ab. **Grenze:** Gepusht wird der
+  Live-Branch bis zu diesem Commit, also auch, was ein gescheiterter Rollout
+  darunter im Live-Ordner gelassen hat.
 - **Dienste nur im Rollout** (`AT_STAGE_DOCKER_HOST` beim Worker, optional):
   Planer, normale Stufen, Prüfläufe und Lead bekommen einen eigenen
   Docker-Zugang, über den der Proxy laufende Dienste nur lesen lässt. Nur

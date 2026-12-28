@@ -47,7 +47,7 @@ from contextlib import asynccontextmanager
 from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
-from .tasks import autoclose, autorelease, retests
+from .tasks import autoclose, autorelease, push_requests, retests
 from .tasks import db as tasks_db
 from .tasks import mirror as task_mirror
 from .tasks import router as tasks_router
@@ -189,6 +189,7 @@ async def release_loop() -> None:
             try:
                 with projects.use(p):
                     await asyncio.to_thread(autorelease.tick)
+                    await asyncio.to_thread(push_requests.tick)
             except Exception as e:  # one project must not hold up the others
                 log.warning("release loop %s: %s", p.id, e)
 

@@ -95,6 +95,7 @@ class Project:
     autopilot_max_level: str = "medium"
     autopilot_max_per_day: int = 3
     autopilot_release: bool = False   # may roll out by itself (tasks/autorelease.py)
+    push_released: bool = False       # what went live is noted for a push (tasks/push_requests.py)
 
     @property
     def control_dir(self) -> Path:
@@ -126,11 +127,18 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             channels=_channels(pid, cfg.get("chat") or {}),
             tasks=bool(cfg.get("tasks", True)),
             mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
+            push_released=_flag(pid, cfg, "push_released"),
             **_autopilot(pid, cfg.get("autopilot")),
         )
     _registry.clear()
     _registry.update(out)
     return dict(out)
+
+
+def _flag(pid: str, cfg: dict, key: str) -> bool:
+    if type(cfg.get(key, False)) is not bool:
+        raise ValueError(f"project {pid!r}: {key} is true or false")
+    return cfg.get(key, False)
 
 
 def _autopilot(pid: str, cfg) -> dict:
