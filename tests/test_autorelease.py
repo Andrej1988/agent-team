@@ -269,6 +269,33 @@ def test_everything_else_counts_as_a_change(text):
     assert not sql_reads.only_reads(text)
 
 
+BACK = """-- as before
+BEGIN;
+UPDATE products SET type_id = NULL, source = 'rule; x', checked_at = '2026-01-02T03:04:05+00:00' WHERE id = 7;  -- Tea
+update shop.products set price = 1.5, on_sale = true where id in (1, 2);
+COMMIT;"""
+
+
+def test_the_way_back_of_a_correction_is_no_schema_change(on):
+    tid = ready()
+    diff(tid, CODE + new_file(f"runs/task{tid}/back.sql", BACK))
+    assert why(tid) == ""
+    for path in ("runs/back.sql", f"runs/task{tid}0/back.sql", f"migrations/task{tid}/back.sql"):
+        diff(tid, CODE + new_file(path, BACK))
+        assert "Schema" in why(tid)
+
+
+@pytest.mark.parametrize("text", [
+    "", "begin; commit", "update a set b = 1", "update a set b = 1 where id > 0", "update a set b = 1 where id = 1 or true",
+    "update a set b = (select 1) where id = 1", "update a set b = f() where id = 1", "update a set b = 1 where name = 'x'",
+    "update a set b = 1 where id = 1; delete from a where id = 2", "update a set b = 1 where id = 1; drop table a",
+    "update users set b = 1 where id = 1", "update a set is_admin = true where id = 1", "insert into a values (1)",
+    "update a set b = 1 where id = 1 returning *", "update a set b = 1 from c where id = 1", "select 1",
+    "update a set b = e'\\'' where id = 1"])
+def test_more_than_putting_rows_back(text):
+    assert not sql_reads.puts_rows_back(text)
+
+
 def test_a_task_the_user_started_goes_live_too(on):
     tid = ready()
     sql("UPDATE tasks SET self_started=0, autopilot='full-bots' WHERE id=?", tid)

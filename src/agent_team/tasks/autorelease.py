@@ -147,7 +147,8 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
                 if re.search(rx, line, re.I):
                     hits.setdefault(what, name)
     for path, lines in sql.items():
-        if path not in new or not sql_reads.only_reads("\n".join(lines)):
+        text, own = "\n".join(lines), re.search(rf"(^|/)task-?{int(task_id)}/[^/]+$", path, re.I)
+        if path not in new or not (sql_reads.only_reads(text) or own and sql_reads.puts_rows_back(text)):
             hits.setdefault("Datenbank-Schema", path)
     if seen != repos:
         return ["Änderungen nicht vollständig lesbar"]

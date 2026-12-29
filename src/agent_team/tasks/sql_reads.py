@@ -1,4 +1,4 @@
-"""Does an SQL file only read? For the lead autopilot, which leaves changes to
+"""Does an SQL file only read, or only put single rows back? For the lead autopilot, which leaves changes to
 the database schema to the user (autorelease.py) but need not stop at a query
 that checks a result. A list of what is allowed, not of what is forbidden:
 whatever this does not know counts as a change."""
@@ -30,16 +30,35 @@ _CALLS = frozenset("""
 """.split())
 
 
-def only_reads(text: str) -> bool:
+_VALUE = r"(?:null|true|false|''|-?\d+(?:\.\d+)?)(?:\s*::\s*\w+)?"
+_ROW = re.compile(rf"update\s+[\w.]+\s+set\s+\w+\s*=\s*{_VALUE}(?:\s*,\s*\w+\s*=\s*{_VALUE})*\s+"
+                  r"where\s+id\s*(?:=\s*\d+|in\s*\(\s*\d+(?:\s*,\s*\d+)*\s*\))", re.I)
+_ACCESS = re.compile(r"user|konto|konten|account|session|token|passw|secret|admin|auth|login|role|permission|credential|grant", re.I)
+
+
+def _statements(text: str) -> list[str]:
+    """Without comments, strings emptied; [] = not readable for certain."""
     def blank(m: re.Match) -> str:
         return " " if m.group("comment") else " x " if m.group("name") else " '' "
     if re.search(r"\b(e|u&)'", text, re.I):       # strings with escapes end elsewhere than _TOKEN thinks
-        return False
+        return []
     code = _TOKEN.sub(blank, text)
     # \! and \copy of psql, $$ bodies, :variables of psql, an unclosed comment or string
     if re.search(r"[\\$\"]|/\*|\*/|(?<!:):(?!:)", code) or code.replace("''", "").count("'"):
-        return False
-    statements = [s for s in (part.strip() for part in code.split(";")) if s]
+        return []
+    return [s for s in (part.strip() for part in code.split(";")) if s]
+
+
+def puts_rows_back(text: str) -> bool:
+    """The way back of a data correction: fixed values into rows named by
+    their id, nothing about accounts or access."""
+    statements = _statements(text)
+    rows = [s for s in statements if not re.fullmatch(r"begin|start\s+transaction|commit", s, re.I)]
+    return bool(rows) and all(_ROW.fullmatch(s) and not _ACCESS.search(s) for s in rows)
+
+
+def only_reads(text: str) -> bool:
+    statements = _statements(text)
     return bool(statements) and all(
         _START.match(s) and not _CHANGES.search(s)
         and all(f.lower() in _CALLS for f in re.findall(r"([\w.]+)\s*\(", s)) for s in statements)

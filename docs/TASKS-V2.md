@@ -283,7 +283,8 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
   Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Eine neue
   `.sql`-Datei hält ihn nicht auf, wenn sie nur liest (`sql_reads.py`: nur
-  Abfragen, nur bekannte Funktionen); jede andere zählt als Schema-Änderung. Ein
+  Abfragen, nur bekannte Funktionen) oder im Ordner des Tasks (`…/task<Nr>/`) einzelne
+  Zeilen über ihre `id` auf feste Werte zurücksetzt (Rückweg-Skript); jede andere zählt als Schema-Änderung. Ein
   Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
   **Was erst der Rollout behebt** (z. B. falsche Zeilen, für die ein geprüftes
   Skript bereitliegt): Die Stufen markieren so einen Befund mit `"by_release":
