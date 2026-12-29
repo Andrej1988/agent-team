@@ -283,6 +283,13 @@ Task gehört, entscheidet `system/owned.py` über diese Labels.
 
 ## Test-Suiten (`test_suites`)
 
+**Rote Tests:** Jede umsetzende Stufe muss zuerst die Ursache nennen (Code falsch,
+Erwartung durch diesen Task überholt, Test wacklig) und darf keinen Test
+abschwächen (`pipeline.RED_TEST_RULES`). Die Abschlussprüfung bekommt vom Worker
+eine Liste der bestehenden Tests, die der Task gekürzt, gelöscht oder
+übersprungen hat (`test_gate.changed_tests`, aus Git), und lässt keinen davon
+ohne Begründung durch. Die Liste macht Code, das Urteil fällt der Agent.
+
 Ob die Tests grün sind, entscheidet Code, nicht der Agent (`worker/suites.py`,
 `worker/test_gate.py`). Immer die **ganze** Suite eines Repos — ein Test, der
 nicht läuft, kann nicht rot werden.

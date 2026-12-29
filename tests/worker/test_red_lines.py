@@ -16,6 +16,13 @@ def test_planner_is_asked():
     assert pipeline.PLAN_TOUCHES in pipeline.build_plan_prompt({"id": 1, "title": "x", "status": "planning"}, [], [])
 
 
+def test_a_red_test_is_explained_before_it_is_changed():
+    assert pipeline.RED_TEST_RULES in pipeline.test_rules("implement", ["app"])
+    assert pipeline.RED_TEST_RULES not in pipeline.test_rules("advise", ["app"])
+    failed = [{"seq": 1, "role": "x", "kind": "implement", "status": "done", "verdict": "fail"}]
+    assert "asks for the cause first" in pipeline.build_plan_prompt({"id": 1, "title": "x"}, failed, [])
+
+
 def test_the_planner_hears_what_needs_a_release():
     task = {"id": 1, "title": "x"}
     assert pipeline.RELEASE_NEEDED in pipeline.build_plan_prompt(task, [], [], frozenset({"release-manager"}))

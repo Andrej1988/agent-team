@@ -451,6 +451,33 @@ def test_the_reviewer_sees_which_commit_was_measured(system):
     assert "ATTENTION" in note and "does NOT cover" in note
 
 
+def test_the_reviewer_hears_which_old_tests_changed(system):
+    old = {f: t for f, t in FILES.items() if test_gate.is_test(f)}
+    f, text = sorted(old.items())[0]
+    change(system, 60, {"app.py": "x = 1\n", "tests/test_new.py": "def test_n():\n    assert 1\n",
+                        f: text + "\ndef test_more():\n    assert 2\n"})
+    assert test_gate.changed_tests(system, 60) == []                 # new tests only
+    change(system, 61, {f: "def test_other():\n    assert True\n"})
+    (row,) = test_gate.changed_tests(system, 61)
+    assert row.startswith(f"- app: {f} (") and "removed" in row
+    change(system, 62, {f: text + "\n@pytest.mark.skip\ndef test_later():\n    pass\n"})
+    assert "skip or xfail" in test_gate.changed_tests(system, 62)[0]
+    ws = change(system, 63, {"app.py": "x = 2\n"})
+    (ws / f).unlink()
+    workspace.commit(system, 63, "less", ENV)
+    assert test_gate.changed_tests(system, 63) == [f"- app: {f} (deleted)"]
+    assert test_gate.changed_tests_note(system, 60) == ""
+    note = test_gate.changed_tests_note(system, 63)
+    assert note.startswith("### Existing tests") and f"{f} (deleted)" in note
+
+
+def test_unreadable_test_changes_are_said(system, monkeypatch):
+    def broken(*_a):
+        raise workspace.GitError("x")
+    monkeypatch.setattr(test_gate, "changed_tests", broken)
+    assert "not readable" in test_gate.changed_tests_note(system, 64)
+
+
 def test_an_unreadable_change_never_counts_as_nothing_to_test(system):
     change(system, 51, {"app.py": "x = 1\n"})
     git(system.main_root / "app", "checkout", "-q", "--detach")

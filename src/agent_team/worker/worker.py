@@ -1461,6 +1461,8 @@ async def stage_one(task: dict, stage: dict) -> None:
                 note = "The worker's test evidence is not readable: do not take the test suites as green."
             if note:
                 prompt += "\n\n" + note
+        if role.id == FINAL_ROLE and (text := await asyncio.to_thread(test_gate.changed_tests_note, WS, tid)):
+            prompt += "\n\n" + text
         if role.kind == pipeline.KIND_IMPLEMENT and SUITES:
             await _safe_append(tid, kind, _event("text", text="🧪 Prüfe den Ausgangsstand (Test-Suiten) …"))
             live = suites.load_live_state(monitor_control.CONTROL_DIR)

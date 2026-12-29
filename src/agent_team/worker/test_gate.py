@@ -958,6 +958,50 @@ def review_note(lay: workspace.Layout, tid: int, final: bool = False) -> str:
     return text
 
 
+_SKIP_RE = re.compile(r"^\+.*\b(skip|skipif|skipTest|xfail|importorskip)\b", re.M)
+
+
+def changed_tests(lay: workspace.Layout, tid: int) -> list[str]:
+    """One line per test file that was there before the task and lost lines,
+    was deleted or got a skip. Raises ``GitError`` where git cannot tell."""
+    out = []
+    for name, p in workspace.worktrees(lay, tid):
+        span = f"{workspace.live_branch(workspace._main_repo(lay, name))}...HEAD"
+        gone = set(workspace._git(p, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", span).split("\0"))
+        for row in workspace._git(p, "diff", "--numstat", "-z", "--no-renames", "--diff-filter=MDT", span).split("\0"):
+            added, _, rest = row.strip().partition("\t")
+            removed, _, f = rest.partition("\t")
+            if not f or not is_test(f):
+                continue
+            what = ["deleted"] if f in gone else []
+            if removed != "0" and not what:
+                what.append(f"{removed} lines removed, {added} added")
+            if f not in gone and _SKIP_RE.search(workspace._git(p, "diff", "-U0", "--no-renames", span, "--", f)):
+                what.append("a skip or xfail added")
+            if what:
+                out.append(f"- {name or '.'}: {f} ({', '.join(what)})")
+    return out
+
+
+CHANGED_TESTS_RULE = """### Existing tests this task changed (binding)
+Code made this list from the diff: tests that were there before the task and lost lines, were deleted or got a skip.
+Look at each change yourself. Accept it only when the task is meant to change that behaviour and you checked that the
+new expectation is right; moved or renamed tests are fine when nothing is lost. A weaker test, or one whose change
+nobody explains, is a finding of severity `high`, and your verdict is `fail`. Name what you accepted and why."""
+
+
+def changed_tests_note(lay: workspace.Layout, tid: int, most: int = 60) -> str:
+    """For the final review; never raises."""
+    try:
+        rows = changed_tests(lay, tid)
+    except Exception:  # noqa: BLE001 — the review looks for itself
+        log.exception("[task %s] changed tests not readable", tid)
+        rows = ["(not readable: find them yourself in the diff)"]
+    if len(rows) > most:
+        rows = [*rows[:most], f"… and {len(rows) - most} more, see the diff"]
+    return f"{CHANGED_TESTS_RULE}\n" + untrusted.block("\n".join(rows)) if rows else ""
+
+
 def _docs_only_safe(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
     try:
         return docs_only(lay, tid, key, path)

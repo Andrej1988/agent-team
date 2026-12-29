@@ -234,9 +234,20 @@ input. Judge from the evidence whether it belongs to the commit you review.""",
 }
 
 
+# For every stage that works: who corrects a red test is rarely the one who wrote it.
+RED_TEST_RULES = """### A test is red (binding, also when your goal says to make it green)
+Find the cause before you change anything, and name it in `summary` for each red test, with what you saw:
+- the code is wrong: correct the code, the test stays as it is;
+- the expectation is out of date: only when this task is meant to change exactly that behaviour. Check the new result
+  itself against the source (data, page, spec), not just that it differs, then change the test and say why;
+- the test is unreliable (time, order, load): show it with repeated runs. Remove the cause, do not repeat until green.
+Never make a test green by weakening it: no looser or removed assertion, no skip or xfail, no wider tolerance, no
+expected value copied from the new output unchecked. Cannot tell which it is: verdict `fail` with what you found."""
+
+
 def test_rules(kind: str, suite_repos: Iterable[str]) -> str:
     repos = ", ".join("the project root" if r == "." else f"`{r}`" for r in suite_repos)
-    return _TEST_RULES[kind].format(repos=repos)
+    return _TEST_RULES[kind].format(repos=repos) + (f"\n\n{RED_TEST_RULES}" if kind == KIND_IMPLEMENT else "")
 
 
 # Appended to a release (confirm) stage of a task that worked in its own
@@ -539,6 +550,9 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role],
             "whatever of the old tail still applies). Emit `\"stages\": []` "
             "with a `conclusion` only if nothing is left to do or the task "
             "cannot succeed within the limits.",
+            "Red tests: the goal of the remediation stage asks for the cause first (code wrong, expectation "
+            "out of date because of this task, or test unreliable). It never just says to make them green or to "
+            "adjust the tests.",
         ]
     if guard.stage_docker_env():
         lines += ["", "Only a release stage can change the project's running services (start, stop, "
