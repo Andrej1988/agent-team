@@ -22,7 +22,7 @@ import time
 from typing import Optional
 
 from .. import projects, triggers
-from . import agent_roles, autoclose, mirror, red_lines, stage_result
+from . import agent_roles, autoclose, mirror, red_lines, sql_reads, stage_result
 from . import db as tasks_db
 
 log = logging.getLogger("agent_team.autorelease")
@@ -43,7 +43,7 @@ LOCKED = (
                                          r"crontab|\.github/.*|\.agents/.*|\.claude/.*)$"),
     ("neue oder andere Abhängigkeiten", r"(^|/)(requirements[^/]*\.(txt|in)|pyproject\.toml|poetry\.lock|uv\.lock|package(-lock)?\.json|"
                                         r"yarn\.lock|pnpm-lock\.yaml)$"),
-    ("Datenbank-Schema", r"\.sql$|(^|/)(migrations?|alembic)/"),
+    ("Datenbank-Schema", r"(^|/)(migrations?|alembic)/"),
     ("Anmeldung oder Zugriff", r"(^|[/_.-])((o?auth|authent|authori[sz])(?!or)\w*|log-?in|sessions?|passwor[dt]s?|secrets?|tokens?|credentials?|csrf|cors|admin|"
                                r"permissions?|security|konto|konten|accounts?)([/_.-]|$)"),
 )
@@ -96,6 +96,8 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
     if CUT in diff[-100:]:
         return ["zu viele Änderungen, um sie ganz zu prüfen"]
     seen, hits, name, head = set(), {}, None, True
+    sql: dict[str, list[str]] = {}      # text of .sql files; whole only of the new ones
+    new: set[str] = set()
     for line in diff.splitlines():
         if line.startswith("##### "):
             seen.add(line[6:].rsplit(" (", 1)[0])
@@ -108,18 +110,29 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
             for path in m.groups():
                 if _TEST.search(path):
                     continue
+                if path.lower().endswith(".sql"):
+                    sql.setdefault(path, [])
                 if _LEGAL.search(path):
                     hits.setdefault("Rechtstexte", path)
                 for what, rx in LOCKED:
                     if not _DOC.search(path) or what in ("Einstellungen oder Infrastruktur", "neue oder andere Abhängigkeiten"):
                         if re.search(rx, path, re.I):
                             hits.setdefault(what, path)
+        elif head and name in sql and line.startswith("new file mode "):
+            new.add(name)
         elif line.startswith("@@"):
             head = False
+        elif name in sql and not head and line[:1] != "+" and not line.startswith("\\ No newline"):
+            new.discard(name)       # not only added lines, or one cut in two by an odd line break
         elif name and not head and line[:1] in "+-" and line and not _TEST.search(name) and not _DOC.search(name):
+            if name in sql:
+                sql[name].append(line[1:])
             for what, rx in LOCKED_LINES:
                 if re.search(rx, line, re.I):
                     hits.setdefault(what, name)
+    for path, lines in sql.items():
+        if path not in new or not sql_reads.only_reads("\n".join(lines)):
+            hits.setdefault("Datenbank-Schema", path)
     if seen != repos:
         return ["Änderungen nicht vollständig lesbar"]
     return [f"ändert {what} ({path})" for what, path in hits.items()]

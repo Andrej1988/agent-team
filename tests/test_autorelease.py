@@ -10,6 +10,7 @@ import pytest
 
 from agent_team import projects, triggers
 from agent_team.tasks import agent_roles, autoclose, autorelease, db, mirror, stage_result
+from agent_team.tasks import sql_reads
 from test_autoclose import chan, env, iso, say, sql, state  # noqa: F401
 
 REPO = "demo-monitoring"
@@ -230,6 +231,38 @@ def test_harmless_changes(on, path, line):
     tid = ready()
     diff(tid, CODE + change(path, line))
     assert why(tid) == ""
+
+
+def new_file(path, text):
+    body = "".join(f"+{x}\n" for x in text.split("\n"))
+    return f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n{body}"
+
+
+READS = """-- READ ONLY; nothing may be left, don't drop it
+with z as (select p.id, (regexp_match(p.size, '1 kg = ([0-9;]+)', 'i'))[1]::numeric(10, 2) as printed /* ; */
+           from "prices" p where p.valid_to >= current_date and p.unit in ('g', 'it''s'))
+select id, round(printed / 2) from z where (select count(*) from z) > 0 order by id;
+select 1"""
+
+
+def test_a_new_query_that_only_reads_is_no_schema_change(on):
+    tid = ready()
+    diff(tid, CODE + new_file("runs/check.sql", READS))
+    assert why(tid) == ""
+    for text in (change("runs/check.sql", "select 1"),                       # a changed file: the diff shows a part
+                 new_file("migrations/7.sql", "select 1"), new_file("runs/check.sql", "select 1\u2028; drop table a")):
+        diff(tid, CODE + text)
+        assert "Schema" in why(tid)
+
+
+@pytest.mark.parametrize("text", [
+    "", "-- nothing", "drop table a", "select 1; update a set b = 1", "with x as (delete from a returning *) select * from x",
+    "select * into b from a", "select setval('s', 1)", "select pg_terminate_backend(1)", "select my_own(1)", 'select "my_own"(1)',
+    "\\! rm -rf /", "\\copy a from 'x'", "copy a to program 'x'", "do $$ begin end $$", "select '--'; insert into a values (1)",
+    "select '/*'; truncate a; select '*/'", "select e'\\'; drop table a; --'", "select 'open", "select /* open", "set role admin",
+    "begin; alter table a add b int; commit", "select :'x'", "vacuum", "create view v as select 1"])
+def test_everything_else_counts_as_a_change(text):
+    assert not sql_reads.only_reads(text)
 
 
 def test_the_user_stops_it(on):

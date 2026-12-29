@@ -274,7 +274,9 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Frage, kein laufender Agent, nichts vom User seit der letzten Stufe. Beim User
   bleibt auch, was ein altes Image nicht zurückholt: geänderte Einstellungen,
   Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
-  Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Ein
+  Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Eine neue
+  `.sql`-Datei hält ihn nicht auf, wenn sie nur liest (`sql_reads.py`: nur
+  Abfragen, nur bekannte Funktionen); jede andere zählt als Schema-Änderung. Ein
   Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
   **Was erst der Rollout behebt** (z. B. falsche Zeilen, für die ein geprüftes
   Skript bereitliegt): Die Stufen markieren so einen Befund mit `"by_release":
