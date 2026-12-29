@@ -16,6 +16,12 @@ def test_planner_is_asked():
     assert pipeline.PLAN_TOUCHES in pipeline.build_plan_prompt({"id": 1, "title": "x", "status": "planning"}, [], [])
 
 
+def test_the_planner_hears_what_needs_a_release():
+    task = {"id": 1, "title": "x"}
+    assert pipeline.RELEASE_NEEDED in pipeline.build_plan_prompt(task, [], [], frozenset({"release-manager"}))
+    assert pipeline.RELEASE_NEEDED not in pipeline.build_plan_prompt(task, [], [])
+
+
 def section(release=False, **task):
     return pipeline.red_lines_section(task, release)
 

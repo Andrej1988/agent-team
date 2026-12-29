@@ -1764,6 +1764,24 @@ def _release_open(cx: sqlite3.Connection) -> Optional[int]:
     return int(row[0]) if row else None
 
 
+def add_release(task_id: int, seq: int, role: str, goal: str, updated_at: str) -> Optional[dict]:
+    """The rollout that the plan of a finished task left out
+    (tasks/autorelease.py, the only caller). Only adds the stage."""
+    now = _now()
+    with _tx() as cx:
+        task = _task_row(cx, task_id)
+        if not task or task["status"] != "done" or task["mode"] != "pipeline" or task["updated_at"] != updated_at:
+            return None
+        stages, r = _stage_rows(cx, task_id), agent_roles.get_role(role)
+        if (r is None or not r.is_stage or role not in agent_roles.CONFIRM_ROLES or not stages
+                or seq != max(s["seq"] for s in stages) + 1 or not _finish_rule(stages)[0]
+                or any(s["status"] not in ("done", "skipped") or s["role"] in agent_roles.CONFIRM_ROLES for s in stages)):
+            return None
+        _insert_stages(cx, task_id, [{"role": r.id, "kind": r.kind, "goal": goal, "model": None}], seq, now)
+        _set_task(cx, task_id, now, status="plan_ready", error=None, stop_reason=None)
+    return get_task(task_id)
+
+
 def start_release(task_id: int, seq: int, updated_at: str) -> Optional[dict]:
     """The lead autopilot releases (tasks/autorelease.py, the only caller; no
     route leads here). Only a release never tried before, one at a time, and
@@ -1777,7 +1795,7 @@ def start_release(task_id: int, seq: int, updated_at: str) -> Optional[dict]:
         pending = [s for s in stages if s["status"] == "pending"]
         if (len(pending) != 1 or pending[0]["seq"] != seq or pending[0]["role"] not in agent_roles.CONFIRM_ROLES
                 or int(pending[0]["attempt"] or 0) or blocking_stage(stages) is not None
-                or not task.get("self_started") or task["red_lines_open"] or task.get("paused_reason")
+                or task.get("origin") == OUTSIDE or task["red_lines_open"] or task.get("paused_reason")
                 or task.get("user_paused_at") or _wait_until(cx, task_id, pending[0]) is not None
                 or _release_open(cx) is not None or not budget_gate()[0]):
             return None

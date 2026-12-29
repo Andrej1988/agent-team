@@ -5,7 +5,10 @@ projects.yaml says ``autopilot: {release: true}`` and no live repo exists.
 No agent takes part and no route leads here: the web app looks once a minute
 whether a task waits for nothing but its release stage and decides from what
 it knows itself (``refusals``); what it cannot read counts as "no". Then that
-task stays what it was before: the user's click.
+task stays what it was before: the user's click. Who started the task makes no
+difference, except that one that grew out of strangers' words never goes live
+by itself. A finished task whose plan forgot the rollout gets the stage here
+(``_forgotten``), if every check would let that release start.
 
 One release at a time. The worker notes the images before and looks at the
 services afterwards (worker/release_watch.py); unless all is well it puts the
@@ -32,6 +35,7 @@ QUIET_S = 120.0       # the task chat may still be writing its summary
 # Reasons that pass by themselves: the release still comes without the user.
 APPLYING = "„Übernehmen“ läuft gerade"
 WORKING = "im Task-Chat arbeitet gerade ein Agent"
+FRESH_S = 3 * DAY_S   # older finished work that was never merged was left alone on purpose
 CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 
 _TEST = re.compile(r"(^|/)(tests?|__tests__|fixtures)/|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[a-z]+$", re.I)
@@ -53,6 +57,18 @@ LOCKED_LINES = (
                          r"|SCHEMA_VERSION|\buser_version\b"),
     ("Löschen von Daten", r"\bDELETE\s+FROM\b|\bTRUNCATE\b|\brmtree\b"),
 )
+
+
+# The user's words that this is not to go live yet.
+_NOT_LIVE = re.compile(r"\b(nicht|kein(en)?|ohne)\s+(\w+\s+){0,2}(ausroll\w*|ausgerollt|deploy\w*|rollout|release|live|übernehmen|mergen)\b"
+                       r"|\bnur\s+(\w+\s+){0,2}(branch|entwurf|konzept|analyse|studie|bericht)\b", re.I)
+# The goal of a release stage the plan did not have. AUTO_RELEASE_RULES (worker/pipeline.py)
+# allow only the services a goal names, so it names them by this rule.
+GOAL = ("The plan of this task had no rollout, but its change is merged only now and not live yet. Find out which running "
+        "services of this project contain or read the changed files (code, rules or config built into an image). Rebuild and "
+        "recreate exactly those services, one after the other. Then run the data corrections that earlier stages prepared and "
+        "tested for this task (see the deploy notes), after saving the old rows, and check every exit criterion live. If no "
+        "running service uses the change, change nothing and say so. Steps that need more than this: `needs_input`.")
 
 
 def available() -> bool:
@@ -82,7 +98,7 @@ def running(task_id: int) -> bool:
 def _waiting(task: dict, stages: list[dict]) -> Optional[dict]:
     """The release stage, when the task waits for nothing else."""
     pending = [s for s in stages if s["status"] == "pending"]
-    if (task["status"] != "plan_ready" or not task.get("self_started") or len(pending) != 1
+    if (task["status"] != "plan_ready" or task.get("origin") == tasks_db.OUTSIDE or len(pending) != 1
             or pending[0]["role"] not in agent_roles.CONFIRM_ROLES):
         return None
     return pending[0]
@@ -190,6 +206,11 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     if stage is None:
         return ["der Task wartet nicht nur auf den Rollout"]
     out = []
+    if not task.get("self_started"):
+        if (task.get("autopilot") or "off") == "off":
+            out.append("du gibst bei diesem Task jede Stufe selbst frei")
+        if _NOT_LIVE.search(" ".join(str(task.get(k) or "") for k in ("title", "details", "refined_spec"))):
+            out.append("im Auftrag steht etwas gegen den Rollout")
     before = [s for s in stages if s["seq"] < stage["seq"]]
     if stage["attempt"]:
         out.append("der Rollout wurde schon einmal versucht")
@@ -238,7 +259,7 @@ def pending(task: dict, stages: list[dict], now: Optional[float] = None) -> bool
 
 def why_user(task: dict, stages: list[dict], now: Optional[float] = None) -> str:
     """For the card: why a release that the autopilot could do stays the
-    user's click; "" where that is no question (switched off, not its task)."""
+    user's click; "" where that is no question (switched off, not waiting for it)."""
     try:
         now = time.time() if now is None else now
         if _waiting(task, stages) is None or not load():
@@ -299,7 +320,7 @@ def tick(now: Optional[float] = None) -> Optional[int]:
     if not load() or _limit(autoclose.audit(), now):
         return None
     for row in tasks_db.list_tasks():
-        if row["status"] != "plan_ready" or not row.get("self_started"):
+        if row["status"] != "plan_ready":
             continue
         tid = row["id"]
         task, stages = tasks_db.get_task(tid), tasks_db.list_stages(tid)
@@ -324,7 +345,31 @@ def tick(now: Optional[float] = None) -> Optional[int]:
         mirror._post(lead.id, "alert", {"title": f"Doch nicht ausgerollt: #{tid} {task['title']}"[:200], "source": "autopilot",
                                         "level": "info", "text": "Der Task hat sich im selben Moment geändert.", "buttons": _goto(tid)})
         return None
+    for row in tasks_db.recent_done(int(FRESH_S / DAY_S)):
+        _add_forgotten(row["id"], now)
     return None
+
+
+def _forgotten(task: dict, stages: list[dict], now: float) -> Optional[dict]:
+    """The release stage that this finished task lacks, when nothing but its
+    absence keeps the work from going live."""
+    changed = autoclose._when(task.get("updated_at"))
+    roles = agent_roles.CONFIRM_ROLES & set(agent_roles.FINAL_MAY_FOLLOW)
+    if (task["status"] != "done" or task.get("mode") != "pipeline" or changed is None
+            or not QUIET_S <= now - changed < FRESH_S or not stages or len(roles) != 1
+            or any(s["role"] in agent_roles.CONFIRM_ROLES for s in stages)     # also one the user skipped
+            or _NOT_LIVE.search(" ".join(str(task.get(k) or "") for k in ("title", "details", "refined_spec")))):
+        return None
+    stage = {"seq": max(s["seq"] for s in stages) + 1, "role": next(iter(roles)), "status": "pending", "attempt": 0}
+    return None if refusals({**task, "status": "plan_ready"}, [*stages, stage], now) else stage
+
+
+def _add_forgotten(task_id: int, now: float) -> None:
+    """The next rounds then release it like any other."""
+    task, stages = tasks_db.get_task(task_id), tasks_db.list_stages(task_id)
+    if (task and (stage := _forgotten(task, stages, now))
+            and tasks_db.add_release(task_id, stage["seq"], stage["role"], GOAL, task["updated_at"])):
+        autoclose.record("release_added", task=task_id, title=task["title"], seq=stage["seq"])
 
 
 def status(cfg: dict, rows: list[dict]) -> Optional[dict]:
@@ -334,7 +379,7 @@ def status(cfg: dict, rows: list[dict]) -> Optional[dict]:
         return None
     now, waiting = time.time(), []
     for row in tasks_db.list_tasks():
-        if row["status"] != "plan_ready" or not row.get("self_started"):
+        if row["status"] != "plan_ready":
             continue
         task, stages = tasks_db.get_task(row["id"]), tasks_db.list_stages(row["id"])
         if task and _waiting(task, stages):

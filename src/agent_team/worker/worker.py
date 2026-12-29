@@ -1223,7 +1223,7 @@ async def plan_one(task: dict) -> None:
         return
     model = pipeline.orchestrator_model(role, REFINE_MODEL, task.get("plan_model"))
     backend = _backend_for(model)
-    prompt = pipeline.build_plan_prompt(task, stages, catalog)
+    prompt = pipeline.build_plan_prompt(task, stages, catalog, CONFIRM_ROLES)
     if WS and WS.ws(tid).is_dir():
         workspace.share_memory(WS.ws(tid), Path(CWD))
     opts = ClaudeAgentOptions(

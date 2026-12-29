@@ -88,7 +88,7 @@ def items_for(project: projects.Project) -> list[dict[str, Any]]:
                 continue
             if t["status"] == "plan_ready" and (t.get("paused_reason") or ""):
                 continue  # autopilot parked it (budget / wait period) — resumes by itself
-            if t["status"] == "plan_ready" and t.get("self_started") and autorelease.pending(
+            if t["status"] == "plan_ready" and autorelease.pending(
                     tasks_db.get_task(t["id"]) or t, tasks_db.list_stages(t["id"])):
                 continue  # the autopilot rolls it out itself
             kind, reason = _INBOX_STATUS[t["status"]]

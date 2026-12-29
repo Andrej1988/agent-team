@@ -251,7 +251,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Tasks aus Nutzer-Feedback** (`origin: outside`, gesetzt vom Scout mit
   `outside: true`, `docs/TEAMS.md`): Den Text dahinter haben Fremde beeinflusst.
   Der Autopilot startet sie nie („kommt aus Nutzer-Feedback“) und rollt sie
-  darum auch nie selbst aus. Die Herkunft steht ab dem Anlegen fest, `PATCH`
+  auch nie selbst aus. Die Herkunft steht ab dem Anlegen fest, `PATCH`
   ändert sie nicht. Folge-Tasks erben sie (`from_task` beim Anlegen oder der
   Vermerk „(Folge-Task von #N,“). Beim Zusammenlegen mit einem anderen Task geht
   nur der Verweis „siehe #N“ hinüber, kein Text; umgekehrt bleibt das Ziel
@@ -266,12 +266,19 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Fertige Tasks selbst ausrollen** (`tasks/autorelease.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten, nur mit `autopilot:
   {release: true}` in `projects.yaml` und nie in einem Projekt mit `live_repos`.
-  Kein Agent wirkt mit: Die Web-App sieht jede Minute nach, ob ein selbst
-  gestarteter Task nur noch auf seine Release-Stufe wartet, und prüft: alle
+  Kein Agent wirkt mit: Die Web-App sieht jede Minute nach, ob ein
+  Task nur noch auf seine Release-Stufe wartet, und prüft: alle
   Stufen davor fertig, letzte Prüfung bestanden, keine offenen schweren Befunde;
   grüner Testlauf je geändertem Repo; keine rote Linie im Plan oder Titel (keine
   Angabe = nein); Repos bekannt und nicht in `click_repos`; im Task-Chat keine
-  Frage, kein laufender Agent, nichts vom User seit der letzten Stufe. Beim User
+  Frage, kein laufender Agent, nichts vom User seit der letzten Stufe. Wer den
+  Task gestartet hat, ist egal. Bei einem Task des Users gilt zusätzlich: nicht,
+  wenn er jede Stufe selbst freigibt (Autopilot des Tasks aus) oder im Auftrag
+  etwas gegen den Rollout steht („noch nicht ausrollen“, „nur Entwurf“).
+  **Rollout im Plan vergessen:** Ist ein Task fertig, seine Änderung aber nicht
+  übernommen und ohne Release-Stufe, hängt die Web-App sie an (`_forgotten`,
+  Protokoll `release_added`), aber nur, wenn alle Prüfungen den Rollout zulassen
+  und der Task höchstens drei Tage fertig ist. Beim User
   bleibt auch, was ein altes Image nicht zurückholt: geänderte Einstellungen,
   Compose-Dateien, Abhängigkeiten, Datenbank-Schema, Anmeldung, Rechtstexte,
   Löschbefehle (aus dem Diff gelesen; ein gekürzter zählt als „nein“). Eine neue

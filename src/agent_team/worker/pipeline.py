@@ -519,7 +519,8 @@ def format_dossier(task: dict, stages: list[dict], *, include_pending: bool = Tr
     return "\n".join(lines)
 
 
-def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> str:
+def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role],
+                      confirm_roles: frozenset[str] = frozenset()) -> str:
     history = [s for s in stages if s.get("status") != "pending"]
     mode = "GATE" if history else "PLAN"
     lines = [format_dossier(task, stages, include_pending=True), ""]
@@ -543,6 +544,8 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> st
         lines += ["", "Only a release stage can change the project's running services (start, stop, "
                       "recreate, rebuild their images); every other stage only reads them. Put such "
                       "steps into the release stage."]
+    if confirm_roles:
+        lines += ["", RELEASE_NEEDED]
     lines += ["", "### Roles available (`role` values)"]
     for r in catalog:
         if r.is_stage:
@@ -555,6 +558,13 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role]) -> st
     lines += ["", PLAN_TOUCHES, "", DEPLOY_SCRIPT_RULE]
     lines += ["", f"End your turn with `{PLAN_MARKER}` followed by the JSON block."]
     return "\n".join(lines)
+
+
+# A plan once left the rollout out because "only rules" changed; the rules were built into the images.
+RELEASE_NEEDED = ("Everything runs from built images: a change also of rules, config or data files in a repo is live only after a "
+                  "release stage rebuilt and recreated the services that use it (and ran the prepared data correction). End such "
+                  "a plan with a release stage and name those services in its goal. Leave it out only if no running service "
+                  "uses the changed files (docs, tests, notes for agents) or the task says that it must not go live yet.")
 
 
 # The planner's second answer to what the lead said at the start (tasks/red_lines.py).

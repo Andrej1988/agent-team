@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import time
 
 import pytest
 
@@ -168,7 +169,10 @@ def test_the_switch(env, monkeypatch):  # noqa: F811
 
 
 REASONS = {
-    "not its own": (lambda t: sql("UPDATE tasks SET self_started=0 WHERE id=?", t), "nicht nur auf den Rollout"),
+    "strangers' words": (lambda t: sql("UPDATE tasks SET origin='outside' WHERE id=?", t), "nicht nur auf den Rollout"),
+    "the user steps through it": (lambda t: sql("UPDATE tasks SET self_started=0, autopilot='off' WHERE id=?", t), "jede Stufe selbst"),
+    "the user said not yet": (lambda t: sql("UPDATE tasks SET self_started=0, autopilot='full-bots', "
+                                            "details='Bauen, aber noch nicht ausrollen.' WHERE id=?", t), "gegen den Rollout"),
     "tried before": (lambda t: sql("UPDATE task_stages SET attempt=1 WHERE task_id=? AND seq=3", t), "schon einmal"),
     "review failed": (lambda t: sql("UPDATE task_stages SET verdict='fail' WHERE task_id=? AND seq=2", t), "Prüfung"),
     "no review": (lambda t: sql("UPDATE task_stages SET status='skipped' WHERE task_id=? AND seq=2", t), "Prüfung"),
@@ -263,6 +267,71 @@ def test_a_new_query_that_only_reads_is_no_schema_change(on):
     "begin; alter table a add b int; commit", "select :'x'", "vacuum", "create view v as select 1"])
 def test_everything_else_counts_as_a_change(text):
     assert not sql_reads.only_reads(text)
+
+
+def test_a_task_the_user_started_goes_live_too(on):
+    tid = ready()
+    sql("UPDATE tasks SET self_started=0, autopilot='full-bots' WHERE id=?", tid)
+    assert why(tid) == "" and autorelease.tick() == tid
+    assert db.list_stages(tid)[2]["released_by"] == "autopilot"
+
+
+@pytest.fixture()
+def one(on, monkeypatch):
+    """A team with one release role: no guess which one is meant."""
+    roles = dataclasses.replace(agent_roles.current(), CONFIRM_ROLES=frozenset({"integration-ops"}))
+    monkeypatch.setattr(agent_roles, "current", lambda: roles)
+    return on
+
+
+def test_two_release_roles_are_not_guessed(on):
+    tid = ready()
+    forgotten(tid)
+    autorelease.tick()
+    assert len(db.list_stages(tid)) == 2
+
+
+def forgotten(tid, hours=2, **cols):
+    """Finished and reviewed, never merged: its plan had no release stage."""
+    sql("DELETE FROM task_stages WHERE task_id=? AND seq=3", tid)
+    for k, v in {"status": "done", "updated_at": iso(hours), **cols}.items():
+        sql(f"UPDATE tasks SET {k}=? WHERE id=?", v, tid)
+
+
+def test_a_rollout_the_plan_forgot_is_added_then_done(one):
+    tid = ready()
+    forgotten(tid)
+    assert autorelease.tick() is None
+    s = db.list_stages(tid)[-1]
+    assert (s["seq"], s["role"], s["status"], db.get_task(tid)["status"]) == (3, "integration-ops", "pending", "plan_ready")
+    assert "Rebuild" in s["goal"] and autoclose.audit()[-1]["event"] == "release_added"
+    assert asked(one, tid)[1:] == (False, False)
+    assert autorelease.tick(time.time() + 150) == tid
+    assert end(tid)["status"] == "done"
+    assert autorelease.tick(time.time() + 300) is None and len(db.list_stages(tid)) == 3
+
+
+NOT_ADDED = {
+    "old": lambda t: forgotten(t, hours=80),
+    "strangers' words": lambda t: forgotten(t, origin="outside"),
+    "nothing to go live": lambda t: forgotten(t, details="Nur Notizen. Kein Deploy nötig."),
+    "red line": lambda t: (forgotten(t), sql("UPDATE tasks SET plan_json=? WHERE id=?", json.dumps({"touches": ["security"]}), t)),
+    "nothing to merge": lambda t: (forgotten(t), state(t, repos={REPO: {"ahead": 0}}, suites_evidence=OK)),
+    "tests red": lambda t: (forgotten(t), state(t, repos={REPO: {"ahead": 1}}, suites_evidence={"repos": {REPO: {"ok": False}}})),
+    "the user skipped it": lambda t: (sql("UPDATE task_stages SET status='skipped' WHERE task_id=? AND seq=3", t),
+                                      sql("UPDATE tasks SET status='done' WHERE id=?", t)),
+    "review failed": lambda t: (forgotten(t), sql("UPDATE task_stages SET verdict='fail' WHERE task_id=? AND seq=2", t)),
+    "switched off": lambda t: (forgotten(t), autoclose.set_release(False)),
+}
+
+
+@pytest.mark.parametrize("name", NOT_ADDED)
+def test_a_rollout_is_not_added(one, name):
+    tid = ready()
+    NOT_ADDED[name](tid)
+    before = db.list_stages(tid)
+    autorelease.tick()
+    assert db.list_stages(tid) == before and db.get_task(tid)["status"] == "done"
 
 
 def test_the_user_stops_it(on):
