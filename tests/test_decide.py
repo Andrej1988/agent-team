@@ -231,7 +231,7 @@ YOURS = {
     "real money in the title": (lambda: asking(title="Live-Strategie: Order"), {}, "echtes Geld"),
     "deletes, by its words": (lambda: asking(opts=["Alte Zeilen löschen", "x"]), {}, "Löschen"),
     "live data, by its words": (lambda: asking(question="Werte in die Live-DB schreiben?"), {}, "Live-Daten"),
-    "legal, by its words": (lambda: asking(title="Datenschutz-Seite"), {}, "Rechtstexte"),
+    "legal, by its words": (lambda: asking(title="Datenschutz-Seite"), {}, "Rechtliches"),
     "publishes": (lambda: asking(opts=["Auf GitHub pushen", "x"]), {}, "Veröffentlichen"),
     "the lead says so": (asking, {"touches": ["money"]}, "echtes Geld"),
     "unknown word": (asking, {"touches": ["x"]}, "unklar"),
@@ -288,7 +288,7 @@ def test_the_words_of_ordinary_answers_are_let_through():
     ("Löschen", ["Alte Zeilen entfernen", "Tabelle leeren", "Alte Daten bereinigen", "loeschen"]),
     ("Live-Daten", ["Bestehende Werte überschreiben", "In die echte Tabelle schreiben"]),
     ("Rollout", ["Dienst neu starten", "Neustart des Dienstes", "In Produktion nehmen", "Auf dem Server einspielen"]),
-    ("Rechtstexte", ["AGBs anpassen", "Vertragstext ändern", "Widerrufsbelehrung", "DSGVO-Hinweis"]),
+    ("Rechtliches", ["AGBs anpassen", "Vertragstext ändern", "Widerrufsbelehrung", "DSGVO-Hinweis"]),
     ("Zugangsdaten", ["Tokens erneuern", "Zugangstoken lesen", "Schlüssel in .env", "Zugriffsschlüssel"]),
     ("Veröffentlichen", ["Pull Request öffnen", "Paket hochladen", "Mail an Kunden senden"])])
 def test_the_net_catches_ordinary_phrases(what, texts):

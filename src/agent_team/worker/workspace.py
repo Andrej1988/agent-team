@@ -49,9 +49,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from ..tasks import hosts
+
 log = logging.getLogger("agent-team")
 
 MAX_DIFF_CHARS = 400_000
+MAX_HOSTS = 200          # new addresses looked up per repo; more is a data dump
 # Never committed from a worktree, whatever .gitignore says.
 _SECRET_RE = re.compile(r"(^|/)(\.env(\.[^/]*)?|[^/]*\.env|[^/]*\.(pem|key)|id_rsa[^/]*|[^/]*\.secret)$")
 
@@ -467,6 +470,39 @@ def diff(lay: Layout, task_id: int) -> str:
     return out if len(out) <= MAX_DIFF_CHARS else out[:MAX_DIFF_CHARS] + "\n…(gekürzt)…\n"
 
 
+def new_hosts(lay: Layout, task_id: int) -> dict[str, Optional[list[list[str]]]]:
+    """Per repo the internet addresses that the branch adds to its code and
+    that were not in it before: [host, file] (tasks/hosts.py). None = could
+    not look; the release then waits for the user."""
+    b, out = branch(task_id), {}
+    for name, p in worktrees(lay, task_id):
+        main = _main_repo(lay, name)
+        try:
+            start = _git(main, "merge-base", live_branch(main), b).strip()
+            found: dict[str, str] = {}
+            path = ""
+            for line in _git(main, "diff", "--unified=0", "--no-color", "--no-ext-diff", f"{start}..{b}").splitlines():
+                if line.startswith(("+++ b/", '+++ "b/', "+++ /dev/null")):
+                    path = line.split("b/", 1)[1].rstrip('\t"') if "b/" in line else ""
+                elif line.startswith("+") and path and hosts.code(path):
+                    for host in hosts.named(line[1:]):
+                        found.setdefault(host, path)
+            found = dict(sorted(found.items())[:MAX_HOSTS])
+            if found:
+                rx = "|".join(re.escape(h).replace(r"\.", r"\\?\.").replace(r"\-", "-") for h in found)
+                old = set()
+                for hit in _git(main, "grep", "-IiE", "--null", "-e", rx, start, "--", ".", check=False).splitlines():
+                    where, _, text = hit.partition("\0")
+                    if hosts.code(where):       # a host that only the docs name is not in use
+                        old |= hosts.named(text)
+                found = {h: f for h, f in found.items() if h not in old}
+            out[name or "."] = [[h, f] for h, f in found.items()]
+        except GitError as e:
+            log.warning("[task %s] %s: new addresses not looked for: %s", task_id, name or ".", e)
+            out[name or "."] = None
+    return out
+
+
 # The state file has several writers in this process (a stage, "Übernehmen",
 # the sweep) and a reader in the web app: one read-change-write at a time, and
 # never a half-written file.
@@ -517,6 +553,8 @@ def write_state(lay: Layout, task_id: int, extra: Optional[dict] = None) -> dict
     path = lay.state_path(task_id)
     if path is not None:
         text = diff(lay, task_id)
+        for name, new in new_hosts(lay, task_id).items():
+            st["repos"].get(name, {})["new_hosts"] = new
 
         def change(old: dict) -> None:
             for k in KEPT_KEYS:

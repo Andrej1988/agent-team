@@ -20,8 +20,8 @@ from . import agent_roles, autoclose, db as tasks_db, mirror, red_lines
 # Buttons that only let the work go on. Skipping, ticking off, closing,
 # stopping and shelving a task give something up and are not predicted.
 KINDS = ("opt", "own", "next", "retry", "resume", "replan", "replannote", "apply")
-TOUCHES = {"money": "echtes Geld", "live_data": "Live-Daten", "delete": "Löschen", "legal": "Rechtstexte",
-           "rollout": "Rollout", "credentials": "Zugangsdaten", "publish": "Veröffentlichen"}
+TOUCHES = {"money": "echtes Geld", "live_data": "Live-Daten", "delete": "Löschen", "legal": "Rechtliches",
+           "source": "neue Datenquelle", "privacy": "Nutzerdaten", "rollout": "Rollout", "credentials": "Zugangsdaten", "publish": "Veröffentlichen"}
 # A net under the lead's own "touches": the words of the question, the stage
 # and the answer. Rather too wide ("nichts löschen" is caught too): a case
 # left to the user costs nothing.
@@ -32,7 +32,7 @@ _WORDS = (
     ("Rollout", r"deploy|ausroll|rollout|\brelease|neu ?start|neu zu starten|in produktion|einspiel|live (nehmen|gehen|stellen)"),
     ("Live-Daten", r"live[ -]?(db|daten)|\bprod(uktiv\w*|uction)?\b|echte\w* (datenbank|tabelle|daten)|(in|auf) (der|die) datenbank"
                    r"|\bbackfill|(ü|ue)berschreib|\bUPDATE\b.*\bSET\b|\bINSERT INTO\b"),
-    ("Rechtstexte", r"recht(stext|lich)|datenschutz|dsgvo|impressum|\bAGBs?\b|lizenz|juris|\bprivacy|terms of|\blegal|vertrag|widerruf"),
+    ("Rechtliches", r"recht(stext|lich)|datenschutz|dsgvo|impressum|\bAGBs?\b|lizenz|juris|\bprivacy|terms of|\blegal|vertrag|widerruf"),
     ("Zugangsdaten", r"passwor|secret|token\b|tokens\b|zugangs(daten|code)|anmeldecode|credential|\.env\b|api.?key"
                      r"|(zugriffs|api-?|ssh-?)schl(ü|ue)ssel"),
     ("Veröffentlichen", r"\bpush|github|\bpublish|ver(ö|oe)ffentlich|pull.?request|hochlad|\be?-?mails?\b.*\b(send|schick)"),
@@ -95,8 +95,8 @@ def always_yours(task: dict, stages: list[dict]) -> str:
         return live[0]
     if _release(_at(task, stages)):
         return "Rollout"
-    if red := red_lines.open_in(task):
-        return red_lines.sentence(red).rstrip(".")
+    if red := red_lines.reason(task):
+        return red.rstrip(".")
     if task.get("user_paused_at"):
         return "von dir pausiert"
     return ""

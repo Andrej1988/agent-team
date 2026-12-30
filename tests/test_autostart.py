@@ -88,7 +88,7 @@ REFUSED = {
     "unknown repo": ({}, dict(repos=["elsewhere"]), "unbekannt"),
     "deletes": (dict(touches=["delete"]), {}, "Löschen"),
     "live data": (dict(touches=["live_data"]), {}, "Live-Daten"),
-    "legal": ({}, dict(title="Datenschutz anpassen"), "Rechtstexte"),
+    "legal": ({}, dict(title="Datenschutz anpassen"), "Rechtliches"),
     "money in the note": (dict(note="Betrifft das Live-Konto"), {}, "echtes Geld"),
     "stale": (dict(updated_at=iso(9)), {}, "inzwischen geändert"),
 }
@@ -197,7 +197,8 @@ def plan(tid, touches=None, **more):
 
 @pytest.mark.parametrize("touches,waits", [
     (["security"], "Sicherheit"), (["costs", "live_data"], "Kosten"), (["neu", "anders"], "nicht klar"), (None, "nicht klar"),
-    ([], ""), (["none"], ""), (["live_data", "legal"], "")])
+    (["legal"], "Rechtliches"), (["source", "live_data"], "Datenquelle"), (["privacy"], "Nutzerdaten"),
+    ([], ""), (["none"], ""), (["live_data", "publish"], "")])
 def test_a_plan_that_crosses_a_red_line_waits_for_the_user(on, touches, waits):
     from agent_team.tasks import decide, mirror, red_lines
     tid = idea()

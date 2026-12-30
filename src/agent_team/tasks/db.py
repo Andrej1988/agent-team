@@ -342,6 +342,10 @@ def _plan_from_json(raw: Optional[str]) -> dict:
         # asked) and what of it the user has let through with a click.
         "touches": plan["touches"] if isinstance(plan.get("touches"), list) else None,
         "touches_ok": plan["touches_ok"] if isinstance(plan.get("touches_ok"), list) else [],
+        # click_rules.py: what the change contains so far ({line: [text]}) and
+        # the lines on which the advisor was already asked.
+        "found": plan["found"] if isinstance(plan.get("found"), dict) else {},
+        "advised": plan["advised"] if isinstance(plan.get("advised"), list) else [],
     }
 
 
@@ -350,7 +354,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d["repos"] = json.loads(d.pop("repos_json") or "[]")
     d["plan"] = _plan_from_json(d.get("plan_json"))
     d["red_lines_open"] = red_lines.open_in(d)
-    d["red_lines_text"] = red_lines.sentence(d["red_lines_open"])
+    d["red_lines_text"] = red_lines.reason(d)
     raw = d.pop("user_summary_open_json", None)
     d["user_summary_open"] = json.loads(raw) if raw else None
     return d
@@ -1253,6 +1257,54 @@ def _insert_stages(
         )
 
 
+# The advisor's stage in front of the user's decision (``_advice``).
+ADVICE_GOAL = """The app put you here, not the planner: before this task goes on or goes live, the user decides about
+{lines}. Give your opinion for that decision. Read the task, the plan{change} and the project's own notes on the subject
+(earlier decisions of the user stay decided). Change nothing and fetch nothing from a source the project does not use
+yet; its robots.txt and terms are fine to read.
+The first sentence of `summary`, in plain German for a phone: may this be done — „Darf so gemacht werden“, „Nur wenn …“ or
+„Besser nicht“ — and why in half a sentence. Then in at most four sentences: what could happen to the user, how likely,
+and what exactly would have to change. Norms go into `findings`. The verdict is `pass` once your opinion is given,
+also when it is „Besser nicht“: the user decides, not you."""
+
+
+def _advice(task: dict, plan: dict, tail: list[dict], done: Iterable[dict]) -> Optional[dict]:
+    """The advisor's stage to put before ``tail``, None when none is needed:
+    no such role, already asked about these lines, first in the tail anyway,
+    or nothing left but the release (the user's click, right after the review).
+    Notes in ``plan`` what it was asked about."""
+    from . import click_rules  # late: reads the project's config
+    named = {*(plan.get("touches") or []), *(plan.get("found") or {})}
+    lines = [t for t in red_lines.ADVICE if t in named and t not in (plan.get("advised") or [])]
+    if not lines or (task.get("autopilot") or "off") == "off" or not tail or tail[0]["role"] in agent_roles.CONFIRM_ROLES:
+        return None
+    role = agent_roles.get_role(click_rules.advisor())
+    if role is None or not role.is_stage or role.kind != agent_roles.KIND_ADVISE:
+        return None
+    plan["advised"] = sorted({*(plan.get("advised") or []), *lines})
+    if tail[0]["role"] == role.id:
+        return None
+    what = [x for t in lines for x in (plan.get("found") or {}).get(t) or [red_lines.TOUCHES[t]]]
+    changed = any(s["kind"] == agent_roles.KIND_IMPLEMENT for s in done)
+    return {"role": role.id, "kind": role.kind, "model": None,
+            "goal": ADVICE_GOAL.format(lines="; ".join(what)[:1200], change=", the change on the branch" if changed else "")}
+
+
+def _ask_advisor(cx: sqlite3.Connection, task_id: int, now: str) -> None:
+    """After a passed stage: the advisor comes next if the change contains
+    something new that the user has to decide about."""
+    task, stages = _task_row(cx, task_id), _stage_rows(cx, task_id)
+    raw = json.loads(task["plan_json"] or "{}")
+    tail = [s for s in stages if s["status"] == "pending"]
+    extra = _advice(task, raw, tail, [s for s in stages if s["status"] != "pending"])
+    if extra:
+        for s in reversed(tail):
+            cx.execute("UPDATE task_stages SET seq=seq+1 WHERE id=?", (s["id"],))
+        _insert_stages(cx, task_id, [extra], tail[0]["seq"], now)
+        raw["max_stages"] = max(task["plan"]["max_stages"], len(stages) + 1)
+        _set_task(cx, task_id, now, plan_json=json.dumps(raw))
+
+
 def _finish_rule(stages: list[dict]) -> tuple[bool, str]:
     """done iff the final completed stage is a passing final role (e.g.
     reviewer) and, for every follow-up pair that ran (backtest-engineer ->
@@ -1546,8 +1598,7 @@ def update_plan(
             "max_stages": stage_cap,
             "rationale": plan["rationale"],
             "new_repo": plan.get("new_repo"),
-            "touches": plan["touches"],
-            "touches_ok": plan["touches_ok"],
+            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised")},
         })
         _set_task(cx, task_id, now, plan_json=plan_json, budget_usd=budget_usd)
     return get_task(task_id)
@@ -1567,13 +1618,18 @@ def blocking_stage(stages: list[dict]) -> Optional[dict]:
     return None
 
 
+def _is_advisor(stage: dict) -> bool:
+    from . import click_rules  # late: reads the project's config
+    return stage["kind"] == agent_roles.KIND_ADVISE and stage["role"] == click_rules.advisor()
+
+
 def _needs_click(task: dict, stage: dict) -> bool:
     """A stage of a task the autopilot started that no agent sets going either:
     the plan touches a red line the user has not seen, or it builds in a live
     or an unknown repo (a later plan may add one)."""
     if not task.get("self_started"):
         return False
-    if red_lines.open_in(task):
+    if red_lines.open_in(task) and not (red_lines.only_advice(task) and _is_advisor(stage)):
         return True
     repos = set(task.get("repos") or [])
     return stage["kind"] == agent_roles.KIND_IMPLEMENT and (
@@ -1992,6 +2048,8 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             by_user = bool(json.loads(task.get("plan_json") or "{}").get("max_stages_by_user"))
         except (ValueError, AttributeError):
             by_user = False
+        # What an earlier plan named stays named: the user let the work go on, not live.
+        touches = sorted({*parsed["touches"], *(t for t in plan["touches"] or [] if t != red_lines.UNKNOWN)})
         plan_json = json.dumps({
             "exit_criteria": parsed["exit_criteria"] or plan["exit_criteria"],
             # Limits are user territory once the plan exists: a re-gate must
@@ -2001,9 +2059,10 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             **({"max_stages_by_user": True} if by_user else {}),
             "rationale": parsed["rationale"] or plan["rationale"],
             "new_repo": parsed.get("new_repo") or plan.get("new_repo"),
-            "touches": parsed["touches"],
+            "touches": touches,
             # "Not said" was let through for that one plan only.
             "touches_ok": [t for t in plan["touches_ok"] if t != red_lines.UNKNOWN],
+            "found": plan["found"], "advised": plan["advised"],
         })
         limits = _plan_from_json(plan_json)
         repos = _reconcile_repos(task, parsed)
@@ -2050,6 +2109,11 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
                 last_busy_kind=None,
             )
             return _task_row(cx, task_id)
+        noted = json.loads(plan_json)
+        if extra := _advice(task, noted, tail, history):
+            tail = [extra, *tail]
+            noted["max_stages"] = max(limits["max_stages"], total + 1)
+        plan_json = json.dumps(noted)
         start_seq = (max(s["seq"] for s in history) if history else 0) + 1
         _insert_stages(cx, task_id, tail, start_seq, now)
         budget = task["budget_usd"]
@@ -2438,7 +2502,9 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
     """Worker finished a stage. Parses the result and applies the gates.
     Returns None when the callback is stale (task not running, stage not
     running, or attempt mismatch after a stop/retry)."""
+    from . import click_rules  # late: reads the project's config
     now = _now()
+    found = click_rules.in_task(task_id)
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] != "running":
@@ -2528,6 +2594,8 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
         )
         stages = _stage_rows(cx, task_id)
         plan = task["plan"]
+        if found != plan["found"]:
+            _set_task(cx, task_id, now, plan_json=json.dumps({**json.loads(task["plan_json"] or "{}"), "found": found}))
 
         def _block(reason: str) -> None:
             _set_task(cx, task_id, now, status="blocked", stop_reason=reason, last_busy_kind=None)
@@ -2569,8 +2637,9 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
         if not pending:
             _finish_or_regate(cx, task, stages, now)
             return _task_row(cx, task_id)
-        nxt = pending[0]
         _set_task(cx, task_id, now, status="plan_ready", last_busy_kind=None)
+        _ask_advisor(cx, task_id, now)
+        nxt = next(s for s in _stage_rows(cx, task_id) if s["status"] == "pending")
         _autopilot_next(cx, _task_row(cx, task_id), nxt, now)
         return _task_row(cx, task_id)
 

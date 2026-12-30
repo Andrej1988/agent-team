@@ -25,7 +25,7 @@ import time
 from typing import Optional
 
 from .. import projects, triggers
-from . import agent_roles, autoclose, mirror, red_lines, sql_reads, stage_result
+from . import agent_roles, autoclose, click_rules, mirror, red_lines, sql_reads, stage_result
 from . import db as tasks_db
 
 log = logging.getLogger("agent_team.autorelease")
@@ -135,6 +135,18 @@ def _only_guides(task_id: int) -> set[str]:
     return {r for r, found in paths.items() if all(_SKILL.search(p) for p in found)}
 
 
+def _click_refusals(task_id: int, state: dict, repos: set[str]) -> list[str]:
+    """What only the user lets through by the project's own rules, and new
+    internet addresses (click_rules.py)."""
+    try:
+        diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
+        hits = click_rules.found(diff, {"repos": {n: state["repos"][n] for n in repos}})
+    except (OSError, ValueError, TypeError) as e:
+        log.warning("release of #%s: click rules not checked: %s", task_id, e)
+        return ["nicht geprüft, ob neue Internet-Adressen oder etwas Rechtliches in der Änderung steckt"]
+    return [f"enthält: {h}" for h in hits]
+
+
 def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
@@ -214,7 +226,7 @@ def _branch_refusals(task_id: int, again: bool = False) -> list[str]:
         out.append(f"Repo nur mit deinem Klick: {', '.join(hit)}")
     if unknown:
         out.append("autopilot.click_repos nennt unbekannte Repos")
-    return out + _diff_refusals(task_id, changed)
+    return out + _diff_refusals(task_id, changed) + _click_refusals(task_id, st, changed)
 
 
 def _chat_refusals(task_id: int, since: Optional[float], now: float) -> list[str]:
@@ -270,6 +282,8 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
         touches = []
     if hit := (set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"]):
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
+    if (adviser := click_rules.advisor()) and any(s["role"] == adviser for s in ran):
+        out.append(f"{mirror._role_label(adviser)} war beteiligt")
     if task.get("paused_reason") or task.get("user_paused_at"):
         out.append("pausiert")
     out += _branch_refusals(task["id"], again)

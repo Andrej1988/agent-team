@@ -438,7 +438,8 @@ Where a task lists "the user's buttons", also predict their answer: "answer"
 "replannote" the German text you would send, else "", "why": one plain German
 sentence with what you checked, "touches": every one that the step or what
 follows directly from it touches, out of "money" (real money), "live_data"
-(writes to live data), "delete", "legal" (texts with legal meaning),
+(writes to live data), "delete", "legal" (legal texts, claims, advertising),
+"source" (a new data source or other fetching), "privacy" (personal data),
 "rollout", "credentials", "publish" (anything leaves this server); [] = you
 checked, none}}. This is a trial: nothing is carried out,
 the prediction is only compared with what the user then does. Predict only
@@ -481,10 +482,17 @@ rolled out:
   - "delete": something that cannot be restored: user data, backups, volumes, history (not
     wrong rows that a job writes again or that are saved first)
   - "live_data": existing live data corrected by hand, script or migration
-  - "legal": texts with legal meaning
+  - "legal": what can bring the owner into legal trouble: a text with legal meaning
+    (privacy policy, imprint, terms, notices, consent), advertising or income, a claim
+    about health, organic origin or "the cheapest", someone else's logos, pictures, texts
+  - "source": a site, page, interface or feed the project does not fetch from today, one
+    that is switched off, fetching more often, faster or more, a way around a block, a
+    login or a robots rule (not: reading better what is already fetched)
+  - "privacy": new personal data, a new use of it, keeping it longer, a new recipient, new
+    storage on the visitor's device
   - "publish": something leaves this server for others (not the release's own git push)
-  For "money", "costs", "security" and "delete": in doubt name it, these are the user's.
-  A price or product that is wrong in the app is none of these four. Wrong or missing data
+  For all of them except "live_data": in doubt name it, these are the user's.
+  A price or product that is wrong in the app, or read wrongly, is none of them. Wrong or missing data
   that users see now is clearly needed work: put it first."""
 
 AUTO = """"auto": null, or — only when it is clearly

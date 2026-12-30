@@ -418,6 +418,23 @@ def test_state_and_diff_survive_bytes_that_are_not_utf8(system):
     assert "scan.pdf" in system.state_path(22).with_suffix(".diff").read_text()
 
 
+def test_new_internet_addresses_of_a_branch(system):
+    swing = system.main_root / "swing"
+    (swing / "old.py").write_text('A = "https://www.known.de/x"\nB = r"media\\.known\\.de/y"\n')
+    (swing / "notes.md").write_text("never use banned.de\n")
+    git(swing, "add", "-A")
+    git(swing, "commit", "-qm", "sources")
+    tree = workspace.ensure(system, 5, ["swing"]) / "swing"
+    (tree / "old.py").write_text('A = "https://www.known.de/z"\nB = "https://media.known.de/z"\nC = "https://banned.de/a"  # see hint.de\n')
+    (tree / "README.md").write_text("https://readme.de\n")
+    (tree / "tests").mkdir()
+    (tree / "tests" / "test_x.py").write_text('U = "https://fixture.de"\n')
+    workspace.commit(system, 5, "x", ENV)
+    st = workspace.write_state(system, 5)
+    assert st["repos"]["swing"]["new_hosts"] == [["banned.de", "old.py"]]
+    assert workspace.read_state(system, 5)["repos"]["swing"]["new_hosts"] == [["banned.de", "old.py"]]
+
+
 def test_done_cleanup_keeps_a_worktree_with_unsaved_work(system):
     """Done task: `force=False` keeps a worktree with untracked or changed
     files (and its branch); ignored files such as caches do not block."""

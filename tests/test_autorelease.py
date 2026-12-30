@@ -54,7 +54,7 @@ def ready(title="Export repariert", touches=("live_data",), **branch):
             *(("pending", None, None) if seq == 3 else ("done", "pass", iso(4 - seq))))
     projects.register_task_channel("demo", tid, title)
     say(tid, (2, "busy", {"busy": True}), (1.9, "busy", {"busy": False}))
-    state(tid, **{"repos": {REPO: {"ahead": 1, "unsaved": False}, ".": {"ahead": 0}}, "pending": True, "applied": None,
+    state(tid, **{"repos": {REPO: {"ahead": 1, "unsaved": False, "new_hosts": []}, ".": {"ahead": 0}}, "pending": True, "applied": None,
                   "suites_evidence": OK, **branch})
     diff(tid)
     return tid
@@ -495,7 +495,7 @@ def guide(tid, path, *lines):
     (".claude/skills/app-test/.env", "A=1", False), (".claude/settings.json", "x", False), (".agents/team/team.yaml", "x", False),
     (".claude/agents/reviewer.md", "x", False), ("CLAUDE.md", "x", False)])
 def test_a_guide_for_agents_holds_nothing_up(on, path, line, good):
-    tid = ready(repos={REPO: {"ahead": 1, "unsaved": False}, ".": {"ahead": 1, "unsaved": False}})
+    tid = ready(repos={REPO: {"ahead": 1, "unsaved": False, "new_hosts": []}, ".": {"ahead": 1, "unsaved": False, "new_hosts": []}})
     guide(tid, path, line)
     assert (why(tid) == "") is good, why(tid)
 
