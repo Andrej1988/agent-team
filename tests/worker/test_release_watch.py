@@ -209,6 +209,20 @@ def test_a_correction_without_proof_is_rolled_back(kit):
     assert kit.done[0].ev["release"]["rolled_back"] == ["fetch"] and "- DAT-2: x" in kit.runs[0]
 
 
+def test_a_correction_shown_only_later_stays_live(kit):
+    from datetime import datetime, timedelta
+    when = (datetime.now(stage_result.BERLIN) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M")
+    kit.agent = lambda cwd: kit.docker.deploy()
+    kit.result = "# Stage result\n```json\n" + json.dumps({"verdict": "pass", "summary": "ok", "findings": [
+        {"id": "DAT-2", "severity": "high", "text": "x", "resolved": False, "proof_from": when}]}) + "\n```"
+    plan = kit.plan
+    kit.plan = lambda *a, **k: (plan(*a, **k), kit.stages[0].update(
+        findings=[{"id": "DAT-2", "severity": "high", "text": "x", "resolved": False, "by_release": True}]))[0]
+    release(kit)
+    assert kit.done[0].ev["release"]["ok"] and kit.docker.c["fetch"]["Image"] == "sha256:new"
+    assert pipeline.PROOF_LATER_RULE in kit.runs[0]
+
+
 def test_the_users_release_stays_as_it_was(kit):
     kit.agent, kit.result = lambda cwd: kit.docker.deploy(), section("fail")
     release(kit, by=None)

@@ -1002,6 +1002,41 @@ def changed_tests_note(lay: workspace.Layout, tid: int, most: int = 60) -> str:
     return f"{CHANGED_TESTS_RULE}\n" + untrusted.block("\n".join(rows)) if rows else ""
 
 
+def new_places(lay: workspace.Layout, tid: int) -> list[str]:
+    """One line per folder or file at the top of a repo that only this task
+    brings. Raises ``GitError`` where git cannot tell."""
+    out = []
+    for name, p in workspace.worktrees(lay, tid):
+        base = workspace._git(p, "merge-base", workspace.live_branch(workspace._main_repo(lay, name)), "HEAD").strip()
+        known = set(workspace._git(p, "ls-tree", "--name-only", "-z", base).split("\0"))
+        new: dict[str, int] = {}
+        for f in workspace._git(p, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", f"{base}..HEAD").split("\0"):
+            top, slash, _ = f.partition("/")
+            if top and top not in known:
+                new[top + slash] = new.get(top + slash, 0) + 1
+        out += [f"- {name or '.'}: {top} ({n} file{'s' if n != 1 else ''})" for top, n in sorted(new.items())]
+    return out
+
+
+NEW_PLACES_RULE = """### New at the top of a repo (binding)
+Code made this list from git: folders and files at the top level that were not there before the task. They are committed
+and go live with "Übernehmen", whatever an earlier stage says. Look at each one. What the task needs is fine: name it
+and why. A scratch copy, an old version, a dump, screenshots or probe output is a finding of severity `high`, and your
+verdict is `fail`; do not pass with a note that somebody removes it by hand."""
+
+
+def new_places_note(lay: workspace.Layout, tid: int, most: int = 40) -> str:
+    """For the final review; never raises."""
+    try:
+        rows = new_places(lay, tid)
+    except Exception:  # noqa: BLE001 — the review looks for itself
+        log.exception("[task %s] new files not readable", tid)
+        rows = ["(not readable: find them yourself in the diff)"]
+    if len(rows) > most:
+        rows = [*rows[:most], f"… and {len(rows) - most} more, see the diff"]
+    return f"{NEW_PLACES_RULE}\n" + untrusted.block("\n".join(rows)) if rows else ""
+
+
 def _docs_only_safe(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
     try:
         return docs_only(lay, tid, key, path)

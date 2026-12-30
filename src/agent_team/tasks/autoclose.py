@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .. import projects, triggers
-from . import agent_roles, mirror
+from . import agent_roles, mirror, stage_result
 from . import db as tasks_db
 
 QUIET_S = 3600.0        # nothing happened in the task chat for this long
@@ -228,7 +228,43 @@ def corrected(stages: list[dict]) -> set[str]:
                     out.add(f["id"])
             else:
                 out.discard(f.get("id"))
-                (owed.add if f.get("by_release") else owed.discard)(f.get("id"))
+                (owed.add if f.get("by_release") or release and f.get("proof_from") else owed.discard)(f.get("id"))
+    return out
+
+
+def unproven(stages: list[dict]) -> dict[str, tuple[int, datetime]]:
+    """id -> (stage, when it can be looked at) for what a passed release could not show yet."""
+    out: dict[str, tuple[int, datetime]] = {}
+    for s in sorted((s for s in stages if s["status"] == "done"), key=lambda s: s["seq"]):
+        for f in s.get("findings") or []:
+            if not isinstance(f, dict) or not f.get("id"):
+                continue
+            when = stage_result.proof_from(f)
+            if when and s["role"] in agent_roles.CONFIRM_ROLES and s.get("verdict") == "pass":
+                out[f["id"]] = (s["seq"], when)
+            elif f.get("resolved"):
+                out.pop(f["id"], None)
+    return out
+
+
+def proof_due(stages: list[dict]) -> Optional[datetime]:
+    """When everything that is still to be shown can be looked at; None = nothing is."""
+    return max((when for _, when in unproven(stages).values()), default=None)
+
+
+def open_findings(stages: list[dict]) -> list[tuple[dict, dict]]:
+    """(stage, finding) that somebody still has to look at. Whatever its
+    severity, one without its proof counts, once, as the release named it."""
+    gone, later = corrected(stages), unproven(stages)
+    out = []
+    for s in stages:
+        for f in s.get("findings") or []:
+            if not isinstance(f, dict) or f.get("resolved") or f.get("id") in gone:
+                continue
+            seq = later.get(f.get("id"), (None,))[0]
+            if s["seq"] == seq or (str(f.get("severity") or "").lower() in OPEN_SEVERITIES
+                                   and (seq is None or s["seq"] > seq)):
+                out.append((s, f))
     return out
 
 
@@ -314,18 +350,26 @@ def _chat_refusals(channel: str, summary_at: Optional[float], now: float) -> lis
     return out
 
 
-def _finding_refusals(stages: list[dict], tasks: dict) -> list[str]:
+def _finding_refusals(stages: list[dict], tasks: dict, now: Optional[float] = None) -> list[str]:
     """What the last review, or a stage after it, still names as unresolved.
     Older findings are the review's business: it passed knowing them. A
-    medium one may have a follow-up task or be settled since, a worse one stays the user's."""
-    gone = corrected(stages)
+    medium one may have a follow-up task or be settled since, a worse one stays
+    the user's, unless only its proof was missing and the lead has seen it."""
+    later = unproven(stages)
     gates = [s["seq"] for s in stages if s["status"] == "done" and s["role"] in agent_roles.GATE_ROLES]
     last = max(gates, default=0)
-    n = sum(1 for s in stages if s["status"] == "done" and s["seq"] >= last for f in s.get("findings") or []
-            if isinstance(f, dict) and not f.get("resolved") and f.get("id") not in gone
-            and str(f.get("severity") or "").lower() in OPEN_SEVERITIES
-            and (str(f.get("severity")).lower() in ("high", "critical") or finding_label(s["seq"], f) not in tasks))
-    return [f"offene Befunde im letzten Review oder danach ({n})"] if n else []
+
+    def taken(s: dict, f: dict) -> bool:
+        how = tasks.get(finding_label(s["seq"], f))
+        if str(f.get("severity")).lower() in ("high", "critical"):
+            return isinstance(how, str) and later.get(f.get("id"), (None,))[0] == s["seq"]
+        return how is not None
+
+    n = sum(1 for s, f in open_findings(stages) if s["status"] == "done" and s["seq"] >= last and not taken(s, f))
+    out = [f"offene Befunde im letzten Review oder danach ({n})"] if n else []
+    if (due := proof_due(stages)) and due.timestamp() > (time.time() if now is None else now):
+        out.append(f"der Nachweis nach dem Rollout ist erst ab {due:%d.%m. %H:%M} möglich")
+    return out
 
 
 def _branch_refusals(task_id: int, stages: list[dict]) -> list[str]:
@@ -382,7 +426,7 @@ def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = 
     ok, _ = tasks_db._finish_rule(stages) if stages else (False, "")
     if unfinished or not ok:
         out.append("nicht alle Stufen sind fertig und bestanden")
-    out += _finding_refusals(stages, tasks)
+    out += _finding_refusals(stages, tasks, now)
     out += _repo_refusals(task)
     out += _branch_refusals(tid, stages)
     if (triggers.web_dir(projects.current()) / "worktrees" / f"{tid}.apply").exists():

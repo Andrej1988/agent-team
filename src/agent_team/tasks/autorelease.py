@@ -296,9 +296,12 @@ def _settle(lead: str) -> None:
         title = f"#{tid} {task['title']}" if task else f"#{tid}"
         if s["status"] == "done" and s["verdict"] == "pass":
             autoclose.record("released", task=tid, title=task["title"])
+            due = autoclose.proof_due(tasks_db.list_stages(tid))
+            later = (f" Der Nachweis, dass es wirkt, ist erst ab {due:%d.%m. %H:%M} möglich; bis dahin bleibt der Task offen."
+                     if due else "")
             mirror._post(lead, "alert", {"title": f"Selbst ausgerollt: {title}"[:200], "source": "autopilot", "level": "info",
                                          "text": f"{s['summary'] or 'Die Release-Stufe ist bestanden.'}\n\nDanach geprüft: "
-                                                 "Alle Dienste laufen.", "buttons": _goto(tid)})
+                                                 f"Alle Dienste laufen.{later}", "buttons": _goto(tid)})
             continue
         why = (s["summary"] if s["status"] == "done" else s["error"]) or "ohne Angabe"
         early = s["status"] == "failed" and why.startswith(stage_result.NOTHING_YET)

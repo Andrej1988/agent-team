@@ -292,6 +292,12 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   nicht auf. Die Release-Stufe muss ihn danach mit derselben ID als behoben
   melden und sagen, was sie gesehen hat; sonst zählt sie als gescheitert
   (`db._release_gate`), mit Rückweg wie unten.
+  **Nachweis erst später möglich** (es braucht erst den nächsten Lauf eines Dienstes):
+  Die Release-Stufe lässt den Befund offen und nennt mit `"proof_from"` Datum und
+  Uhrzeit, höchstens sieben Tage voraus. Laufen alle Dienste, bleibt der Rollout
+  live und der Schalter an. Der Task bleibt offen; ab dem Zeitpunkt legt die
+  Web-App ihn dem Lead vor (`autoclose.proof_due`), und geschlossen wird er nur
+  mit dem Nachweis. Ohne brauchbare Zeit zählt der Befund als nicht behoben.
   Solange er den Rollout selbst startet, kommen dafür keine Karte des Leads, kein
   Eintrag in der Inbox und kein Push (`autorelease.pending`); spricht später etwas
   dagegen, erscheinen sie wieder. Die Karte nennt dann den Grund.

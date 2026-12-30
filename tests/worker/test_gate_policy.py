@@ -471,6 +471,17 @@ def test_the_reviewer_hears_which_old_tests_changed(system):
     assert note.startswith("### Existing tests") and f"{f} (deleted)" in note
 
 
+def test_leftovers_at_the_top_of_a_repo_reach_the_final_review(system):
+    ws = change(system, 65, {"app.py": "x = 1\n", "tests/test_more.py": "def test_y():\n    pass\n"})
+    top = {f.split("/")[0] for f in FILES}
+    assert [r for r in test_gate.new_places(system, 65) if "tests" in top] == []
+    change(system, 66, {".old-check/a.py": "x = 1\n", ".old-check/sub/b.py": "x = 1\n", "dump.txt": "x\n"})
+    assert test_gate.new_places(system, 66) == ["- app: .old-check/ (2 files)", "- app: dump.txt (1 file)"]
+    note = test_gate.new_places_note(system, 66)
+    assert note.startswith("### New at the top") and ".old-check/ (2 files)" in note
+    assert test_gate.new_places_note(system, 65) == "" and ws
+
+
 def test_unreadable_test_changes_are_said(system, monkeypatch):
     def broken(*_a):
         raise workspace.GitError("x")

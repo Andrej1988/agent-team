@@ -235,6 +235,11 @@ input. Judge from the evidence whether it belongs to the commit you review.""",
 
 
 # For every stage that works: who corrects a red test is rarely the one who wrote it.
+SCRATCH_RULE = """### Scratch files stay out of the repo (binding)
+Everything in your working folder is committed with this stage. Put comparison copies, old versions, screenshots,
+dumps and probe scripts under /tmp, and delete before you end what landed in the folder all the same."""
+
+
 RED_TEST_RULES = """### A test is red (binding, also when your goal says to make it green)
 Find the cause before you change anything, and name it in `summary` for each red test, with what you saw:
 - the code is wrong: correct the code, the test stays as it is;
@@ -645,6 +650,14 @@ step that corrects it (a prepared script, a rebuild): keep the finding with `"re
 something nobody has tested, or for a step the release goal does not name."""
 
 
+# A rollout that ran fine was taken back because its proof needed the next run of a job.
+PROOF_LATER_RULE = """Everything runs with the new code, but only a job that has yet to run can show the correction (a scheduled fetch, the
+next booklet): first look for a proof you may do now without risk. If there is none, keep `"resolved": false`, add
+`"proof_from": "YYYY-MM-DDTHH:MM"` (Europe/Berlin, when that job is over plus a little reserve, at most 7 days ahead),
+write into the text what to look at then, and end with `pass`, not `wait`: the rollout stays live and is checked at that
+time. Never use it when you already see that something is wrong, or when you could look now and did not."""
+
+
 def by_release_notes(stage: dict, stages: list[dict]) -> list[str]:
     owes = release_owes(stages, stage["seq"])
     if not owes:
@@ -652,6 +665,7 @@ def by_release_notes(stage: dict, stages: list[dict]) -> list[str]:
     return ["### Findings this release has to correct",
             "Look at each one live after the rollout. Put it into your `findings` with the same id: `\"resolved\": true` "
             "and what you saw (query, number) only when it is really gone, else `false`. One you leave out counts as not corrected.",
+            PROOF_LATER_RULE,
             *(f"- {i}: {' '.join(text.split())[:600]}" for i, text in owes.items()), ""]
 
 
@@ -706,6 +720,8 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
             # (e.g. a shared test DB no bot uses).
             lines += ["Exceptions (team.yaml, binding as well):"] + [f"- {a}" for a in hands_off_allow]
         lines += [""]
+    if role.kind == KIND_IMPLEMENT:
+        lines += [SCRATCH_RULE, ""]
     if role.id in confirm_roles:
         lines += release_notes(stage, stages)
         lines += [_RELEASE_COMMIT_RULES.format(id=task["id"], title=task.get("title") or ""), ""]

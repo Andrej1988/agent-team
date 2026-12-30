@@ -21,11 +21,13 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from . import red_lines
 
+BERLIN = ZoneInfo("Europe/Berlin")
 STAGE_RESULT_MARKER = "# Stage result"
 PLAN_MARKER = "# Plan"
 
@@ -261,6 +263,8 @@ def _normalise_findings(v: Any, role_prefix: str = "F") -> list[dict]:
             "resolved": bool(item.get("resolved", False)),
             # Still true, but no more work: the release stage itself corrects it.
             **({"by_release": True} if item.get("by_release") is True else {}),
+            # The release is live, what shows it only comes later.
+            **({"proof_from": when} if (when := _proof_time(item)) else {}),
         })
     return out
 
@@ -279,9 +283,27 @@ def release_owes(stages: list[dict], seq: int) -> dict[str, str]:
     return out
 
 
+PROOF_MAX_DAYS = 7
+_PROOF_SLACK = timedelta(hours=1)   # the worker asks first, the backend minutes later
+
+
+def proof_from(finding: dict) -> Optional[datetime]:
+    """When an open finding can be looked at (a job has to run first), or None."""
+    when = _datetime(finding.get("proof_from")) if not finding.get("resolved") else None
+    return when and (when if when.tzinfo else when.replace(tzinfo=BERLIN)).astimezone(BERLIN)
+
+
+def _proof_time(item: dict) -> str:
+    """``proof_from`` as it is stored; "" for a time that the app cannot use:
+    such a finding counts as not corrected."""
+    when, now = proof_from(item), datetime.now(BERLIN)
+    ok = when and now - _PROOF_SLACK <= when <= now + timedelta(days=PROOF_MAX_DAYS) + _PROOF_SLACK
+    return when.isoformat(timespec="minutes") if ok else ""
+
+
 def not_corrected(owes: dict[str, str], findings: list[dict]) -> list[str]:
-    """Ids of ``owes`` that the release did not report as resolved."""
-    state = {f.get("id"): bool(f.get("resolved")) for f in findings if isinstance(f, dict)}
+    """Ids of ``owes`` that the release reports neither as resolved nor as provable only later."""
+    state = {f.get("id"): bool(f.get("resolved")) or proof_from(f) is not None for f in findings if isinstance(f, dict)}
     return sorted(i for i in owes if not state.get(i))
 
 

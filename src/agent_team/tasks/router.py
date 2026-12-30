@@ -524,13 +524,14 @@ def closeout():
                 continue   # the autopilot measures again first; the user's card only when that fails
         except Exception:  # noqa: BLE001 — in doubt the user's card
             pass
-        gone = autoclose.corrected(stages)
+        due = autoclose.proof_due(stages)
+        if t["status"] == "done" and due and due.timestamp() > time.time():
+            continue   # rolled out, the proof comes later: nothing to judge before
         findings = [{"stage": s["seq"], "role": s["role"], "id": f.get("id"), "severity": f.get("severity"),
                      "label": autoclose.finding_label(s["seq"], f),
-                     "text": str(f.get("text") or "")[:600]}
-                    for s in stages for f in (s.get("findings") or [])
-                    if isinstance(f, dict) and not f.get("resolved") and f.get("id") not in gone
-                    and str(f.get("severity") or "").lower() in autoclose.OPEN_SEVERITIES]
+                     "text": ("Nach dem Rollout noch nicht nachgewiesen, jetzt möglich: " if f.get("proof_from") else "")
+                             + str(f.get("text") or "")[:600]}
+                    for s, f in autoclose.open_findings(stages)]
         last = next((s for s in reversed(stages) if s["status"] == "done"), None)
         events = list(chatlog.iter_tail(channel))
         wt = mirror.worktree_state(t["id"]) or {}

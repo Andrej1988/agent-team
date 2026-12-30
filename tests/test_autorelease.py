@@ -427,6 +427,59 @@ def test_the_release_has_to_prove_the_correction(on, findings, good):
     assert autoclose._finding_refusals(db.list_stages(tid), {}) == [] or not good
 
 
+def in_hours(h):
+    from datetime import datetime, timedelta
+    return (datetime.now(stage_result.BERLIN) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")
+
+
+def finish(tid, **f):
+    out = "# Stage result\n```json\n" + json.dumps({"verdict": "pass", "summary": "ok", "findings": [
+        {"id": "DAT-2", "severity": "high", "text": "zeigt erst der nächste Lauf", "resolved": False, **f}]}) + "\n```"
+    db.complete_stage(tid, 3, 1, out, {"release": {"ok": True, "text": ""}})
+    return db.list_stages(tid)[2]
+
+
+@pytest.mark.parametrize("when", ["heute Abend", in_hours(-5), in_hours(24 * 30), ""])
+def test_a_proof_without_a_usable_time_is_none(on, when):
+    tid = ready()
+    found(tid, 2, by_release=True)
+    autorelease.tick()
+    assert finish(tid, proof_from=when)["verdict"] == "fail"
+
+
+def test_a_proof_that_only_a_later_job_can_give(on):
+    tid = ready()
+    found(tid, 2, by_release=True, severity="low")
+    autorelease.tick()
+    assert finish(tid, proof_from=in_hours(6), severity="low")["verdict"] == "pass"
+    autorelease.tick()                                              # settles it: stays live, the switch stays on
+    assert autoclose.load_config()["release"] and autoclose.audit()[-1]["event"] == "released"
+    assert any("Der Nachweis" in str(p) for p in on.posts)
+    closeout = lambda: [r for r in on.client.get("/p/demo/api/tasks/closeout").json() if r["id"] == tid]  # noqa: E731
+    stages = db.list_stages(tid)
+    label = autoclose.finding_label(3, {"id": "DAT-2"})
+    assert closeout() == []                                         # nothing to judge yet
+    assert any("erst ab" in x for x in autoclose._finding_refusals(stages, {label: "gesehen"}))
+    sql("UPDATE task_stages SET findings_json=replace(findings_json, ?, ?) WHERE task_id=? AND seq=3",
+        stages[2]["findings"][0]["proof_from"], in_hours(-1), tid)
+    stages = db.list_stages(tid)
+    (row,) = closeout()
+    assert [f["label"] for f in row["open_findings"]] == [label] and "jetzt möglich" in row["open_findings"][0]["text"]
+    assert autoclose._finding_refusals(stages, {}) != []            # low, and still open without its proof
+    assert autoclose._finding_refusals(stages, {label: "gesehen"}) == []
+
+
+def test_a_severe_one_needs_the_proof_not_a_follow_up(on):
+    tid = ready()
+    found(tid, 2, by_release=True)
+    autorelease.tick()
+    finish(tid, proof_from=in_hours(0))
+    stages, label = db.list_stages(tid), autoclose.finding_label(3, {"id": "DAT-2"})
+    later = 9e9
+    assert autoclose._finding_refusals(stages, {label: {"id": 7}}, later) != []
+    assert autoclose._finding_refusals(stages, {label: "gesehen"}, later) == []
+
+
 def test_the_users_card_says_why_the_autopilot_leaves_it(on):
     tid = ready()
     found(tid, 2)

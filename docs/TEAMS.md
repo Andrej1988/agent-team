@@ -290,6 +290,11 @@ eine Liste der bestehenden Tests, die der Task gekürzt, gelöscht oder
 übersprungen hat (`test_gate.changed_tests`, aus Git), und lässt keinen davon
 ohne Begründung durch. Die Liste macht Code, das Urteil fällt der Agent.
 
+**Vergessene Dateien:** Ebenso bekommt sie eine Liste der Ordner und Dateien, die
+ein Task ganz oben in einem Repo neu anlegt (`test_gate.new_places`). Eine
+Vergleichskopie oder Testausgabe dort heißt „nicht bestanden“; umsetzende Stufen
+sollen solche Dateien nach `/tmp` legen (`pipeline.SCRATCH_RULE`).
+
 Ob die Tests grün sind, entscheidet Code, nicht der Agent (`worker/suites.py`,
 `worker/test_gate.py`). Immer die **ganze** Suite eines Repos — ein Test, der
 nicht läuft, kann nicht rot werden.
