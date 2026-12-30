@@ -292,6 +292,13 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   nicht auf. Die Release-Stufe muss ihn danach mit derselben ID als behoben
   melden und sagen, was sie gesehen hat; sonst zählt sie als gescheitert
   (`db._release_gate`), mit Rückweg wie unten.
+  **Zweiter Versuch:** Ist sein erster Rollout gescheitert, der alte Stand sauber
+  zurück und danach wieder eine Prüfung bestanden, darf er es genau einmal noch
+  versuchen (`_second_try`), auch wenn der Code schon übernommen ist. Danach
+  wartet der Task auf den User.
+  **Anleitungen** unter `.claude/skills/` halten einen Rollout nicht auf, auch ohne
+  Test-Suite. Alles andere unter `.claude/` und `.agents/` bleibt beim User, ebenso
+  eine Anleitung, die Rechte oder Hooks setzt (`hooks:`, `allowed-tools:` …).
   **Nachweis erst später möglich** (es braucht erst den nächsten Lauf eines Dienstes):
   Die Release-Stufe lässt den Befund offen und nennt mit `"proof_from"` Datum und
   Uhrzeit, höchstens sieben Tage voraus. Laufen alle Dienste, bleibt der Rollout

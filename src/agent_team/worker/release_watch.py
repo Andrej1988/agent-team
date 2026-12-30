@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from ..tasks import stage_result
 from .docker_gc import Runner, Unreadable, _call, _inspect, _run
 
 LABEL = "com.docker.compose."
@@ -191,11 +192,11 @@ def finish(path: Path, roots: Iterable[str], outcome: str, run: Runner = _run,
         except Unreadable as e:
             left = {"Prüfung": str(e)}
         text.append(f"Zurück auf dem alten Stand: {', '.join(done)}.")
-        text.append("Danach laufen wieder alle Dienste." if not left else
+        text.append(stage_result.ALL_BACK if not left else
                     "ACHTUNG, danach noch nicht in Ordnung: " + "; ".join(f"{n} {w}" for n, w in sorted(left.items())) + ".")
         text.append("Der neue Code liegt weiter im Live-Ordner: Wer von dort neu baut, rollt ihn wieder aus.")
     elif not errors:
-        text.append("Kein Dienst lief mit einem neuen Image, es gab nichts zurückzusetzen.")
+        text.append(stage_result.NOTHING_BACK)
     if errors:
         text.append("ACHTUNG, Zurücksetzen gescheitert: " + "; ".join(errors)[:600] + ".")
     path.unlink(missing_ok=True)

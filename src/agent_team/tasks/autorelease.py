@@ -44,7 +44,7 @@ _LEGAL = re.compile(r"datenschutz|impressum|nutzungsbeding|(^|[/_-])agb([/_.-]|$
 # Changed files that stay the user's: (what the user reads, pattern).
 LOCKED = (
     ("Einstellungen oder Infrastruktur", r"(^|/)(\.env[^/]*|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|Caddyfile|nginx[^/]*|"
-                                         r"crontab|\.github/.*|\.agents/.*|\.claude/.*)$"),
+                                         r"crontab|\.github/.*|\.agents/.*|\.claude/(?!skills/).*)$"),
     ("neue oder andere Abhängigkeiten", r"(^|/)(requirements[^/]*\.(txt|in)|pyproject\.toml|poetry\.lock|uv\.lock|package(-lock)?\.json|"
                                         r"yarn\.lock|pnpm-lock\.yaml)$"),
     ("Datenbank-Schema", r"(^|/)(migrations?|alembic)/"),
@@ -57,6 +57,10 @@ LOCKED_LINES = (
                          r"|SCHEMA_VERSION|\buser_version\b"),
     ("Löschen von Daten", r"\bDELETE\s+FROM\b|\bTRUNCATE\b|\brmtree\b"),
 )
+
+# A skill is a guide that agents read. What it may do by itself is a setting.
+_SKILL = re.compile(r"^\.claude/skills/[^/]+/.", re.I)
+_SKILL_RIGHTS = re.compile(r"""^[+-]\s*["']?(hooks|allowed-?tools|disallowed-?tools|permissions?|permission-?mode)["']?\s*:""", re.I)
 
 
 # The user's words that this is not to go live yet.
@@ -104,6 +108,33 @@ def _waiting(task: dict, stages: list[dict]) -> Optional[dict]:
     return pending[0]
 
 
+def _second_try(before: list[dict]) -> bool:
+    """One release of this task failed, the autopilot had started it (so it had
+    passed every check here), the old state is back, and a gate passed since."""
+    tried = [s for s in before if s["role"] in agent_roles.CONFIRM_ROLES and s["status"] != "skipped"]
+    return (len(tried) == 1 and tried[0].get("released_by") == stage_result.BY_AUTOPILOT
+            and tried[0]["status"] == "done" and tried[0].get("verdict") == "fail" and stage_result.put_back(tried[0])
+            and any(s["role"] in agent_roles.GATE_ROLES and s["status"] == "done" and s.get("verdict") == "pass"
+                    and s["seq"] > tried[0]["seq"] for s in before))
+
+
+def _only_guides(task_id: int) -> set[str]:
+    """Repos in which the task changed nothing but skills: no suite tests them."""
+    try:
+        diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return set()
+    paths: dict[str, list[str]] = {}
+    repo = ""
+    for line in diff.splitlines():
+        if line.startswith("##### "):
+            repo = line[6:].rsplit(" (", 1)[0]
+        elif line.startswith("diff --git "):
+            m = re.fullmatch(r"diff --git a/(.+) b/(.+)", line)
+            paths.setdefault(repo, []).extend(m.groups() if m else ("?",))
+    return {r for r, found in paths.items() if all(_SKILL.search(p) for p in found)}
+
+
 def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
@@ -138,6 +169,8 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
             new.add(name)
         elif line.startswith("@@"):
             head = False
+        elif name and not head and _SKILL.search(name) and _SKILL_RIGHTS.search(line):
+            hits.setdefault(LOCKED[0][0], name)
         elif name in sql and not head and line[:1] != "+" and not line.startswith("\\ No newline"):
             new.discard(name)       # not only added lines, or one cut in two by an odd line break
         elif name and not head and line[:1] in "+-" and line and not _TEST.search(name) and not _DOC.search(name):
@@ -155,7 +188,8 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
     return [f"ändert {what} ({path})" for what, path in hits.items()]
 
 
-def _branch_refusals(task_id: int) -> list[str]:
+def _branch_refusals(task_id: int, again: bool = False) -> list[str]:
+    """``again``: the change may be merged already, by the release that failed."""
     st = mirror.worktree_state(task_id) or {}
     repos = st.get("repos")
     if not isinstance(repos, dict) or not repos or any(not isinstance(r, dict) or r.get("error") for r in repos.values()):
@@ -166,12 +200,13 @@ def _branch_refusals(task_id: int) -> list[str]:
         return [APPLYING]
     changed = {n for n, r in repos.items() if r.get("ahead")}
     if not changed:
-        return ["keine Änderung im Task-Branch"]
+        return [] if again and st.get("applied") and st.get("pending") is False else ["keine Änderung im Task-Branch"]
     out = []
     tests = (st.get("suites_evidence") or {}).get("repos") or {}
-    if red := sorted(n for n in changed if (tests.get(n) or {}).get("ok") is not True):
+    guides = _only_guides(task_id)
+    if red := sorted(n for n in changed - guides if (tests.get(n) or {}).get("ok") is not True):
         out.append("kein grüner Testlauf für " + ", ".join(red))
-    known = {n: agent_roles.current().normalise_repo(n) for n in changed}
+    known = {n: agent_roles.current().normalise_repo(n) for n in changed - guides}
     if None in known.values():
         out.append("betroffene Repos unbekannt")
     click, unknown = agent_roles.current().click_repos()
@@ -215,7 +250,8 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     before = [s for s in stages if s["seq"] < stage["seq"]]
     if stage["attempt"]:
         out.append("der Rollout wurde schon einmal versucht")
-    if any(s["role"] in agent_roles.CONFIRM_ROLES and s["status"] != "skipped" for s in before):
+    again = _second_try(before)
+    if not again and any(s["role"] in agent_roles.CONFIRM_ROLES and s["status"] != "skipped" for s in before):
         out.append("der Task hatte schon einen Rollout")
     ran = [s for s in before if s["status"] != "skipped"]
     if not ran or any(s["status"] != "done" for s in ran):
@@ -236,7 +272,7 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
     if task.get("paused_reason") or task.get("user_paused_at"):
         out.append("pausiert")
-    out += _branch_refusals(task["id"])
+    out += _branch_refusals(task["id"], again)
     out += _chat_refusals(task["id"], max((autoclose._when(s.get("finished_at")) or 0 for s in ran), default=None), now)
     return out
 

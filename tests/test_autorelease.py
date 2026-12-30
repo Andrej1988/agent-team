@@ -427,6 +427,79 @@ def test_the_release_has_to_prove_the_correction(on, findings, good):
     assert autoclose._finding_refusals(db.list_stages(tid), {}) == [] or not good
 
 
+RESTORED = "Der Rollout ist nicht bestanden, die Dienste liefen aber. Zurück auf dem alten Stand: demo-web. " + stage_result.ALL_BACK
+
+
+def failed_once(on, text=RESTORED, gate="pass", merged=True):
+    """Its release failed; a new review and a new release stage follow."""
+    tid = ready()
+    assert autorelease.tick() == tid
+    end(tid, "pass", False, text)
+    autorelease.tick()
+    assert autoclose.set_release(True)      # the user switched it on again
+    for seq, role in ((4, "reviewer"), (5, "integration-ops")):
+        sql("INSERT INTO task_stages (task_id, seq, role, kind, goal, status, verdict, finished_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, 'x', ?, ?, ?, '', '')", tid, seq, role, "advise" if seq == 4 else "implement",
+            *(("pending", None, None) if seq == 5 else ("done", gate, iso(1))))
+    sql("UPDATE tasks SET status='plan_ready', updated_at=? WHERE id=?", iso(1), tid)
+    if merged:
+        state(tid, **{"repos": {REPO: {"ahead": 0, "unsaved": False}, ".": {"ahead": 0}}, "pending": False,
+                      "applied": [f"{REPO} → main abc"], "suites_evidence": OK})
+        diff(tid, "")
+    return tid
+
+
+def test_one_second_try_after_a_clean_way_back(on):
+    tid = failed_once(on)
+    assert why(tid) == "" and autorelease.tick() == tid
+    out = "# Stage result\n```json\n" + json.dumps({"verdict": "fail", "summary": "x"}) + "\n```"
+    db.complete_stage(tid, 5, 1, out, {"release": {"ok": False, "text": RESTORED}})
+    for seq, role in ((6, "reviewer"), (7, "integration-ops")):
+        sql("INSERT INTO task_stages (task_id, seq, role, kind, goal, status, verdict, finished_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'advise', 'x', ?, ?, ?, '', '')", tid, seq, role,
+            *(("pending", None, None) if seq == 7 else ("done", "pass", iso(1))))
+    sql("UPDATE tasks SET status='plan_ready' WHERE id=?", tid)
+    assert "hatte schon einen Rollout" in why(tid)      # no third one
+
+
+@pytest.mark.parametrize("text", ["Zurück: demo-web. ACHTUNG, danach noch nicht in Ordnung: demo-web fehlt.", "Unklar.",
+                                  "Nach dem Rollout: demo-web fehlt. " + stage_result.NOTHING_BACK])
+def test_no_second_try_while_the_old_state_is_not_back(on, text):
+    assert "hatte schon einen Rollout" in why(failed_once(on, text))
+
+
+def test_no_second_try_after_the_users_release_or_without_a_new_review(on):
+    tid = failed_once(on, gate="fail")
+    assert "hatte schon einen Rollout" in why(tid)
+    tid = failed_once(on)
+    sql("UPDATE task_stages SET released_by=NULL WHERE task_id=? AND seq=3", tid)
+    assert "hatte schon einen Rollout" in why(tid) and "keine Änderung" in why(tid)
+
+
+def test_a_second_try_with_new_work_is_checked_like_any_other(on):
+    tid = failed_once(on, merged=False)
+    assert why(tid) == ""
+    diff(tid, CODE + change("docker-compose.yml", "x"))
+    assert "Einstellungen" in why(tid)
+
+
+def guide(tid, path, *lines):
+    text = "".join(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n" + "".join(f"+{x}\n" for x in lines))
+    d = projects.current().control_dir / "worktrees" / f"{tid}.diff"
+    d.write_text(d.read_text() + f"##### . (main...task/{tid})\n a | 2 +-\n\n{text}")
+
+
+@pytest.mark.parametrize("path,line,good", [
+    (".claude/skills/app-test/SKILL.md", "Prüfe auch das Abzeichen.", True), (".claude/skills/app-test/scripts/look.py", "a = 1", True),
+    (".claude/skills/app-test/SKILL.md", "allowed-tools: Bash", False), (".claude/skills/app-test/SKILL.md", "hooks:", False),
+    (".claude/skills/app-test/.env", "A=1", False), (".claude/settings.json", "x", False), (".agents/team/team.yaml", "x", False),
+    (".claude/agents/reviewer.md", "x", False), ("CLAUDE.md", "x", False)])
+def test_a_guide_for_agents_holds_nothing_up(on, path, line, good):
+    tid = ready(repos={REPO: {"ahead": 1, "unsaved": False}, ".": {"ahead": 1, "unsaved": False}})
+    guide(tid, path, line)
+    assert (why(tid) == "") is good, why(tid)
+
+
 def in_hours(h):
     from datetime import datetime, timedelta
     return (datetime.now(stage_result.BERLIN) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")

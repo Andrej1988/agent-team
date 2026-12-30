@@ -283,6 +283,20 @@ def release_owes(stages: list[dict], seq: int) -> dict[str, str]:
     return out
 
 
+# What worker/release_watch.py says when the services are as they were before a failed release.
+ALL_BACK = "Danach laufen wieder alle Dienste."
+NOTHING_BACK = "Kein Dienst lief mit einem neuen Image, es gab nichts zurückzusetzen."
+
+
+def put_back(stage: dict) -> bool:
+    """Did a failed release leave the services as they were? By the finding
+    the backend adds last (db._release_gate), not by the agent's words."""
+    last = (stage.get("findings") or [None])[-1]
+    text = str(last.get("text") or "") if isinstance(last, dict) and last.get("id") == "ROLLOUT" else ""
+    ran = "die Dienste liefen aber" in text     # nothing to put back, but only because all is well
+    return "ACHTUNG" not in text and (ALL_BACK in text or ran and NOTHING_BACK in text)
+
+
 PROOF_MAX_DAYS = 7
 _PROOF_SLACK = timedelta(hours=1)   # the worker asks first, the backend minutes later
 
