@@ -87,22 +87,32 @@ def open_in(task: dict) -> list[str]:
     return [t for t in lines if (t in HOLD or t == UNKNOWN) and t not in seen]
 
 
-def only_advice(task: dict) -> bool:
-    """Open are only lines on which the advisor may say something first."""
-    return bool(red := open_in(task)) and set(red) <= set(ADVICE)
-
-
-def sentence(touches: list[str], found: Optional[dict] = None) -> str:
+def sentence(touches: list[str], found: Optional[dict] = None, most: int = 6) -> str:
     """For the user: why the task waits ("" = it does not). ``found``: what
-    the change contains, by line."""
+    the change contains, by line; ``most`` of it is spelled out."""
     found = found or {}
     named = ", ".join(TOUCHES[t] for t in touches if t in TOUCHES and t not in found)
     parts = [f"Der Plan berührt: {named}."] if named else []
     if seen := [x for t in touches for x in found.get(t) or []]:
-        parts.append(f"In der Änderung steckt: {'; '.join(seen[:6])}{' und mehr' if len(seen) > 6 else ''}.")
+        parts.append(f"In der Änderung steckt: {'; '.join(seen[:most])}{f' und {len(seen) - most} mehr' if len(seen) > most else ''}.")
     if UNKNOWN in touches:
         parts.append("Der Planer hat nicht klar angegeben, was der Plan berührt.")
     return " ".join(parts)
+
+
+def contains(task: dict) -> str:
+    """For the release: everything found in the change, also what the user let
+    through on the way. This click is about going live."""
+    found = (task.get("plan") or {}).get("found") or {}
+    return sentence([t for t in TOUCHES if t in found], found, most=20)
+
+
+def question(task: dict, red: list[str], release: bool) -> Optional[str]:
+    """Asked when the user taps on, None = nothing to ask. ``red``: the lines
+    the button lets through."""
+    found = (task.get("plan") or {}).get("found") or {}
+    says = [sentence([t for t in red if t not in found]), contains(task)] if release else [sentence(red, found)]
+    return " ".join([*filter(None, says), "Trotzdem ausrollen?" if release else "Trotzdem weiter?"]) if any(says) else None
 
 
 def reason(task: dict) -> str:

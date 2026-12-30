@@ -14,15 +14,17 @@ import re
 
 TEST = re.compile(r"(^|/)(tests?|__tests__|fixtures)/|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[a-z]+$", re.I)
 DOC = re.compile(r"\.(md|rst|txt)$", re.I)
+DATA = re.compile(r"\.json$", re.I)
 # Pictures, dumps and logs name hosts nobody talks to.
 _NO_CODE = re.compile(r"\.(svg|log|csv|lock)$", re.I)
 
 _COMMENT = re.compile(r"(^|\s)#(?![\w{!]).*$|(^|\s)//(?=\s|$).*$|^\s*(\*|/\*|--\s).*$|<!--.*?(-->|$)|\{#.*?(#\}|$)")
 _NAME = r"((?:[a-z0-9_-]+\\?\.)+"      # a dot may be escaped: hosts also stand in patterns
-_URL = re.compile(rf"(?:https?|wss?|ftp):\\?/\\?/(?:[^\s/@\"']*@)?(?:{_NAME}[a-z]{{2,}})|(\d{{1,3}}(?:\.\d{{1,3}}){{3}}))", re.I)
-_BARE = re.compile(rf"(?<![\w@./\\-]){_NAME}(?:de|com|net|org|eu|cloud|biz|dk|nl|ch|fr|uk|gov|edu))(?![\w(\[-]|\.\w|\s*=)", re.I)
+# In front of a domain may stand a placeholder: "https://{s}.tiles.net", f"{land}.shop.de".
+_URL = re.compile(rf"(?:https?|wss?|ftp):\\?/\\?/(?:[^\s/@\"']*@)?(?:[^\s/\"']*[}}*]\.)?(?:{_NAME}[a-z]{{2,}})|(\d{{1,3}}(?:\.\d{{1,3}}){{3}}))", re.I)
+_BARE = re.compile(rf"(?:(?<![\w@./\\-])|(?<=[}}*\"'`]\.)|(?<=[\"'`(=]//)){_NAME}(?:de|com|net|org|eu|cloud|biz|dk|nl|ch|fr|uk|gov|edu))(?![\w(\[-]|\.\w|\s*=)", re.I)
 # Endings that are also names of attributes: only in quotes or before a path.
-_QUOTED = re.compile(rf"""(?:(?<=["'`])|(?<=[\s(|?])(?=[^\s"']+/)){_NAME}(?:io|app|shop|dev|info|ai|at|me|co|tv|us|schwarz))(?=["'`/])""", re.I)
+_QUOTED = re.compile(rf"""(?:(?<=["'`])|(?<=["'`]//)|(?<=[\s(|?])(?=[^\s"']+/)){_NAME}(?:io|app|shop|dev|info|ai|at|me|co|tv|us|schwarz))(?=["'`/])""", re.I)
 _NOBODY = re.compile(r"(^|\.)(w3\.org|schema\.org|yaml\.org|example\.(com|org|net|de)|localhost)$|\.(local|internal|example|test|invalid|py|js|html)$")
 
 

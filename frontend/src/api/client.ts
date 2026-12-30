@@ -535,6 +535,8 @@ export interface Task {
   // Self-started task whose plan touches a red line the user has not let through yet.
   red_lines_open?: string[]
   red_lines_text?: string
+  // Found in the change itself (new address, legal text …), also what was let through before.
+  change_contains?: string
   // Per-task model overrides. null/'' = use worker env default
   // (WORKER_REFINE_MODEL / WORKER_EXECUTE_MODEL). The model ID also picks
   // the agent backend — see MODEL_OPTIONS in pages/Tasks.tsx.

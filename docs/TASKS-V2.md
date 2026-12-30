@@ -344,23 +344,26 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   2. nach jedem Plan: Der Planer nennt selbst, was der Plan berührt. Bei allem
      außer Live-Daten und Veröffentlichen und bei fehlender Angabe wartet ein selbst
      gestarteter Task vor der nächsten Stufe auf den Klick des Users; der Klick
-     gilt für das, was der Knopf nennt (`next:<task>:<stufe>:costs+security`),
-     Neues fragt wieder. Was ein früherer Plan genannt hat, bleibt auch nach einem
+     gilt für die Linien, die der Knopf nennt (`next:<task>:<stufe>:costs+security`),
+     eine andere Linie fragt wieder. Was ein früherer Plan genannt hat, bleibt auch nach einem
      neuen Plan stehen: Der Klick galt dem Weiterarbeiten, nicht dem Rollout;
   3. an der echten Änderung (`tasks/click_rules.py`), nach jeder Stufe und vor
      jedem Rollout, ohne dass ein Agent etwas zugeben muss: Internet-Adressen, die
      der Code des Repos vorher nicht kannte (`tasks/hosts.py`, der Worker vergleicht
      mit dem Ausgangsstand), und die Regeln des Projekts aus `click-rules.yaml` neben
-     `projects.yaml` (Format: Kopf von `click_rules.py`). Treffer halten einen selbst gestarteten Task an und lassen jeden
-     Rollout beim User. Die Datei wird jedes Mal neu gelesen; ist sie kaputt, rollt
-     nichts von selbst aus;
+     `projects.yaml` (Format: Kopf von `click_rules.py`). Treffer halten einen selbst
+     gestarteten Task einmal je Linie an und lassen jeden Rollout beim User; die Karte
+     vor dem Rollout nennt jeden Fund, auch schon durchgelassene. Die Datei wird jedes
+     Mal neu gelesen. Ist sie kaputt oder fehlt der Eintrag eines Projekts mit
+     `autopilot: {release: true}`, rollt nichts von selbst aus;
   4. in jeder Stufe jedes Tasks: feste Verbote im Auftrag (`RED_LINES`), im
      Zweifel fragt die Stufe. Fragen eines selbst gestarteten Tasks beantwortet
      nur der User.
   **Einschätzung vor dem Klick:** Nennt `click-rules.yaml` für das Projekt einen
   `advisor` (eine beratende Rolle, z. B. den Juristen), setzt die Web-App bei
   Rechtlichem, Datenquellen und Nutzerdaten eine Stufe dieser Rolle davor. Sie läuft
-  ohne Klick, ändert nichts, und die Karte danach zeigt ihre Antwort. War die Rolle
+  ohne Klick, ändert nichts, und die Karte danach zeigt ihre Antwort. Findet sich
+  später noch etwas anderes in der Änderung, wird sie dazu neu gefragt. War die Rolle
   an einem Task beteiligt, gibt der User den Rollout frei. Bei Tasks, deren Stufen
   der User alle selbst freigibt, kommt keine dazu.
   Pro Projekt in `projects.yaml`: `autopilot: {allow: [live_data],
@@ -369,7 +372,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   eine Anweisung, keine technische Wand; Stufen haben weiter Shell, Internet und
   Docker-Zugriff auf die Container ihres Projekts. Einen ersten Testabruf während
   einer Stufe findet 3 also erst danach. 3 sieht auch keine Adresse, die erst beim
-  Lauf zusammengesetzt wird, und nichts, was nicht im Diff steht (`.env`, Zeilen in
+  Lauf ganz zusammengesetzt wird, und nichts, was nicht im Diff steht (`.env`, Zeilen in
   der Datenbank).
 - **Offene Karten:** Sind beide Schalter an, geht der Lead auch die Karten durch,
   die schon im Lead-Chat stehen, so wie es der User täte (`lead.run_cards`,

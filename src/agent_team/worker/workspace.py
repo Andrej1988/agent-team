@@ -493,7 +493,7 @@ def new_hosts(lay: Layout, task_id: int) -> dict[str, Optional[list[list[str]]]]
                 old = set()
                 for hit in _git(main, "grep", "-IiE", "--null", "-e", rx, start, "--", ".", check=False).splitlines():
                     where, _, text = hit.partition("\0")
-                    if hosts.code(where):       # a host that only the docs name is not in use
+                    if hosts.code(where) and not hosts.DATA.search(where):     # named only in docs or data: not in use
                         old |= hosts.named(text)
                 found = {h: f for h, f in found.items() if h not in old}
             out[name or "."] = [[h, f] for h, f in found.items()]

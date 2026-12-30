@@ -70,6 +70,31 @@ def test_pull_request_mode_gates_before_the_review_and_again_only_for_changes(ki
     assert kit.done[-1].ev["suites"]["ran"] == ["app"]
 
 
+def test_the_web_app_can_look_into_the_change_when_the_result_arrives(kit):
+    seen = []
+    complete = kit.api.stage_complete
+
+    def arrives(*a):
+        seen.append((workspace.read_state(kit.ws, 7)["repos"]["app"], (kit.ws.control / "worktrees" / "7.diff").read_text()))
+        complete(*a)
+    kit.api.stage_complete = arrives
+
+    def work(cwd):
+        with open(f"{cwd}/app/a.py", "a", encoding="utf-8") as f:
+            f.write("URL = 'https://shop.de/x'\n")
+    kit.agent = work
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=1))
+    state, diff = seen[0]
+    assert state["ahead"] == 1 and state["new_hosts"] == [["shop.de", "a.py"]] and "https://shop.de/x" in diff
+
+
+def test_a_failing_commit_never_costs_the_result(kit, monkeypatch):
+    monkeypatch.setattr(workspace, "write_state", lambda *a: 1 / 0)
+    kit.agent = edits()
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=1))
+    assert len(kit.done) == 1 and not kit.failed
+
+
 def test_unfinished_work_is_not_measured(kit):
     kit.agent, kit.result = edits(), section("needs_input", questions=["?"])
     run(kit, kit.plan(IMPL, REVIEW))

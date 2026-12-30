@@ -323,7 +323,8 @@ export default function PipelinePanel({
   const savePlan = () => act(() => api.tasks.updatePlan(task.id, planBody()), () => setDirty(false))
   const redLines = task.red_lines_open ?? []
   const runNext = () => {
-    if (redLines.length && !confirm(`${task.red_lines_text} Trotzdem weiter?`)) return
+    const inside = [redLines.length ? task.red_lines_text : '', task.change_contains].filter(Boolean)
+    if (inside.length && !confirm(`${[...new Set(inside)].join(' ')} Trotzdem weiter?`)) return
     act(
       async () => {
         if (dirty) {

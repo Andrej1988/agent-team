@@ -17,8 +17,11 @@ to projects.yaml, where agents cannot write, read anew each time:
 "<repo>/<path>"; without them a rule sees all code, but no tests and no docs.
 Of the patterns ``added``, ``removed`` (fewer such lines than before),
 ``changed`` (one line each) and ``smaller``, ``larger`` (a setting's name; a
-limit that is gone counts too) one is enough; without any, the change of the
-file is.
+limit that is gone counts too, and one that is new for ``larger``) one is
+enough; without any, the change of the file is.
+
+A project whose autopilot rolls out by itself needs its entry, if only
+``{rules: []}``: a lost file or a typo must not pass for "nothing to ask".
 """
 
 from __future__ import annotations
@@ -107,12 +110,15 @@ def load() -> Rules:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except FileNotFoundError:
-        return Rules()
+        raw = {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
         raise ValueError(str(e)) from e
     if not isinstance(raw, dict):
         raise ValueError("click-rules.yaml is a mapping of projects")
-    return parse(raw.get(projects.current().id))
+    project = projects.current()
+    if raw.get(project.id) is None and project.autopilot_release:
+        raise ValueError(f"no entry for {project.id} in click-rules.yaml, but its autopilot rolls out by itself")
+    return parse(raw.get(project.id))
 
 
 def advisor() -> str:
@@ -149,15 +155,19 @@ def read(diff: str) -> list[Change]:
 
 def _numbers(rx: re.Pattern, lines: Iterable[str]) -> dict[str, list[float]]:
     out: dict[str, list[float]] = {}
+    setting = re.compile(rf"""\b(?P<name>\w*(?:{rx.pattern})\w*)["']?\s*(?::[^=\d]{{0,40}})?[:=]\s*"""
+                         r"""\(?(?P<value>-?\d[\d_]*(?:\.\d+)?)""", re.I)
     for line in lines:
-        if m := re.match(rf"""\W*(\w*(?:{rx.pattern})\w*)["']?\s*(?::[^=\d]*)?[:=]\s*(-?\d[\d_]*(?:\.\d+)?)""", line, re.I):
-            out.setdefault(m.group(1).lower(), []).append(float(m.group(2).replace("_", "")))
+        for m in setting.finditer(line):
+            out.setdefault(m["name"].lower(), []).append(float(m["value"].replace("_", "")))
     return out
 
 
 def _moved_by(rx: re.Pattern, gone: list[str], come: list[str], up: bool) -> bool:
-    """A limit went up (``up``) or down, or is gone."""
+    """A limit went up (``up``) or down, or is gone; a new maximum counts as up."""
     old, new = _numbers(rx, gone), _numbers(rx, come)
+    if up and set(new) - set(old):
+        return True
     for name, before in old.items():
         after = new.get(name, [])
         if len(after) < len(before) or any((b > a) if up else (b < a) for a, b in zip(before, after)):
@@ -183,22 +193,26 @@ def _matches(rule: Rule, c: Change, gone: list[str], come: list[str]) -> bool:
                 or rule.larger and _moved_by(rule.larger, gone, come, up=True))
 
 
+def _moved(changes: list[Change]) -> set[str]:
+    """Longer lines that went from one place to another (a short one like
+    "enabled: true" stands in many places)."""
+    return {x for x in {" ".join(x.split()) for c in changes for x in c.added}
+            & {" ".join(x.split()) for c in changes for x in c.removed} if len(x) >= 30}
+
+
 def in_changes(changes: list[Change], rules: Iterable[Rule]) -> list[Hit]:
-    """One hit per rule. A longer line that only moved within its repo is no
-    change (a short one like "enabled: true" stands in many places)."""
+    """One hit per rule. A line that only moved is no change: within its repo,
+    for ``legal`` within its file (a notice counts where it stands)."""
     out: dict[tuple[str, str], Hit] = {}
-    both: dict[str, set[str]] = {}
-    for repo in {c.repo for c in changes}:
-        mine = [c for c in changes if c.repo == repo]
-        both[repo] = {x for x in {" ".join(x.split()) for c in mine for x in c.added}
-                      & {" ".join(x.split()) for c in mine for x in c.removed} if len(x) >= 30}
+    in_repo = {repo: _moved([c for c in changes if c.repo == repo]) for repo in {c.repo for c in changes}}
     for c in changes:
-        def left(lines: list[str]) -> list[str]:
-            rest = [x for x in lines if " ".join(x.split()) not in both[c.repo]]
+        def left(lines: list[str], moved: set[str]) -> list[str]:
+            rest = [x for x in lines if " ".join(x.split()) not in moved]
             return [hosts.without_comment(x) for x in rest] if hosts.code(c.path) else rest
-        gone, come = left(c.removed), left(c.added)
+        far, near = in_repo[c.repo], _moved([c])
+        wide, strict = (left(c.removed, far), left(c.added, far)), (left(c.removed, near), left(c.added, near))
         for rule in rules:
-            if (rule.line, rule.what) not in out and _matches(rule, c, gone, come):
+            if (rule.line, rule.what) not in out and _matches(rule, c, *(strict if rule.line == "legal" else wide)):
                 out[rule.line, rule.what] = Hit(rule.line, rule.what, c.path)
     return list(out.values())
 
@@ -217,9 +231,10 @@ def found(diff: str, state: dict) -> list[Hit]:
     return out
 
 
-def in_task(task_id: int) -> dict[str, list[str]]:
-    """For a task under way: what its branch contains by now, by line. What is
-    not readable is left out here: the release looks again and then says no."""
+def in_task(task_id: int) -> Optional[dict[str, list[str]]]:
+    """For a task under way: what its branch contains by now, by line. None =
+    not readable, what was known before still counts (and the release, which
+    looks again, says no)."""
     try:
         base = projects.current().control_dir / "worktrees" / str(int(task_id))
         state = json.loads(base.with_suffix(".json").read_text(encoding="utf-8"))
@@ -228,7 +243,7 @@ def in_task(task_id: int) -> dict[str, list[str]]:
         return {}       # no branch (yet)
     except (OSError, ValueError, LookupError, RuntimeError, AttributeError, TypeError) as e:
         log.warning("task #%s: change not checked for click rules: %s", task_id, e)
-        return {}
+        return None
     out: dict[str, list[str]] = {}
     for h in hits:
         out.setdefault(h.line, []).append(str(h))

@@ -279,6 +279,7 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
                         "text": ("Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft. Kommt etwas "
                          "dazwischen, steht der Task wieder in deiner Inbox.\n\n" if itself else "")
+                        + "".join(f"{x}\n\n" for x in (red_lines.contains(task), _opinion(stages)) if x)
                         + (_short(nxt.get("goal"), 900) or label)
                         + ("\n\nVorher spielt der Worker Branch task/%d in den Live-Ordner ein; deployt wird aus "
                            "diesem Stand (ohne Push)." % tid if worktree_state(tid) is not None
@@ -287,7 +288,7 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
         elif nxt is not None:
             out.append({"title": f"⏸ Wartet auf dich: Stufe {nxt['seq']} · {_role_label(nxt['role'])}",
                         "text": (f"Der Autopilot hält hier an. {red_lines.reason(task)}\n\n"
-                                 if (red := red_lines.open_in(task)) else "") + _next_text(stages, nxt),
+                                 if red_lines.open_in(task) else "") + _next_text(stages, nxt),
                         "buttons": button_rows(available_actions(task, stages))})
     elif paused and any(s.get("wait_until") for s in stages):
         pass  # the stage's own ⏰ card says it
@@ -302,6 +303,13 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
     elif status == "limit_reached":
         out.append(stuck_card(task, stages, "⏳ Nutzungslimit erreicht", task.get("error") or "Nutzungslimit erreicht"))
     return out
+
+
+def _opinion(stages: list[dict]) -> str:
+    """What the advisor last said about this change ("" = not asked)."""
+    s = next((s for s in reversed(stages) if s["status"] == "done" and tasks_db.is_advisor(s)
+              and (s.get("summary") or "").strip()), None)
+    return f"{_role_label(s['role'])}: {_clip(s['summary'], 1200)}" if s else ""
 
 
 def _next_text(stages: list[dict], nxt: dict) -> str:
@@ -536,17 +544,17 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
         out = []
         paused = task.get("paused_reason") or ""
         go = f"next:{tid}:{nxt['seq'] if nxt else 0}"
+        # The button names what its tap lets through (NextBody.ok), before a
+        # release also what else is in the change.
+        red = tasks_db.click_lines(task, nxt) if nxt else []
+        go += ":" + "+".join(red) if red else ""
+        confirm = nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES
+        ask = red_lines.question(task, red, release=confirm)
         if not paused:
-            confirm = nxt is not None and nxt["role"] in agent_roles.CONFIRM_ROLES
             label = f"{_role_label(nxt['role'])} freigeben" if confirm else "Nächste Stufe starten" if nxt else "Weiter"
-            red = red_lines.open_in(task) if nxt else []
-            # The button names what its tap lets through (NextBody.ok).
-            out.append(_action(label, go + (":" + "+".join(red) if red else ""), "primary",
-                               confirm=f"{red_lines.reason(task)} Trotzdem weiter?" if red else None))
+            out.append(_action(label, go, "primary", confirm=ask))
         elif paused.startswith("Budget"):
-            red = red_lines.open_in(task) if nxt else []
-            out.append(_action("Trotzdem jetzt weiter", go + (":" + "+".join(red) if red else ""), "primary",
-                               confirm=f"{red_lines.reason(task)} Trotzdem weiter?" if red else None))
+            out.append(_action("Trotzdem jetzt weiter", go, "primary", confirm=ask))
         if nxt is not None and nxt["role"] not in agent_roles.GATE_ROLES:
             out.append(_action(f"Stufe {nxt['seq']} überspringen", f"skip:{tid}:{nxt['seq']}"))
         return out + replan + ending

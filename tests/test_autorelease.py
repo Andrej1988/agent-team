@@ -27,9 +27,15 @@ def allow(on=True, repos=frozenset(), monkeypatch=None):
     return p
 
 
+def no_rules(monkeypatch, tmp_path):
+    monkeypatch.setattr(projects, "CONFIG_FILE", tmp_path / "projects.yaml")
+    (tmp_path / "click-rules.yaml").write_text(f"{projects.current().id}: {{rules: []}}")
+
+
 @pytest.fixture()
-def on(env, monkeypatch):  # noqa: F811
+def on(env, monkeypatch, tmp_path):  # noqa: F811
     env.posts, env.chat_up = [], True
+    no_rules(monkeypatch, tmp_path)
     monkeypatch.setattr(mirror, "_post", lambda ch, path, body: env.chat_up and (env.posts.append(body) or True))
     with projects.use(allow(monkeypatch=monkeypatch)):
         assert autoclose.set_release(True)
@@ -149,7 +155,8 @@ def test_nothing_starts_without_the_record(on):
     assert autorelease.tick() is None and db.get_task(tid)["status"] == "plan_ready"
 
 
-def test_the_switch(env, monkeypatch):  # noqa: F811
+def test_the_switch(env, monkeypatch, tmp_path):  # noqa: F811
+    no_rules(monkeypatch, tmp_path)
     path = "/api/lead-autopilot/demo"
     assert env.user("GET", path).json()["release"] is None
     assert env.user("POST", path, {"release": True}).status_code == 409      # not in this project

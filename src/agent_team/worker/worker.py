@@ -1276,7 +1276,26 @@ async def stage_one(task: dict, stage: dict) -> None:
             # The backend fails such a pass (db._release_gate): then the old images belong back, too.
             left = stage_result.not_corrected(stage_result.release_owes(stages, seq), res.findings)
             ev["release"] = _look_after("fail" if res.verdict == "pass" and left else res.verdict)
+        _save_work(section)
         return _post_complete(t, seq, attempt, section, ev)
+
+    def _save_work(section: str | None) -> list[str]:
+        """Commit on the task branch and write down what it contains, before
+        the result goes out: the web app looks into the change (click_rules.py)
+        when it decides how the task goes on. A stage that only waits may have
+        a job still writing in the worktree: committed when it has really ended."""
+        if not isolated or role.kind != pipeline.KIND_IMPLEMENT or _waits(section):
+            return []
+        goal = (stage.get("goal") or "").strip()[:1500]
+        try:
+            repos = workspace.commit(WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), identity)
+            workspace.write_state(WS, tid)
+        except Exception:  # noqa: BLE001 — never lose the stage result over this
+            log.exception("[task %s] %s: commit on the task branch failed", tid, kind)
+            return []
+        if repos:
+            log.info("[task %s] %s committed on %s: %s", tid, kind, workspace.branch(tid), ", ".join(repos))
+        return repos
 
     def _fail(t: int, err: str):
         if watched:
@@ -1538,16 +1557,10 @@ async def stage_one(task: dict, stage: dict) -> None:
     if watched and not looked:     # the usage limit ends a run without _complete and _fail
         seen = await asyncio.to_thread(_look_after, "crashed")
         await asyncio.to_thread(_notify_task, tid, "⚠️ Rollout abgebrochen", seen["text"])
-    # A stage that only waits may have a job still writing in the worktree:
-    # its files are committed when the stage has really ended.
+    # Once more for a run without a result (crash, limit): its work is kept, too.
     if isolated and role.kind == pipeline.KIND_IMPLEMENT and not _waits(section):
-        goal = (stage.get("goal") or "").strip()[:1500]
+        await asyncio.to_thread(_save_work, section)
         try:
-            repos = await asyncio.to_thread(
-                workspace.commit, WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), identity)
-            await asyncio.to_thread(workspace.write_state, WS, tid)
-            if repos:
-                log.info("[task %s] %s committed on %s: %s", tid, kind, workspace.branch(tid), ", ".join(repos))
             left = await asyncio.to_thread(workspace.left_out, WS, tid)
             if left:
                 await _safe_append(tid, kind, _event("text", text=(

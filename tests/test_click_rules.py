@@ -50,6 +50,9 @@ def patch(path, *lines, new=False):
     ("host = 'api.shop.app'", {"api.shop.app"}),
     ('get("http://8.8.8.8/x")', {"8.8.8.8"}),
     ('get("http://192.168.1.4/x")', set()), ('get("http://demo-db:5432")', set()),
+    ("L.tiles('https://{s}.tile.shop.org/{z}.png')", {"tile.shop.org"}), ('f"https://{LAND}.shop.com/x"', {"shop.com"}),
+    ('<script src="//cdn.shop.de/x.js">', {"cdn.shop.de"}), ("u = BASE + '.shop.de/x'", {"shop.de"}), ('f"https://{HOST}/x"', set()),
+    ("open('a/credentials.json')", set()), ('f"{x}.csv"', set()),
     ("a = 1  # see https://shop.de", set()), ("// see shop.de", set()), ("{# https://shop.de #}", set()),
     ('db.info("x"); self.app.state = 1', set()), ("mail@shop.de", set()), ('xmlns="http://www.w3.org/2000/svg"', set())])
 def test_hosts_named_in_a_line(line, found):
@@ -68,11 +71,14 @@ def test_hosts_named_in_a_line(line, found):
     (patch("config/sources.yml", "-  interval_hours: 12", "+  interval_hours: 24"), ""),
     (patch("config/sources.yml", "-  max_pages: 8", "+  max_pages: 80"), "öftere Abrufe"),
     (patch("config/sources.yml", "-  max_pages: 80", "+  max_pages: 8"), ""),
-    (patch("config/sources.yml", "-  max_pages: 80"), "öftere Abrufe"),
+    (patch("config/sources.yml", "-  max_pages: 80"), "öftere Abrufe"), (patch("config/sources.yml", "+  max_pages: 900"), "öftere Abrufe"),
+    (patch("config/sources.yml", "-  x: Http(a, interval=2.0)", "+  x: Http(a)"), "öftere Abrufe"),
+    (patch("config/sources.yml", "+  interval_hours: 24"), ""),
     (patch("tests/test_banned.py", "-assert banned", "+pass"), "Verbotsliste"),
     (patch("web/app.js", "+localStorage.setItem('seen', 1)"), "Speicher im Browser"),
     (patch("tests/app.js", "+localStorage.setItem('seen', 1)"), ""),
-    (patch("web/a.js", "-  localStorage.setItem('a-long-key', value)") + patch("web/b.js", "+localStorage.setItem('a-long-key', value)"), "")])
+    (patch("web/a.js", "-  localStorage.setItem('a-long-key', value)") + patch("web/b.js", "+localStorage.setItem('a-long-key', value)"), ""),
+    (patch("web/a.html", "-<p>Prices are given with no guarantee</p>") + patch("web/z.html", "+<p>Prices are given with no guarantee</p>"), "Hinweis fehlt")])
 def test_a_rule_sees_what_changed(on, rules, change, hit):  # noqa: F811
     tid = ready()
     diff(tid, change)
@@ -81,7 +87,7 @@ def test_a_rule_sees_what_changed(on, rules, change, hit):  # noqa: F811
 
 
 def test_a_new_address_needs_no_rule(on, rules):  # noqa: F811
-    rules("")
+    rules("demo: {rules: []}")
     tid = ready(repos={REPO: {"ahead": 1, "unsaved": False, "new_hosts": [["shop.de", "src/a.py"]]}})
     assert why(tid) == "enthält: neue Internet-Adresse shop.de (src/a.py)"
 
@@ -92,19 +98,24 @@ def test_what_cannot_be_checked_stays_the_users(on, rules):  # noqa: F811
     tid = ready("Suche leer")
     assert why(tid) == ""
     for broken in ("demo: [", "demo: {rule: []}", "demo: {rules: [{line: legal, what: x}]}", "demo: {rules: [{line: fun, what: x, files: y}]}",
-                   "demo: {rules: [{line: legal, what: x, files: '('}]}", "demo: {rules: [{line: legal, what: x, files: 3}]}", "- a"):
+                   "demo: {rules: [{line: legal, what: x, files: '('}]}", "demo: {rules: [{line: legal, what: x, files: 3}]}", "- a",
+                   "", "dmeo: {rules: []}"):        # a lost entry is not "nothing to ask"
         rules(broken)
         assert "nicht geprüft" in why(tid), broken
-        assert click_rules.advisor() == "" and click_rules.in_task(tid) == {}
-    rules("other: {rules: [{line: legal, what: x, files: '.'}]}")
+        assert click_rules.advisor() == "" and click_rules.in_task(tid) is None
+    rules("demo: {rules: []}\nother: {rules: [{line: legal, what: x, files: '.'}]}")
     assert why(tid) == ""
+    (projects.CONFIG_FILE.with_name("click-rules.yaml")).unlink()
+    assert "nicht geprüft" in why(tid)
+    with projects.use(dataclasses.replace(projects.current(), autopilot_release=False)):
+        assert click_rules.in_task(tid) == {}       # no release by itself: the file may be missing
 
 
 def test_the_advisers_part_in_a_task_leaves_the_release_to_the_user(on, rules):  # noqa: F811
     tid = ready()
     sql("UPDATE task_stages SET role='legal' WHERE task_id=? AND seq=1", tid)
     assert "war beteiligt" in why(tid)
-    rules("")
+    rules("demo: {rules: []}")
     assert why(tid) == ""
 
 
@@ -142,11 +153,11 @@ def test_the_adviser_speaks_before_the_user_decides(team, rules):
     tid = started()
     t = plan(tid, ["source"], stages=WORK)
     assert roles_of(tid)[0] == (1, "legal", "running") and len(roles_of(tid)) == 4      # no click needed for an opinion
-    assert "neue Datenquelle" in db.list_stages(tid)[0]["goal"] and t["plan"]["advised"] == ["source"]
+    assert "neue Datenquelle" in db.list_stages(tid)[0]["goal"] and t["plan"]["advised"] == []
     t = done(tid, 1, "Besser nicht: Die Seite verbietet es.")
     assert t["status"] == "plan_ready" and t["red_lines_open"] == ["source"]
     card = mirror.changes(t, db.list_stages(tid), None)[-1]
-    assert "Besser nicht" in card["text"] and "hält hier an" in card["text"]
+    assert "Besser nicht" in card["text"] and "hält hier an" in card["text"] and t["plan"]["advised"] == ["source"]
     assert db.request_next_stage(tid, 2, ok=["source"])["status"] == "running"
 
 
@@ -168,6 +179,80 @@ def test_found_in_the_change_not_named_by_anyone(team, rules):
     db.request_next_stage(tid, 3, ok=t["red_lines_open"])
     done(tid, 3)
     assert [r for _, r, _ in roles_of(tid)].count("legal") == 1                         # asked once about the same
+    t = db.get_task(tid)
+    card, button = mirror.changes({**t, "status": "plan_ready"}, db.list_stages(tid), None)[-1], mirror.available_actions(t, db.list_stages(tid))[0]
+    for text in ("Impressum", "shop.de"):               # let through on the way, named again before it goes live
+        assert text in card["text"] and text in button["confirm"]
+    assert "Nur wenn die Seite zustimmt" in card["text"] and "ausrollen?" in button["confirm"]
+
+
+def test_another_find_is_another_question_to_the_adviser(team, rules):
+    tid = started()
+    plan(tid, ["source"], stages=[WORK[0], WORK[0], *WORK])
+    done(tid, 1)
+    db.request_next_stage(tid, 2, ok=["source"])
+    diff(tid)
+    state(tid, repos={REPO: {"ahead": 1, "new_hosts": [["shop.de", "src/b.py"]]}})
+    t = done(tid, 2)
+    assert roles_of(tid)[2][1:] == ("legal", "running") and "shop.de (src/b.py)" in db.list_stages(tid)[2]["goal"]
+    assert "neue Datenquelle oder" not in db.list_stages(tid)[2]["goal"] and t["red_lines_open"] == []
+    done(tid, 3)
+    state(tid, repos={REPO: {"ahead": 1, "new_hosts": [["shop.de", "src/a.py"]]}})      # the same one, now first seen elsewhere
+    done(tid, 4)
+    assert roles_of(tid)[4][1:] == ("implementation-engineer", "running")
+
+
+def test_a_click_for_the_opinion_decides_nothing_yet(team, rules):
+    tid = started()
+    t = plan(tid, ["legal", "money"], stages=WORK)
+    button = mirror.available_actions(t, db.list_stages(tid))[0]
+    assert button["data"].endswith(":money") and "Rechtliches" not in button["confirm"]
+    db.request_next_stage(tid, 1, ok=["money", "legal"])       # the web page sends all that is open
+    t = done(tid, 1, "Besser nicht.")
+    assert t["status"] == "plan_ready" and t["red_lines_open"] == ["legal"]
+
+
+@pytest.mark.parametrize("breaks", ["rules", "state"])
+def test_what_was_found_stays_when_it_cannot_be_read_again(team, rules, breaks):
+    tid = started()
+    plan(tid, [], stages=WORK)
+    state(tid, repos={REPO: {"ahead": 1, "new_hosts": [["shop.de", "src/a.py"]]}})
+    diff(tid)
+    done(tid, 1)
+    if breaks == "rules":
+        good = click_rules.advisor
+        rules("demo: [")
+        assert good() == ""
+    else:
+        state(tid, repos={REPO: {"ahead": 1, "new_hosts": None}})
+    t = done(tid, 2, "Besser nicht.")
+    assert t["status"] == "plan_ready" and t["red_lines_open"] == ["source"]
+
+
+def test_the_adviser_comes_back_after_a_crash_and_not_after_a_skip(team, rules):
+    tid = started()
+    plan(tid, ["legal"], stages=WORK)
+    db.fail_stage(tid, 1, 1, "crashed")
+    db.request_plan(tid)
+    plan(tid, ["legal"], stages=WORK)
+    assert roles_of(tid)[1][1:] == ("legal", "running")
+    tid = started()
+    plan(tid, ["legal"], stages=WORK)
+    db.fail_stage(tid, 1, 1, "crashed")
+    db.skip_stage(tid, 1)
+    db.request_next_stage(tid, 2, ok=["legal"])
+    done(tid, 2)
+    assert roles_of(tid)[2][1:] == ("reviewer", "running")
+
+
+def test_the_planners_own_adviser_is_enough(team, rules):
+    tid = started()
+    plan(tid, [], stages=[WORK[0], {"role": "legal", "goal": "x"}, *WORK[1:]])
+    state(tid, repos={REPO: {"ahead": 1, "new_hosts": [["shop.de", "src/a.py"]]}})
+    diff(tid)
+    done(tid, 1)
+    t = done(tid, 2)
+    assert [r for _, r, _ in roles_of(tid)].count("legal") == 1 and t["status"] == "plan_ready"
 
 
 def test_taken_out_again_it_no_longer_holds(team, rules):
@@ -194,7 +279,7 @@ def test_money_waits_even_for_the_opinion(team, rules):
     assert plan(tid, ["legal", "money"], stages=WORK)["status"] == "plan_ready" and roles_of(tid)[0] == (1, "legal", "pending")
 
 
-@pytest.mark.parametrize("text", ["", "demo: {advisor: nobody}", "demo: {advisor: implementation-engineer}"])
+@pytest.mark.parametrize("text", ["demo: {rules: []}", "demo: {advisor: nobody}", "demo: {advisor: implementation-engineer}"])
 def test_without_an_adviser_the_user_is_asked_at_once(team, rules, text):
     rules(text)
     tid = started()
@@ -203,12 +288,14 @@ def test_without_an_adviser_the_user_is_asked_at_once(team, rules, text):
 
 def test_the_adviser_does_not_count_against_the_limit_of_stages(team, rules):
     tid = started()
-    t = plan(tid, ["legal"], stages=WORK, max_stages=3)
-    assert len(roles_of(tid)) == 4 and t["plan"]["max_stages"] == 4 and t["status"] == "running"
+    for limit in (3, 6):
+        tid = started()
+        t = plan(tid, ["legal"], stages=WORK, max_stages=limit)
+        assert len(roles_of(tid)) == 4 and t["plan"]["max_stages"] == limit + 1 and t["status"] == "running"
 
 
 def test_a_new_plan_does_not_take_a_red_line_back(team, rules):
-    rules("")
+    rules("demo: {rules: []}")
     tid = started()
     plan(tid, ["security"], stages=WORK)
     db.request_next_stage(tid, 1, ok=["security"])
@@ -225,7 +312,7 @@ def why_release(tid):
 
 
 def test_words_in_titles():
-    for title, line in (("Rossmann als Datenquelle anbinden", "source"), ("Bot-Wall umgehen", "source"), ("Google Analytics einbauen", "privacy"),
+    for title, line in (("Neuen Markt als Datenquelle anbinden", "source"), ("Bot-Wall umgehen", "source"), ("Google Analytics einbauen", "privacy"),
                         ("Bon-Fotos länger speichern", "privacy"), ("Affiliate-Links einbauen", "legal"), ("Shop-Logos in den Kacheln", "legal")):
         assert line in red_lines.words(title), title
     for title in ("Preis falsch gelesen: 500 g statt 5 kg", "Tests: neue Quelle ohne Test", "Quelle liefert seit gestern nichts mehr"):

@@ -136,6 +136,8 @@ def _open(task: dict, stages: list[dict], now: float) -> Optional[dict]:
     c = cut_off(task, stages)
     if c is None or c["at"] is None or now - c["at"] > GIVE_UP_S:
         return None
+    if c["kind"] == "limit" and task.get("red_lines_open"):
+        return None     # it starts the agent again: the user first
     n = _tries(task["id"], c["spot"])
     return {**c, "n": n + 1} if n < TRIES else None
 
