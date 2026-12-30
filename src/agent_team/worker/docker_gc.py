@@ -27,7 +27,7 @@ that one lists every image running before a deploy, experiments included, and
 only protects. "Last used" comes from the collector (``collect``, at least
 hourly), never from the build date: bots run for days on old images. An image
 the collector never saw counts as unknown until it has watched without a gap
-for ``keep_days``. An image belongs to the project when it has its
+for ``keep_days``, and stays while its build is younger than that. An image belongs to the project when it has its
 ``at.project`` label, is in its register, the collector saw it in one of its
 containers, or it shares its repository name with such an image.
 
@@ -234,6 +234,7 @@ class Image:
     tags: list[str]
     size: int
     labels: dict
+    created: Optional[float] = None
 
 
 @dataclass
@@ -335,7 +336,8 @@ def inventory(run: Runner = _run) -> Inventory:
     for i in _inspect(run, ["image"], img_ids) if img_ids else []:
         tags = [t for t in i.get("RepoTags") or [] if t and t != "<none>:<none>"]
         inv.images.append(Image(i.get("Id", ""), tags, int(i.get("Size") or 0),
-                                (i.get("Config") or {}).get("Labels") or {}))
+                                (i.get("Config") or {}).get("Labels") or {},
+                                _created(_ISO_RE.sub(r"\1 \2 ", str(i.get("Created") or "")))))
     vols = _call(run, ["docker", "volume", "ls", "-q"]).split()
     for v in _inspect(run, ["volume"], vols) if vols else []:
         labels = dict(v.get("Labels") or {})
@@ -704,6 +706,8 @@ def image_plan(inv: Inventory, project: str, usage: dict, protect: Protect, task
                 continue
         elif since is None or now - since < keep_s:
             continue               # use unknown: the collector has not watched long enough
+        elif img.created is not None and now - img.created < keep_s:
+            continue               # never seen in use, but younger than the window (yesterday's deploy)
         tid = str(img.labels.get(L_TASK) or "")
         tasks = {int(m) for t in img.tags for m in _TAG_TASK.findall(_repo_tag(t)[1])}
         if tid.isdigit():

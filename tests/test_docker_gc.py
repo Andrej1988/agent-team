@@ -173,6 +173,17 @@ def test_rollback_tags_go_experiments_stay():
     assert got.actions[1].cmds == [["docker", "rmi", "shop-app:vor-task-3"], ["docker", "rmi", "shop-app:task-2"]]
 
 
+def test_young_rollback_image_the_collector_never_saw_stays():
+    """A state built and replaced between two collector runs, or tagged by hand,
+    has no use on record: it must not go the night after its deploy."""
+    images = [img("sha256:young", ["shop-app:vor-kraeuter"]), img("sha256:old", ["shop-app:vor-raclette"]),
+              img("sha256:live", ["shop-app:latest"])]
+    images[0].created, images[1].created = NOW - DAY, NOW - 8 * DAY
+    i = inv([ctr("c", state="running", image="sha256:live")], images)
+    got = gc.image_plan(i, P, usage(**{"sha256:live": NOW}), gc.Protect(), lambda t: False, now=NOW)
+    assert ids(got) == ["sha256:old"]
+
+
 def test_task_image_with_its_own_name_or_from_a_chat_is_only_reported():
     images = [img("sha256:a", ["task-7-test:1"], at_project=P, at_task="7", at_stage="dev"),
               img("sha256:b", ["shop:experiment-7"], at_project=P, at_task="7", at_stage="dev"),
