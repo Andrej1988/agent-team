@@ -369,9 +369,10 @@ function EventView({ ev, open, channel, onQuote, onDelete, onButton, pressed, do
             </div>
           )}
           <div className="mt-2 flex flex-wrap gap-2">
-            {(onButton === undefined || !ev.buttons?.length) && <button onClick={() => onQuote(`${ev.title ? ev.title + '\n' : ''}${ev.text ?? ''}`)} className="flex items-center gap-1 rounded border border-amber-500/50 px-2 py-1 text-xs text-amber-100">
+            {/* Always: also on cards with buttons, to ask or object instead of tapping one. */}
+            <button onClick={() => onQuote(`${ev.title ? ev.title + '\n' : ''}${ev.text ?? ''}`)} className="flex items-center gap-1 rounded border border-amber-500/50 px-2 py-1 text-xs text-amber-100">
               <Quote size={12} /> Darauf antworten
-            </button>}
+            </button>
             {!calm && onCheck && (
               // An agent examines it in a new chat and recommends fix or delete.
               <button onClick={() => onCheck(ev)} className="flex items-center gap-1 rounded border border-sky-600/60 px-2 py-1 text-xs text-sky-200 hover:bg-sky-900/30">
