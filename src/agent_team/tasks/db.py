@@ -2171,7 +2171,7 @@ def _suite_gate(res, evidence: Optional[dict]) -> None:
         failed = [str(t) for t in (v.get("failed") or []) if str(t) not in known][:10]
         res.findings = list(res.findings) + [{
             "id": f"TESTS-{repo}", "severity": "high", "resolved": False,
-            "text": (f"Test-Suite {repo} rot (vom Worker ausgeführt, ganze Suite): {v.get('summary') or 'rot'}"
+            "text": (f"Test-Suite {repo} rot (normaler Testlauf am Ende der Stufe, vom Worker ausgeführt, ganze Suite): {v.get('summary') or 'rot'}"
                      + (" — " + ", ".join(failed) if failed else "")
                      + (f". {v['compare']}" if v.get("compare") else "")
                      + (f". Nicht von diesem Task (auch auf dem Live-Stand rot): {', '.join(sorted(known)[:5])}"
@@ -2192,7 +2192,7 @@ def _suite_gate(res, evidence: Optional[dict]) -> None:
     missing = ", ".join(f"{r} ({repos[r].get('summary') or repos[r].get('kind')})" for r in unmeasured)
     if red or hung or not unmeasured:
         res.verdict = "fail"
-        text = [t for t in ("Test-Suite rot: " + ", ".join(red) if red or not hung else "",
+        text = [t for t in ("Normaler Testlauf, Test-Suite rot: " + ", ".join(red) if red or not hung else "",
                             "Zeitlimit zweimal erreicht: " + ", ".join(hung) if hung else "",
                             "nicht gemessen: " + missing if missing else "") if t]
         res.summary = " — ".join(t for t in (res.summary, *text) if t)

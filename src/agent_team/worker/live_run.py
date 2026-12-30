@@ -21,7 +21,8 @@ State in ``<control>/suites/live.json``, written after every repo:
   make the repo green again.
 - ``warned``: repo -> warnings (``AT_WARN`` lines) last reported; the same text
   is no reason for another message. ``repos.<repo>.warnings``: the last run's.
-- ``notice`` / ``notified``: the message; sent again on later ticks until the
+- ``notice`` / ``notified``: the message, its title starts with the kind of run
+  (``suites.RUN_…``); sent again on later ticks until the
   web app took it.
 
 A manual run (``<control>/suites/live.run``) is phase 1 only and leaves the
@@ -172,7 +173,7 @@ class LiveRun:
             return
         st["day"] = day
         st.pop("run", None)
-        self._finish(st, results, run.get("skipped") or [])
+        self._finish(st, results, run.get("skipped") or [], suites.RUN_NIGHT if run["full"] else suites.RUN_LATE)
 
     def _manual(self, st: dict, trigger: Path) -> None:
         log.info("live test suites (manual run)")
@@ -181,7 +182,7 @@ class LiveRun:
             trigger.touch()
             return
         st["manual_at"] = _now_iso()
-        self._finish(st, results, [])
+        self._finish(st, results, [], suites.RUN_MANUAL)
 
     def _path(self, repo: str) -> Path:
         root = self.root()
@@ -275,7 +276,7 @@ class LiveRun:
             r.repo for r in results if r.full is not None and not suites.full_green(r.full)})
         return msg
 
-    def _finish(self, st: dict, results: list[suites.Result], skipped: list[str]) -> None:
+    def _finish(self, st: dict, results: list[suites.Result], skipped: list[str], which: str) -> None:
         msg = self._compare(st, results)
         if skipped:
             note = ("Langsame Tests heute nicht gelaufen, der Nachtlauf war nicht rechtzeitig so weit: "
@@ -287,7 +288,7 @@ class LiveRun:
         st["warned"] = {k: v for k, v in st["warned"].items() if k in names}
         st["red_slow"] = [r for r in st["red_slow"] if r in names]
         st["at"] = _now_iso()
-        self._announce(st, msg)
+        self._announce(st, (f"{which} · {msg[0]}", *msg[1:]) if msg else None)
 
     def _give_up(self, st: dict, run: dict, names: list[str]) -> None:
         done = [r for r in names if r in (run.get("repos") or {}) and r in st["repos"]]
@@ -303,7 +304,7 @@ class LiveRun:
         st["day"] = run["day"]
         st.pop("run", None)
         log.error("live test suites: giving up on the run of %s after %d attempts", run["day"], MAX_ATTEMPTS)
-        self._announce(st, ("Täglicher Testlauf abgebrochen", text, "important"))
+        self._announce(st, (f"{suites.RUN_NIGHT} · abgebrochen", text, "important"))
 
     def _announce(self, st: dict, msg: Optional[tuple[str, str, str]]) -> None:
         if msg:

@@ -125,24 +125,24 @@ def test_red_goes_to_the_channel_and_heals_once(night):
     night.set("b", "slow", "1")
     night.tick(at(3))
     (title, text, level), = night.sent
-    assert title == "Tests rot im Live-Stand: a, b" and level == "important"
+    assert title == "🌙 Nachtlauf · Tests rot im Live-Stand: a, b" and level == "important"
     assert "tests/test_a.py::t — boom" in text and "tests/test_s.py [slow]" in text
     assert night.state["repos"]["b"]["default_ok"] is True and night.state["repos"]["b"]["ok"] is False
     night.set("a", "rc", "0")
     # by day, by hand: a is green again; b's slow test was not measured, so it is not "green again"
     (night.control / "suites" / "live.run").touch()
     assert night.tick(at(12))
-    assert night.sent[-1][0] == "Tests wieder grün: a" and len(night.sent) == 2
+    assert night.sent[-1][0] == "🧪 Testlauf von Hand · Tests wieder grün: a" and len(night.sent) == 2
     night.set("b", "slow", "0")
     night.tick(at(3, "2026-01-03"))
-    assert night.sent[-1][0] == "Tests wieder grün: b" and len(night.sent) == 3
+    assert night.sent[-1][0] == "🌙 Nachtlauf · Tests wieder grün: b" and len(night.sent) == 3
 
 
 def test_warnings_are_told_once_and_again_when_they_change(night):
     night.set("a", "warn", "AT_WARN 4 tests skipped: no database\n")
     night.tick(at(3))
     (title, text, level), = night.sent
-    assert title == "Neue Test-Warnungen: a" and level == "info" and "Warnungen" in text
+    assert title == "🌙 Nachtlauf · Neue Test-Warnungen: a" and level == "info" and "Warnungen" in text
     assert "a: 4 tests skipped: no database (neu)" in text
     assert night.state["repos"]["a"]["warnings"] == ["4 tests skipped: no database"]
     assert night.state["repos"]["a"]["ok"] is True
@@ -151,7 +151,7 @@ def test_warnings_are_told_once_and_again_when_they_change(night):
     assert len(night.sent) == 1                                         # the same text: silent
     night.set("a", "warn", "")
     night.tick(at(3, "2026-01-04"))
-    assert night.sent[1][0] == "Test-Warnungen erledigt: a" and night.sent[1][2] == "info"
+    assert night.sent[1][0] == "🌙 Nachtlauf · Test-Warnungen erledigt: a" and night.sent[1][2] == "info"
     night.tick(at(3, "2026-01-05"))
     assert len(night.sent) == 2 and night.state["warned"] == {}
 
@@ -164,7 +164,7 @@ def test_warnings_stand_in_a_red_message_before_the_details(night):
     night.set("c", "warn", "AT_WARN new\n")
     night.tick(at(3, "2026-01-03"))
     title, text, level = night.sent[-1]
-    assert title == "Tests rot im Live-Stand: a" and level == "important"
+    assert title == "🌙 Nachtlauf · Tests rot im Live-Stand: a" and level == "important"
     assert text.index("c: new (neu)") < text.index("tests/test_a.py::t")
     assert "erledigt" not in text and night.state["warned"] == {"a": ["old"], "c": ["new"]}
 
@@ -172,7 +172,7 @@ def test_warnings_stand_in_a_red_message_before_the_details(night):
 def test_a_warning_of_the_slow_tests_is_not_gone_by_day(night):
     night.set("b", "warn-slow", "AT_WARN slow one\n")
     night.tick(at(3))
-    assert night.sent[0][0] == "Neue Test-Warnungen: b"
+    assert night.sent[0][0] == "🌙 Nachtlauf · Neue Test-Warnungen: b"
     (night.control / "suites" / "live.run").touch()
     night.tick(at(12))
     night.tick(at(3, "2026-01-03"))
@@ -206,7 +206,14 @@ def test_late_restart_leaves_the_slow_files_out_and_says_so(night, monkeypatch):
     night.crash_in(monkeypatch, "c")
     night.tick(at(10))
     assert night.log == ["a", "b", "c"]
-    assert night.sent[0][0] == "Langsame Tests nicht gelaufen" and "b" in night.sent[0][1]
+    assert night.sent[0][0] == "🌙 Nachtlauf · Langsame Tests nicht gelaufen" and "b" in night.sent[0][1]
+
+
+def test_a_run_caught_up_by_day_says_so(night):
+    night.set("a", "rc", "1")
+    night.tick(at(10))
+    assert night.log == ["a", "b", "c"]
+    assert night.sent[0][0] == "🌙 Nachtlauf (tagsüber nachgeholt) · Tests rot im Live-Stand: a"
 
 
 def test_two_attempts_a_day_then_one_alarm(night, monkeypatch):
@@ -215,7 +222,7 @@ def test_two_attempts_a_day_then_one_alarm(night, monkeypatch):
     night.crash_in(monkeypatch, "c")
     assert night.tick() and night.log == ["a", "b"]                     # no third start
     (title, text, level), = night.sent
-    assert "abgebrochen" in title and level == "important"
+    assert title == "🌙 Nachtlauf · abgebrochen" and level == "important"
     assert "Nicht gemessen: c" in text and "Tests rot im Live-Stand: a" in text
     assert not night.tick(at(5)) and len(night.sent) == 1
     assert night.tick(at(3, "2026-01-03"))                              # the next night runs again
@@ -307,7 +314,7 @@ def test_a_kill_at_any_write_loses_nothing(night, monkeypatch):
             pass
         assert night.log == ["a", "b", "c", "b-slow"], n
         assert night.state["day"] == DAY and night.state["notified"] is True, n
-        assert {m[0] for m in night.sent} == {"Tests rot im Live-Stand: a"}, n
+        assert {m[0] for m in night.sent} == {"🌙 Nachtlauf · Tests rot im Live-Stand: a"}, n
         if not killed:
             break
     assert n > 6
@@ -364,7 +371,7 @@ def test_state_of_the_old_worker_is_understood(night):
     suites.save_live_state(night.control, {"day": "2026-01-01", "at": "2026-01-01T04:00:00+01:00", "repos": {
         "a": {"ok": False, "head": "h", "summary": "1 failed", "failed": ["t"]}}})
     night.tick(at(3))
-    assert night.sent[0][0] == "Tests wieder grün: a"
+    assert night.sent[0][0] == "🌙 Nachtlauf · Tests wieder grün: a"
 
 
 def test_worker_tick_starts_the_job_in_the_background(night, monkeypatch):

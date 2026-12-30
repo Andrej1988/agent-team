@@ -322,7 +322,7 @@ def baseline(lay: workspace.Layout, tid: int, task: dict, cfg: dict[str, suites.
             "würden ihn nicht aufhalten. Hier lässt sich am Ende aber nicht nachweisen, dass die Fehler alt sind"
             + (f" ({why})" if why else "") + ". Deshalb kommt der Task nur durch, wenn diese Tests am Ende alle "
             "bestehen. Die Stufe hat noch nicht angefangen und beginnt ohne deine Antwort nicht."
-            + (f"\n\nTestbericht, zum Nachsehen:\n{base['report']}" if base.get("report") else ""))
+            + (f"\n\nBericht des normalen Testlaufs vor der Arbeit, zum Nachsehen:\n{base['report']}" if base.get("report") else ""))
         return "ask", stage_output(
             "needs_input", f"Ausgangsstand rot: {red}",
             ["Soll dieser Task die schon vorher roten Tests mitreparieren, oder hältst du ihn an?"],
@@ -393,7 +393,7 @@ def baseline_notice(lay: workspace.Layout, tid: int) -> str:
         out.append(f"{k}: schon vor dem Task rot ({v.get('failed_n') or len(names)}): " + ", ".join(names[:5])
                    + (" …" if len(names) > 5 else ""))
     out += [f"{k}: nicht gemessen ({base['repos'][k].get('summary') or 'kein Ergebnis'})" for k in unmeasured]
-    return "🧪 Ausgangsstand — der Task läuft trotzdem weiter:\n" + "\n".join(f"· {ln}" for ln in out)
+    return f"{suites.RUN_TASK} vor der Arbeit: Ausgangsstand — der Task läuft trotzdem weiter:\n" + "\n".join(f"· {ln}" for ln in out)
 
 
 def last_implement(stages: list[dict], seq: int, is_implement: Callable[[str], bool]) -> bool:
@@ -1054,6 +1054,6 @@ def apply_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite],
         # What refuses comes first, the green repos last.
         text = suites.report(red + [r for r in results if r.ok], tail=False)
         if any(r.kind == "tests" for r in red):
-            raise SuiteRed("Test-Suite rot — nichts übernommen:\n" + text)
-        raise NotMeasured("Test-Suite ohne Ergebnis — nichts übernommen:\n" + text, any(map(_hung, red)))
+            raise SuiteRed("Normaler Testlauf vor dem Übernehmen, Test-Suite rot — nichts übernommen:\n" + text)
+        raise NotMeasured("Normaler Testlauf vor dem Übernehmen, Test-Suite ohne Ergebnis — nichts übernommen:\n" + text, any(map(_hung, red)))
     return check

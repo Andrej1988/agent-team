@@ -435,6 +435,10 @@ wechselte sein Commit während des Laufs (`moved`), steht das in der Meldung und
 kein Task übernimmt das Ergebnis als Ausgangsstand. Ein fehlender Ordner ist rot.
 Kommt die Meldung nicht an, wird sie später noch einmal geschickt.
 
+**Welcher Lauf war das?** Jede Meldung über einen Testlauf beginnt damit:
+„🌙 Nachtlauf“, „🌙 Nachtlauf (tagsüber nachgeholt)“, „🧪 Testlauf von Hand“
+(Knopf „Tests jetzt“) oder „🧪 Normaler Testlauf“ (Tasks und „Übernehmen“).
+
 **Neustart während eines Laufs:** Beim Start entfernt der Worker Container
 eigener Suite-Läufe, die ein Neustart abgeschnitten hat (`task-…-suite-…` mit
 dem `at.project` des Projekts und `at.suite`, das nur der Worker setzt). Beim

@@ -320,7 +320,7 @@ def test_the_marker_says_what_the_apply_does(kit, monkeypatch):
     real = worker._notify_task
 
     def note(tid, title, *a, **k):
-        if title == "🧪 Tests vor dem Übernehmen":
+        if title == "🧪 Normaler Testlauf vor dem Übernehmen":
             seen.append(marker.read_text())
         return real(tid, title, *a, **k)
     monkeypatch.setattr(worker, "_notify_task", note)

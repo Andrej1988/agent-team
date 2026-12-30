@@ -1478,6 +1478,13 @@ def evidence(results: list[Result]) -> dict:
 
 # ---- daily run on the live checkout ----------------------------------------
 
+# Every message about a test run says which run it was: the first words of the
+# title (channel, push) or of the line in the task's log.
+RUN_NIGHT = "🌙 Nachtlauf"
+RUN_LATE = "🌙 Nachtlauf (tagsüber nachgeholt)"
+RUN_MANUAL = "🧪 Testlauf von Hand"
+RUN_TASK = "🧪 Normaler Testlauf"
+
 def live_config(team: dict) -> dict:
     cfg = team.get("test_suites_live") or {}
     try:

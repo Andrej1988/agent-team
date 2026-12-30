@@ -1464,7 +1464,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         if role.id == FINAL_ROLE and (text := await asyncio.to_thread(test_gate.changed_tests_note, WS, tid)):
             prompt += "\n\n" + text
         if role.kind == pipeline.KIND_IMPLEMENT and SUITES:
-            await _safe_append(tid, kind, _event("text", text="🧪 Prüfe den Ausgangsstand (Test-Suiten) …"))
+            await _safe_append(tid, kind, _event("text", text=f"{suites.RUN_TASK} vor der Arbeit: prüfe den Ausgangsstand …"))
             live = suites.load_live_state(monitor_control.CONTROL_DIR)
             action, text = await asyncio.to_thread(_baseline, tid, kind, task, answer, env, live)
             if action != "go":
@@ -1728,7 +1728,7 @@ def _work_before(stages: list[dict], seq: int) -> bool:
 def _queue_note(tid: int, kind: str):
     """Tells the stage's chat what its test run waits for."""
     return lambda ahead: tasks_api.append_event(
-        tid, kind, _event("text", text=f"🧪 Wartet auf den Test-Lauf von {ahead} …"))
+        tid, kind, _event("text", text=f"{suites.RUN_TASK} wartet auf den Lauf von {ahead} …"))
 
 
 def _baseline(tid: int, kind: str, task: dict, answer: str, env: dict, live: dict) -> tuple[str, str]:
@@ -1770,7 +1770,7 @@ def _stage_suites(task: dict, stage: dict, kind: str, role, env: dict, reuse: bo
     try:
         workspace.commit(WS, tid, f"Task #{tid} Stufe {seq} · {role.label}\n\n{goal}".strip(), env)
         try:
-            say("🧪 Test-Suiten der geänderten Repos laufen …")
+            say(f"{suites.RUN_TASK} am Ende der Stufe: Test-Suiten der geänderten Repos laufen …")
         except Exception as e:  # noqa: BLE001 — a note, never a reason not to test
             log.warning("[task %s] %s: note failed: %s", tid, kind, e)
         with suites.caller("end", tid, on_wait=_queue_note(tid, kind)):
@@ -1782,13 +1782,13 @@ def _stage_suites(task: dict, stage: dict, kind: str, role, env: dict, reuse: bo
         ev = {"ok": False, "ran": [], "skipped": {}, "report": why,
               "repos": {"(worker)": {"ok": False, "kind": "infra", "summary": why[:1500]}}}
     try:
-        say("🧪 " + ev["report"])
+        say((f"{suites.RUN_TASK} am Ende der Stufe: " if ev["repos"] else "🧪 ") + ev["report"])
     except Exception:  # noqa: BLE001
         pass
     known = {k: v["known"] for k, v in ev["repos"].items() if v.get("ok") and v.get("known")}
     if known:
         _notify_task(tid, "⚠️ Tests rot, aber nicht durch diesen Task",
-                     "Diese Tests schlagen mit demselben Fehler auch auf dem Live-Stand fehl und halten den Task "
+                     "Normaler Testlauf am Ende der Stufe, nicht der Nachtlauf. Diese Tests schlagen mit demselben Fehler auch auf dem Live-Stand fehl und halten den Task "
                      "nicht auf:\n" + "\n".join(f"- {k}: {t}" for k, ids in known.items() for t in ids[:15])
                      + "\n\nSie gehören repariert, am besten als eigener Task.")
     return {"suites": ev}
@@ -1831,11 +1831,11 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
 
     def on_run(repos: str) -> None:
         _apply_step(tid, "tests")
-        _notify_task(tid, "🧪 Tests vor dem Übernehmen", f"Ganze Suiten nach dem Rebase: {repos} …")
+        _notify_task(tid, f"{suites.RUN_TASK} vor dem Übernehmen", f"Ganze Suiten nach dem Rebase: {repos} …")
     if SUITES:
         check = test_gate.apply_check(
             WS, tid, _suites(), identity, about=_about(task),
-            say=lambda text: _notify_task(tid, "🧪 Tests vor dem Übernehmen", text),
+            say=lambda text: _notify_task(tid, f"{suites.RUN_TASK} vor dem Übernehmen", text),
             on_run=on_run)
     # What the branch changes, read before the live branch moves: the ✅ card
     # offers a deploy only when there is something a service could use.
@@ -1854,7 +1854,7 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         st["deploy_all"] = None if known is None or deploy is None else sorted({*known, *deploy})
     workspace.update_state(WS, tid, remember)
     caller = suites.caller("apply", tid, on_wait=lambda ahead: _notify_task(
-        tid, "🧪 Test-Lauf wartet", f"Vorher läuft noch: {ahead}"))
+        tid, f"{suites.RUN_TASK} wartet", f"Vorher läuft noch: {ahead}"))
     if workspace.APPLY_MODE == "pr":
         title = f"{task.get('title') or f'Task #{tid}'}"
         body = (f"{(task.get('details') or '').strip()[:4000]}\n\n"
