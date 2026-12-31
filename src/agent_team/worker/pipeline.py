@@ -273,6 +273,21 @@ are free. If the work needs more, say in your result what the release stage has
 to do; do not look for a way around it."""
 
 
+# Env ``AT_LOCKED_SERVICES`` (worker): what the project's Docker proxy opens only
+# after the user's tap, e.g. "demo-live-*" (tasks/service_lock.py).
+LOCKED_RULE = """### Locked services (binding, enforced)
+{services}: Docker refuses to build, start, restart, replace, remove or enter them, also for you and also after the
+user's click on this stage. Reading (`docker logs`, `inspect`) and `docker stop` work. If your goal needs one changed:
+- First finish everything that works without it, and prepare the change: which commits the running container lacks, what
+  that changes in its behaviour, whether now is a safe moment (open orders, market hours, a job that runs).
+- Then end with `needs_input` and `"unlock": ["<container>", ...]`: exact container names, only those you change next.
+  `questions` asks whether you may; `background` says in plain words what changes for each of them, the risk and the way
+  back. The app itself puts the answer that opens them first, so `options` holds only the other answers (e.g. later).
+- After that answer they are open for this stage alone, until it ends. Take them one after the other, look at the logs
+  of each before the next, and go back to the old image if something is wrong.
+Any other answer leaves them locked: do not look for a way around it, finish without them and say what is left."""
+
+
 def is_hands_off(task: dict, kind: str, role_id: Optional[str] = None,
                  confirm_roles: frozenset[str] = frozenset()) -> bool:
     """Confirm roles (team.yaml `confirm_roles`, e.g. release-manager) never
@@ -687,8 +702,14 @@ def by_release_notes(stage: dict, stages: list[dict]) -> list[str]:
             *(f"- {i}: {' '.join(text.split())[:600]}" for i, text in owes.items()), ""]
 
 
+_EXCEPT_WORDING = (" The project's adviser has confirmed that this task changes legal texts in their wording alone: that change is "
+                   "allowed as it is on the branch.")
+
+
 def red_lines_section(task: dict, release: bool, auto: bool = False) -> str:
     text = _EXCEPT_SELF_STARTED if task.get("self_started") else _EXCEPT_OWN
+    if red_lines.wording_only(task.get("plan") or {}):
+        text += _EXCEPT_WORDING
     if seen := [t for t in (task.get("plan") or {}).get("touches_ok") or [] if t in red_lines.TOUCHES]:
         text += _EXCEPT_SEEN.format(lines=", ".join(seen))
     return RED_LINES.format(exception=text + ((_EXCEPT_AUTO_RELEASE if auto else _EXCEPT_RELEASE) if release else ""))
@@ -745,6 +766,8 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
         lines += [_RELEASE_COMMIT_RULES.format(id=task["id"], title=task.get("title") or ""), ""]
         root = (os.environ.get("WORKER_HOST_ROOT") or "").strip()
         lines += [_RELEASE_DOCKER_RULES.format(root=f" (`{root}`)" if root else ""), ""]
+        if locked := (os.environ.get("AT_LOCKED_SERVICES") or "").strip():
+            lines += [LOCKED_RULE.format(services=locked), ""]
         lines += by_release_notes(stage, stages)
     elif confirm_roles:
         lines += [DEPLOY_SCRIPT_RULE, "", BY_RELEASE_RULE, ""]

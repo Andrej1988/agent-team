@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from . import red_lines
+from . import red_lines, service_lock
 
 BERLIN = ZoneInfo("Europe/Berlin")
 STAGE_RESULT_MARKER = "# Stage result"
@@ -92,6 +92,10 @@ class StageResult:
     # {"oos_sharpe": 1.3, "max_drawdown_pct": 18.0}. Non-numeric values dropped.
     metrics: dict = field(default_factory=dict)
     next_hint: str = ""
+    # The adviser: legal texts change in their wording alone (db._note_advised).
+    wording_only: bool = False
+    # needs_input of a release stage: the services its first answer opens (service_lock.py).
+    unlock: list[str] = field(default_factory=list)
     # wait: when the stage wants to go on (no offset = Europe/Berlin, see db).
     wait_until: Optional[datetime] = None
     # False when the fallback fired (no marker / no JSON / bad verdict).
@@ -365,6 +369,8 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         explained=explained,
         artifacts=_str_list(obj.get("artifacts")),
         next_hint=str(obj.get("next_hint") or "").strip(),
+        wording_only=obj.get("wording_only") is True,
+        unlock=service_lock.names(obj.get("unlock")) if verdict == "needs_input" else [],
         parsed=True,
         metrics=_metrics(obj.get("metrics")),
         wait_until=wait_until,

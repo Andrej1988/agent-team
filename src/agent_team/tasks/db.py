@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from .. import projects
 from .. import complexity as cx_mod
-from . import agent_roles, red_lines, stage_result
+from . import agent_roles, red_lines, service_lock, stage_result
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -280,6 +280,9 @@ def _ensure_db() -> Path:
             # 'autopilot' = a release nobody tapped (tasks/autorelease.py): the
             # worker watches it and puts the old images back when it fails.
             cx.execute("ALTER TABLE task_stages ADD COLUMN released_by TEXT")
+        if scols and "unlocked_json" not in scols:
+            # Locked services the user has opened for this release stage (service_lock.py).
+            cx.execute("ALTER TABLE task_stages ADD COLUMN unlocked_json TEXT")
         if "self_started" not in cols:
             # Started by the lead's autopilot (autostart.py), not by a tap:
             # no implement stage in a live repo without a click.
@@ -346,6 +349,10 @@ def _plan_from_json(raw: Optional[str]) -> dict:
         # what the advisor has already spoken about (lines and texts).
         "found": plan["found"] if isinstance(plan.get("found"), dict) else {},
         "advised": plan["advised"] if isinstance(plan.get("advised"), list) else [],
+        # click_rules.wording: the change as it is, and the one the advisor
+        # called a mere rewording of legal texts (red_lines.wording_only).
+        "wording": str(plan.get("wording") or ""),
+        "wording_ok": str(plan.get("wording_ok") or ""),
     }
 
 
@@ -1037,21 +1044,23 @@ def _load_list(raw: Optional[str]) -> list:
 
 
 def _ask_json(questions: list, options: list, background: str = "", details: Iterable[str] = (),
-              explained: bool = True, keep_until: Optional[datetime] = None) -> str:
+              explained: bool = True, keep_until: Optional[datetime] = None, unlock: Iterable[str] = ()) -> str:
     """Beside questions and options: the matter in simple words, what each
     option does, whether that explains the question (else the task chat's lead
-    does), and which option keeps the stage waiting until when. ``for``: the
+    does), which option keeps the stage waiting until when, and what the first
+    one opens (service_lock.py). ``for``: the
     question it belongs to; an app version without this column (a rollback)
     asks the next one without replacing it."""
     return json.dumps({
         "for": [questions, options],
         "background": background, "option_details": list(details), "explained": explained,
         "keep_waiting": {"index": 0, "until": keep_until.isoformat(timespec="seconds")} if keep_until else None,
+        "unlock": list(unlock),
     })
 
 
 def _res_ask(res) -> str:
-    return _ask_json(res.questions, res.options, res.background, res.option_details, res.explained, res.keep_until)
+    return _ask_json(res.questions, res.options, res.background, res.option_details, res.explained, res.keep_until, res.unlock)
 
 
 def _set_question(cx: sqlite3.Connection, stage_id: int, now: str, question: str, options: list[str],
@@ -1076,7 +1085,7 @@ def _load_ask(raw: Optional[str], questions: list, options: list) -> dict:
     details = ask.get("option_details") or []
     return {"background": ask.get("background") or "", "explained": bool(ask.get("explained")),
             "option_details": details if len(details) == len(options) else [],
-            "keep_waiting": ask.get("keep_waiting") or None}
+            "keep_waiting": ask.get("keep_waiting") or None, "unlock": ask.get("unlock") or []}
 
 
 def _stage_row_to_dict(row: sqlite3.Row) -> dict:
@@ -1085,8 +1094,17 @@ def _stage_row_to_dict(row: sqlite3.Row) -> dict:
     d["questions"] = _load_list(d.pop("questions_json", None))
     d["options"] = _load_list(d.pop("options_json", None))
     d.update(_load_ask(d.pop("ask_json", None), d["questions"], d["options"]))
+    d["unlocked"] = _load_list(d.pop("unlocked_json", None))
     d["metered"] = bool(d.get("metered"))
     return d
+
+
+def unlocked_stages() -> list[dict]:
+    """Running release stages for which the user has opened locked services."""
+    with _connect() as cx:
+        rows = [_stage_row_to_dict(r) for r in cx.execute(
+            "SELECT * FROM task_stages WHERE status='running' AND unlocked_json IS NOT NULL ORDER BY task_id, seq").fetchall()]
+    return [s for s in rows if s["unlocked"] and s["role"] in agent_roles.CONFIRM_ROLES]
 
 
 def _stage_rows(cx: sqlite3.Connection, task_id: int) -> list[dict]:
@@ -1267,6 +1285,13 @@ The first sentence of `summary`, in plain German for a phone: may this be done �
 „Besser nicht“ — and why in half a sentence. Then in at most four sentences: what could happen to the user, how likely,
 and what exactly would have to change. Norms go into `findings`. The verdict is `pass` once your opinion is given,
 also when it is „Besser nicht“: the user decides, not you."""
+# Added where click_rules.wording says that an adviser can confirm it.
+WORDING_GOAL = """
+One case does not need the user: legal texts change in their wording alone. Compare the old and the new text, and what
+the app does. When both stay as they are — the rights and duties of everybody, and which data the app stores, what for,
+how long and who gets it — add `"wording_only": true` to the JSON block. A mistake in the text that is put right to match
+what the app did before this change as well counts as wording. It is not wording when a notice, a warning or a restriction
+goes away or gets weaker, or when this change makes the app do something else with data. In doubt leave the key out."""
 
 
 def _to_judge(plan: dict) -> dict[str, str]:
@@ -1282,9 +1307,12 @@ def _to_judge(plan: dict) -> dict[str, str]:
 def _advice(task: dict, plan: dict, tail: list[dict], done: Iterable[dict]) -> Optional[dict]:
     """The advisor's stage to put before ``tail``, None when none is needed:
     no such role, nothing it has not spoken about, first in the tail anyway,
-    or nothing left but the release (the user's click, right after the review)."""
+    or nothing left but the release (the user's click, right after the review).
+    What it called a mere rewording it sees again once the change is another."""
     from . import click_rules  # late: reads the project's config
-    new = {k: v for k, v in _to_judge(plan).items() if k not in (plan.get("advised") or [])}
+    again = bool(plan.get("wording_ok") and plan.get("wording")) and not red_lines.wording_only(plan)
+    legal = {"legal", *((plan.get("found") or {}).get("legal") or [])}
+    new = {k: v for k, v in _to_judge(plan).items() if k not in (plan.get("advised") or []) or again and k in legal}
     if not new or (task.get("autopilot") or "off") == "off" or not tail or tail[0]["role"] in agent_roles.CONFIRM_ROLES:
         return None
     role = agent_roles.get_role(click_rules.advisor())
@@ -1294,7 +1322,8 @@ def _advice(task: dict, plan: dict, tail: list[dict], done: Iterable[dict]) -> O
     what = [v for k, v in new.items() if not found.get(k)] or [*new.values()]    # hits rather than their line
     changed = any(s["kind"] == agent_roles.KIND_IMPLEMENT for s in done)
     return {"role": role.id, "kind": role.kind, "model": None,
-            "goal": ADVICE_GOAL.format(lines="; ".join(what)[:1200], change=", the change on the branch" if changed else "")}
+            "goal": ADVICE_GOAL.format(lines="; ".join(what)[:1200], change=", the change on the branch" if changed else "")
+            + (WORDING_GOAL if plan.get("wording") and set(new) & legal else "")}
 
 
 def _ask_advisor(cx: sqlite3.Connection, task_id: int, now: str) -> None:
@@ -1312,11 +1341,12 @@ def _ask_advisor(cx: sqlite3.Connection, task_id: int, now: str) -> None:
         _set_task(cx, task_id, now, plan_json=json.dumps(raw))
 
 
-def _note_advised(cx: sqlite3.Connection, task_id: int, now: str) -> None:
+def _note_advised(cx: sqlite3.Connection, task_id: int, now: str, wording_only: bool = False) -> None:
     """The advisor has spoken about all that is known by now, or the user
     skipped it: not asked about the same again."""
     raw = json.loads(_task_row(cx, task_id)["plan_json"] or "{}")
     raw["advised"] = sorted({*(raw.get("advised") or []), *_to_judge(raw)})
+    raw["wording_ok"] = raw.get("wording") or "" if wording_only else ""
     _set_task(cx, task_id, now, plan_json=json.dumps(raw))
 
 
@@ -1506,7 +1536,7 @@ def _start_stage(
     pending_answer: Optional[str] = None, after_wait: bool = False, released_by: Optional[str] = None,
 ) -> None:
     if released_by or not (after_wait or pending_answer):   # an answer goes on with the same release
-        cx.execute("UPDATE task_stages SET released_by=? WHERE id=?", (released_by, stage["id"]))
+        cx.execute("UPDATE task_stages SET released_by=?, unlocked_json=NULL WHERE id=?", (released_by, stage["id"]))
     cx.execute(
         "UPDATE task_stages SET status='running', attempt=attempt+1, started_at=?, "
         "finished_at=NULL, error=NULL, pending_answer=?, updated_at=?, wait_until=NULL, "
@@ -1613,7 +1643,7 @@ def update_plan(
             "max_stages": stage_cap,
             "rationale": plan["rationale"],
             "new_repo": plan.get("new_repo"),
-            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised")},
+            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised", "wording", "wording_ok")},
         })
         _set_task(cx, task_id, now, plan_json=plan_json, budget_usd=budget_usd)
     return get_task(task_id)
@@ -1737,13 +1767,15 @@ def _asking_stage(cx: sqlite3.Connection, task_id: int, seq: int, expect_attempt
     return stage
 
 
-def answer_stage(task_id: int, seq: int, text: str, expect_attempt: Optional[int] = None) -> Optional[dict]:
+def answer_stage(task_id: int, seq: int, text: str, expect_attempt: Optional[int] = None,
+                 unlock: bool = False) -> Optional[dict]:
     """Answer a stage's questions; the stage resumes (attempt+1) with the
     answer in pending_answer. Also valid from plan_ready so a task restored
     from backlog / reopened with an awaiting stage is not stranded.
     ``expect_attempt``: the attempt whose question the caller's button was
     about — every new question is a new attempt, so an older card of the
-    same stage must not answer it."""
+    same stage must not answer it. ``unlock``: the user tapped the answer that
+    opens what the question names, until this stage has ended."""
     now = _now()
     text = (text or "").strip()
     if not text:
@@ -1753,6 +1785,9 @@ def answer_stage(task_id: int, seq: int, text: str, expect_attempt: Optional[int
         if stage is None:
             return None
         _start_stage(cx, task_id, stage, now, pending_answer=text)
+        if unlock and stage["unlock"]:
+            cx.execute("UPDATE task_stages SET unlocked_json=? WHERE id=?",
+                       (json.dumps(sorted({*stage["unlocked"], *stage["unlock"]})), stage["id"]))
     return get_task(task_id)
 
 
@@ -2049,7 +2084,7 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
     otherwise the task blocks (no planning loop)."""
     from . import click_rules  # late: reads the project's config
     now = _now()
-    found = click_rules.in_task(task_id)
+    found, wording = click_rules.in_task(task_id), click_rules.wording_in_task(task_id)
     parsed = stage_result.parse_plan(plan_text)
     if parsed and cx_mod.normalize(parsed.get("complexity")):
         cur = get_task(task_id) or {}
@@ -2090,6 +2125,7 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             # "Not said" was let through for that one plan only.
             "touches_ok": [t for t in plan["touches_ok"] if t != red_lines.UNKNOWN],
             "found": plan["found"] if found is None else found, "advised": plan["advised"],
+            "wording": wording, "wording_ok": plan["wording_ok"],
         })
         limits = _plan_from_json(plan_json)
         repos = _reconcile_repos(task, parsed)
@@ -2531,7 +2567,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
     running, or attempt mismatch after a stop/retry)."""
     from . import click_rules  # late: reads the project's config
     now = _now()
-    found = click_rules.in_task(task_id)
+    found, wording = click_rules.in_task(task_id), click_rules.wording_in_task(task_id)
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] != "running":
@@ -2587,6 +2623,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
         _evidence_gate(res, stage, _stage_rows(cx, task_id), evidence)
         _suite_gate(res, evidence)
         _release_gate(res, stage, evidence, _stage_rows(cx, task_id))
+        service_lock.ask(res, stage["role"] in agent_roles.CONFIRM_ROLES)
         if res.verdict == "wait":
             _check_wait(stage, res)
         if res.metrics:
@@ -2621,8 +2658,9 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
         )
         stages = _stage_rows(cx, task_id)
         plan = task["plan"]
-        if found is not None and found != plan["found"]:
-            _set_task(cx, task_id, now, plan_json=json.dumps({**json.loads(task["plan_json"] or "{}"), "found": found}))
+        if found is not None and found != plan["found"] or wording != plan["wording"]:
+            _set_task(cx, task_id, now, plan_json=json.dumps({
+                **json.loads(task["plan_json"] or "{}"), "found": plan["found"] if found is None else found, "wording": wording}))
 
         def _block(reason: str) -> None:
             _set_task(cx, task_id, now, status="blocked", stop_reason=reason, last_busy_kind=None)
@@ -2666,7 +2704,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
             return _task_row(cx, task_id)
         _set_task(cx, task_id, now, status="plan_ready", last_busy_kind=None)
         if is_advisor(stage):
-            _note_advised(cx, task_id, now)
+            _note_advised(cx, task_id, now, res.wording_only)
         _ask_advisor(cx, task_id, now)
         nxt = next(s for s in _stage_rows(cx, task_id) if s["status"] == "pending")
         _autopilot_next(cx, _task_row(cx, task_id), nxt, now)

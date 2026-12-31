@@ -96,6 +96,7 @@ class Project:
     autopilot_max_per_day: int = 3
     autopilot_release: bool = False   # may roll out by itself (tasks/autorelease.py)
     push_released: bool = False       # what went live is noted for a push (tasks/push_requests.py)
+    locked: str = ""    # what the Docker proxy opens only after a tap, in the user's words (tasks/service_lock.py)
 
     @property
     def control_dir(self) -> Path:
@@ -128,6 +129,7 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             tasks=bool(cfg.get("tasks", True)),
             mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
             push_released=_flag(pid, cfg, "push_released"),
+            locked=str(cfg.get("locked") or "").strip(),
             **_autopilot(pid, cfg.get("autopilot")),
         )
     _registry.clear()

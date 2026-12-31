@@ -435,7 +435,7 @@ def test_update_plan_replaces_pending_tail_only(db):
     assert got[1]["status"] == "done" and got[1]["role"] == "implementation-engineer"
     # deploy after the review (integration-ops may follow the final reviewer)
     assert [got[i]["role"] for i in sorted(got) if i > 1] == ["reviewer", "integration-ops"]
-    assert u["plan"] == {"exit_criteria": ["x"], "max_rounds": 2, "max_stages": 6, "rationale": "because", "new_repo": None, "touches": ["unknown"], "touches_ok": [], "found": {}, "advised": []}
+    assert u["plan"] == {"exit_criteria": ["x"], "max_rounds": 2, "max_stages": 6, "rationale": "because", "new_repo": None, "touches": ["unknown"], "touches_ok": [], "found": {}, "advised": [], "wording": "plan", "wording_ok": ""}
     assert u["budget_usd"] == 3.0
     with pytest.raises(db.TransitionError):
         db.update_plan(t["id"], [{"role": "reviewer"}] * 7, max_stages=6)

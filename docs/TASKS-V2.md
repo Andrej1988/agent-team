@@ -332,6 +332,21 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Docker-Zugang, über den der Proxy laufende Dienste nur lesen lässt. Nur
   Release-Stufen behalten den vollen. Schützt vor Versehen, nicht vor Absicht:
   beide laufen im selben Worker-Container.
+- **Gesperrte Dienste** (`tasks/service_lock.py`, `locked: <Bezeichnung>` in
+  `projects.yaml`, z. B. „Bots mit echtem Geld“): Agenten dürfen den Code dieser
+  Dienste ändern und testen, aber der Docker-Proxy des Deployments lässt sie von
+  keinem Agenten bauen, starten, ersetzen oder betreten, auch nicht in der
+  Release-Stufe. Braucht diese einen davon, endet sie mit `needs_input` und
+  `"unlock": ["<container>", …]`; die App setzt die Antwort „Freigeben: …“ selbst
+  davor. Nur das Antippen dieser Antwort öffnet die Sperre, kein eigener Text und
+  keine Antwort eines Agenten, nur für die genannten Container und nur, solange
+  diese Stufe läuft (höchstens 6 Stunden je Lauf). Die App schreibt das nach
+  `<data>/unlock/<projekt>.json` (`{"until": <Unixzeit>, "open": [{"task", "stage",
+  "containers"}]}`) und erneuert es; ohne Erneuerung läuft es nach 5 Minuten ab. Was
+  überhaupt gesperrt ist, entscheidet der Proxy nach seiner eigenen Liste. Der Worker
+  bekommt sie als Text in `AT_LOCKED_SERVICES`, dann steht die Regel im Auftrag der
+  Release-Stufe. **Grenze:** Geschützt sind die Container, nicht Zugangsdaten, die ein
+  Agent anderswo lesen kann.
 - **Rote Linien** (`tasks/red_lines.py`): Nie von selbst geht, was nicht
   zurückzuholen ist oder wirklich schadet: echtes Geld, Kosten und Abos,
   Sicherheit (Login, Zugriff, Firewall, Zugangsdaten, Erreichbarkeit), Löschen
@@ -366,6 +381,14 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   später noch etwas anderes in der Änderung, wird sie dazu neu gefragt. War die Rolle
   an einem Task beteiligt, gibt der User den Rollout frei. Bei Tasks, deren Stufen
   der User alle selbst freigibt, kommt keine dazu.
+  **Nur der Wortlaut:** Regeln mit `wording: true` (nur bei `legal`) nennen Texte, die
+  sich ohne Klick ändern dürfen, wenn der Berater es mit `"wording_only": true`
+  bestätigt: Rechte, Pflichten und der Umgang mit Daten bleiben gleich, der Text ist nur
+  anders gesagt oder an das angepasst, was die App vorher schon tat. Die Bestätigung gilt
+  für genau die geprüfte Änderung (Prüfsumme ohne Tests); ändert sich danach etwas, wird
+  er neu gefragt. Code setzt die Grenze: Sind in einem solchen Text Zahlen, Adressen oder
+  Links anders oder trifft noch eine andere Rechtsregel zu, zählt seine Bestätigung nicht.
+  Alle anderen Linien (Löschen, Nutzerdaten, Datenquellen …) fragen weiter.
   Pro Projekt in `projects.yaml`: `autopilot: {allow: [live_data],
   click_repos: [...]}`. `allow` lässt Korrekturen falscher Live-Daten zu (mehr
   geht dort nicht), `click_repos` behandelt Repos wie Live-Repos. **Grenze:** 4 ist

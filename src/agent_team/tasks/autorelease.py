@@ -36,7 +36,6 @@ QUIET_S = 120.0       # the task chat may still be writing its summary
 APPLYING = "„Übernehmen“ läuft gerade"
 WORKING = "im Task-Chat arbeitet gerade ein Agent"
 FRESH_S = 3 * DAY_S   # older finished work that was never merged was left alone on purpose
-CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 
 _TEST = re.compile(r"(^|/)(tests?|__tests__|fixtures)/|(^|/)(test_[^/]*|conftest)\.py$|\.(test|spec)\.[a-z]+$", re.I)
 _DOC = re.compile(r"\.(md|rst|txt)$", re.I)
@@ -135,24 +134,32 @@ def _only_guides(task_id: int) -> set[str]:
     return {r for r, found in paths.items() if all(_SKILL.search(p) for p in found)}
 
 
-def _click_refusals(task_id: int, state: dict, repos: set[str]) -> list[str]:
+def _wording_only(task: dict) -> bool:
+    """The adviser confirmed exactly what is on the branch now."""
+    ok = (task.get("plan") or {}).get("wording_ok") or ""
+    return ok not in ("", click_rules.PLANNED) and ok == click_rules.wording_in_task(task["id"])
+
+
+def _click_refusals(task_id: int, state: dict, repos: set[str], reworded: bool) -> list[str]:
     """What only the user lets through by the project's own rules, and new
-    internet addresses (click_rules.py)."""
+    internet addresses (click_rules.py). ``reworded``: _wording_only, there is
+    no other legal rule in the change then."""
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
         hits = click_rules.found(diff, {"repos": {n: state["repos"][n] for n in repos}})
     except (OSError, ValueError, TypeError) as e:
         log.warning("release of #%s: click rules not checked: %s", task_id, e)
         return ["nicht geprüft, ob neue Internet-Adressen oder etwas Rechtliches in der Änderung steckt"]
-    return [f"enthält: {h}" for h in hits]
+    return [f"enthält: {h}" for h in hits if not (reworded and h.line == "legal")]
 
 
-def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
+def _diff_refusals(task_id: int, repos: set[str], reworded: bool) -> list[str]:
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
+        texts = click_rules.legal_texts(diff) if reworded else set()
     except (OSError, ValueError):
         return ["Änderungen nicht lesbar"]
-    if CUT in diff[-100:]:
+    if click_rules.CUT in diff[-100:]:
         return ["zu viele Änderungen, um sie ganz zu prüfen"]
     seen, hits, name, head = set(), {}, None, True
     sql: dict[str, list[str]] = {}      # text of .sql files; whole only of the new ones
@@ -171,7 +178,7 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
                     continue
                 if path.lower().endswith(".sql"):
                     sql.setdefault(path, [])
-                if _LEGAL.search(path):
+                if _LEGAL.search(path) and path not in texts:
                     hits.setdefault("Rechtstexte", path)
                 for what, rx in LOCKED:
                     if not _DOC.search(path) or what in ("Einstellungen oder Infrastruktur", "neue oder andere Abhängigkeiten"):
@@ -200,7 +207,7 @@ def _diff_refusals(task_id: int, repos: set[str]) -> list[str]:
     return [f"ändert {what} ({path})" for what, path in hits.items()]
 
 
-def _branch_refusals(task_id: int, again: bool = False) -> list[str]:
+def _branch_refusals(task_id: int, again: bool = False, reworded: bool = False) -> list[str]:
     """``again``: the change may be merged already, by the release that failed."""
     st = mirror.worktree_state(task_id) or {}
     repos = st.get("repos")
@@ -226,7 +233,7 @@ def _branch_refusals(task_id: int, again: bool = False) -> list[str]:
         out.append(f"Repo nur mit deinem Klick: {', '.join(hit)}")
     if unknown:
         out.append("autopilot.click_repos nennt unbekannte Repos")
-    return out + _diff_refusals(task_id, changed) + _click_refusals(task_id, st, changed)
+    return out + _diff_refusals(task_id, changed, reworded) + _click_refusals(task_id, st, changed, reworded)
 
 
 def _chat_refusals(task_id: int, since: Optional[float], now: float) -> list[str]:
@@ -280,13 +287,14 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     if not isinstance(touches, list) or any(t not in red_lines.TOUCHES for t in touches):
         out.append("der Plan sagt nicht klar, was er berührt")
         touches = []
-    if hit := (set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"]):
+    reworded = _wording_only(task)
+    if hit := ((set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"])) - ({"legal"} if reworded else set()):
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
-    if (adviser := click_rules.advisor()) and any(s["role"] == adviser for s in ran):
+    if not reworded and (adviser := click_rules.advisor()) and any(s["role"] == adviser for s in ran):
         out.append(f"{mirror._role_label(adviser)} war beteiligt")
     if task.get("paused_reason") or task.get("user_paused_at"):
         out.append("pausiert")
-    out += _branch_refusals(task["id"], again)
+    out += _branch_refusals(task["id"], again, reworded)
     out += _chat_refusals(task["id"], max((autoclose._when(s.get("finished_at")) or 0 for s in ran), default=None), now)
     return out
 
@@ -382,11 +390,13 @@ def tick(now: Optional[float] = None) -> Optional[int]:
         if not task or changed is None or now - changed < QUIET_S or refusals(task, stages, now):
             continue
         seq = _waiting(task, stages)["seq"]
+        said = mirror._opinion(stages) if _wording_only(task) else ""
         # The record first: nothing goes live that the lead chat does not show.
         if not mirror._post(lead.id, "alert", {
                 "title": f"Rollt selbst aus: #{tid} {task['title']}"[:200], "source": "autopilot", "level": "info",
                 "text": "Alle Stufen sind bestanden, die Tests sind grün, keine rote Linie ist berührt. Danach wird geprüft, "
-                        "ob alle Dienste laufen. Wenn nicht, kommt der alte Stand zurück, und du bekommst eine Meldung.",
+                        "ob alle Dienste laufen. Wenn nicht, kommt der alte Stand zurück, und du bekommst eine Meldung."
+                        + (f"\n\nRechtstexte sind geändert, aber nur im Wortlaut. {said}" if said else ""),
                 "buttons": _goto(tid)}):
             return None
         autoclose.record("releasing", task=tid, title=task["title"], seq=seq)

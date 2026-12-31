@@ -33,7 +33,7 @@ from .. import decisions, projects, triggers
 from ..log_redaction import redact
 from . import agent_roles
 from . import db as tasks_db
-from . import autoclose, autorelease, autostart, decide, mirror, retests, similar, stage_result
+from . import autoclose, autorelease, autostart, decide, mirror, retests, service_lock, similar, stage_result
 
 router = APIRouter()
 
@@ -1901,7 +1901,8 @@ def stage_answer_option(task_id: int, seq: int, body: OptionBody, request: Reque
         t = _transition(task_id, tasks_db.keep_waiting, seq, what="answer", expect_attempt=body.attempt)
     else:
         t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
-                        what="answer", expect_attempt=body.attempt)
+                        what="answer", expect_attempt=body.attempt, unlock=body.index == 0)
+        service_lock.tick()     # open before the stage goes on
     decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — gewählt: {opts[body.index]}",
                      task_id=task_id)
     step("opt", f":{seq}:{body.attempt}:{body.index}", opts[body.index])

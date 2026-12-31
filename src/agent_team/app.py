@@ -47,7 +47,7 @@ from contextlib import asynccontextmanager
 from . import browser_view, budget, deploy, inbox, projects, push, triggers
 from .chat import web as chat_web
 from .chat import service as chat_service
-from .tasks import autoclose, autorelease, push_requests, retests
+from .tasks import autoclose, autorelease, push_requests, retests, service_lock
 from .tasks import db as tasks_db
 from .tasks import mirror as task_mirror
 from .tasks import router as tasks_router
@@ -194,6 +194,20 @@ async def release_loop() -> None:
                 log.warning("release loop %s: %s", p.id, e)
 
 
+async def unlock_loop() -> None:
+    """Locked services: open while the stage runs that the user opened them for (tasks/service_lock.py)."""
+    while True:
+        for p in projects.all_projects():
+            if not (p.tasks and p.locked):
+                continue
+            try:
+                with projects.use(p):
+                    await asyncio.to_thread(service_lock.tick)
+            except Exception as e:  # the file then runs out by itself
+                log.warning("unlock loop %s: %s", p.id, e)
+        await asyncio.sleep(5)
+
+
 async def mirror_loop() -> None:
     """Task chats: post pipeline state changes (tasks/mirror.py)."""
     while True:
@@ -209,7 +223,8 @@ async def lifespan(_app: FastAPI):
     tasks_db.budget_gate = _budget_gate
     budget.adopt_config()
     loops = [asyncio.create_task(resume_loop()), asyncio.create_task(wake_loop()), asyncio.create_task(mirror_loop()),
-             asyncio.create_task(retest_loop()), asyncio.create_task(release_loop())]
+             asyncio.create_task(retest_loop()), asyncio.create_task(release_loop()),
+             asyncio.create_task(unlock_loop())]
     if os.environ.get("AT_INBOX_PUSH", "1") == "1":
         loops.append(asyncio.create_task(inbox.notify_loop()))
     yield

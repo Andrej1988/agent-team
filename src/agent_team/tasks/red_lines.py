@@ -74,6 +74,12 @@ def from_plan(value: Any) -> list[str]:
     return sorted({v if v in TOUCHES else UNKNOWN for v in got})
 
 
+def wording_only(plan: dict) -> bool:
+    """The adviser confirmed that legal texts change in their wording alone, and
+    the change is still the one it saw (click_rules.wording)."""
+    return bool(plan.get("wording")) and plan["wording"] == plan.get("wording_ok")
+
+
 def open_in(task: dict) -> list[str]:
     """What the plan of a self-started task touches, or its change so far
     contains (``found``), and the user has not seen yet. A plan from before
@@ -84,6 +90,8 @@ def open_in(task: dict) -> list[str]:
         return []
     seen = plan.get("touches_ok") or []
     lines = [*(touches or []), *(t for t in plan.get("found") or {} if t not in (touches or []))]
+    if wording_only(plan):
+        lines = [t for t in lines if t != "legal"]
     return [t for t in lines if (t in HOLD or t == UNKNOWN) and t not in seen]
 
 

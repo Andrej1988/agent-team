@@ -18,7 +18,9 @@ to projects.yaml, where agents cannot write, read anew each time:
 Of the patterns ``added``, ``removed`` (fewer such lines than before),
 ``changed`` (one line each) and ``smaller``, ``larger`` (a setting's name; a
 limit that is gone counts too, and one that is new for ``larger``) one is
-enough; without any, the change of the file is.
+enough; without any, the change of the file is. ``wording: true`` (only with
+``legal``) marks a text that may change without the user as long as the
+adviser confirms that it is the wording alone (``wording``).
 
 A project whose autopilot rolls out by itself needs its entry, if only
 ``{rules: []}``: a lost file or a typo must not pass for "nothing to ask".
@@ -26,9 +28,11 @@ A project whose autopilot rolls out by itself needs its entry, if only
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Iterable, NamedTuple, Optional
 
@@ -39,8 +43,14 @@ from . import hosts, red_lines
 
 log = logging.getLogger("agent_team.click_rules")
 
+CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 UNREADABLE = "die Klick-Regeln des Projekts sind nicht lesbar"
 _PATTERNS = ("files", "new_files", "added", "removed", "changed", "smaller", "larger")
+PLANNED = "plan"    # ``wording`` of a task that has changed nothing yet
+# What a legal text states as fact: numbers, addresses, links. Not the date it was revised, nor a task's number.
+_FACT = re.compile(r"[^\s<>\"'()|*]*(?:\d|@|://)[^\s<>\"'()|*]*")
+_LAYOUT = re.compile(r"""\b(class|id|style)=("[^"]*"|'[^']*')|</?h\d\b""", re.I)
+_REVISED = re.compile(r"\b(Stand|Fassung|as of|last updated)\b\W{0,12}(vom )?(\d{1,2}\.\s?(\w+|\d{1,2}\.)\s?\d{4}|\w+ \d{1,2}, \d{4}|\d{4}-\d\d-\d\d)|#\d+", re.I)
 
 
 class Hit(NamedTuple):
@@ -77,6 +87,7 @@ class Rule:
     changed: Optional[re.Pattern] = None
     smaller: Optional[re.Pattern] = None
     larger: Optional[re.Pattern] = None
+    wording: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,12 +104,15 @@ def parse(cfg: object) -> Rules:
         raise ValueError("click rules know only advisor and a list of rules")
     out = []
     for r in cfg.get("rules") or []:
-        if not isinstance(r, dict) or set(r) - {"line", "what", *_PATTERNS} or any(not isinstance(v, str) or not v for v in r.values()):
+        texts = {k: v for k, v in r.items() if k != "wording"} if isinstance(r, dict) else {}
+        if set(texts) - {"line", "what", *_PATTERNS} or not texts or any(not isinstance(v, str) or not v for v in texts.values()):
             raise ValueError(f"click rule not understood: {r!r}")
+        if r.get("wording", False) not in (True, False) or r.get("wording") and r.get("line") != "legal":
+            raise ValueError(f"wording: true goes only with line: legal: {r!r}")
         if r.get("line") not in red_lines.TOUCHES or not r.get("what") or not set(r) & set(_PATTERNS):
             raise ValueError(f"a click rule needs line ({', '.join(red_lines.TOUCHES)}), what and a pattern: {r!r}")
         try:
-            out.append(Rule(r["line"], r["what"], **{k: re.compile(r[k], re.I) for k in _PATTERNS if k in r}))
+            out.append(Rule(r["line"], r["what"], wording=bool(r.get("wording")), **{k: re.compile(r[k], re.I) for k in _PATTERNS if k in r}))
         except re.error as e:
             raise ValueError(f"click rule {r['what']!r}: {e}") from None
     return Rules(tuple(out), str(cfg.get("advisor") or ""))
@@ -229,6 +243,69 @@ def found(diff: str, state: dict) -> list[Hit]:
             raise ValueError(f"new addresses in {name} not looked for")
         out += [Hit("source", f"neue Internet-Adresse {host}", path) for host, path in new]
     return out
+
+
+def _facts(lines: list[str], rule: Rule) -> Counter:
+    """What ``lines`` state; of a rule that names lines, only in those."""
+    rx = [r for r in (rule.added, rule.removed, rule.changed) if r]
+    return Counter(t for x in lines if not rx or any(r.search(x) for r in rx)
+                   for m in _FACT.findall(_REVISED.sub(" ", _LAYOUT.sub(" ", x))) if (t := m.strip(".,;:!?")))
+
+
+def _same_facts(c: Change, rule: Rule) -> bool:
+    return _facts(c.removed, rule) == _facts(c.added, rule)
+
+
+def legal_texts(diff: str) -> set[str]:
+    """Paths of the changed legal texts whose wording an adviser may let through."""
+    rules = [r for r in load().rules if r.wording]
+    return {p for c in read(diff) if in_changes([c], rules) for p in c.paths}
+
+
+def _print(diff: str) -> str:
+    """One name for exactly this change: what it adds and takes away outside
+    tests. The same after the live branch moved on underneath it."""
+    parts = []
+    for repo in re.split(r"^(?=##### )", diff, flags=re.M):
+        name = repo.partition("\n")[0].rsplit(" (", 1)[0]
+        for part in re.split(r"^(?=diff --git )", repo, flags=re.M)[1:]:
+            lines = part.splitlines()
+            m = re.fullmatch(r"diff --git a/(.+) b/(.+)", lines[0])
+            if m and all(hosts.TEST.search(p) for p in m.groups()):
+                continue
+            at = next((i for i, x in enumerate(lines) if x.startswith("@@")), None)     # None: a picture, say
+            head = [x for x in lines[:at] if at is None or not x.startswith("index ")]
+            body = [] if at is None else [x for x in lines[at:] if x[:1] in ("+", "-")]
+            parts.append("\n".join([name, *head, *body]))
+    return hashlib.sha256("\0".join(sorted(parts)).encode()).hexdigest()
+
+
+def wording(diff: str) -> str:
+    """What the adviser confirms with ``wording_only``: this very change, or
+    PLANNED while there is none. "" = nobody can confirm it, the user decides:
+    no marked legal text in it, another legal rule hit as well, or a number, an
+    address or a link in a legal text is different (periods, amounts, who is
+    responsible). Raises ValueError when something is not readable."""
+    changes, rules = read(diff), [r for r in load().rules if r.line == "legal"]
+    if not changes:
+        return PLANNED
+    texts = [(c, r) for c in changes for r in rules if r.wording and in_changes([c], [r])]
+    if not texts or in_changes(changes, [r for r in rules if not r.wording]) or not all(_same_facts(c, r) for c, r in texts):
+        return ""
+    return _print(diff)
+
+
+def wording_in_task(task_id: int) -> str:
+    """``wording`` of the task's branch as it is now; "" also when it is not readable."""
+    try:
+        base = projects.current().control_dir / "worktrees" / str(int(task_id))
+        diff = base.with_suffix(".diff").read_text(encoding="utf-8")
+        return "" if CUT in diff[-100:] else wording(diff)
+    except FileNotFoundError:
+        return PLANNED
+    except (OSError, ValueError, LookupError, RuntimeError) as e:
+        log.warning("task #%s: wording not checked: %s", task_id, e)
+        return ""
 
 
 def in_task(task_id: int) -> Optional[dict[str, list[str]]]:
