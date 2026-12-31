@@ -393,6 +393,14 @@ def _branch_refusals(task_id: int, stages: list[dict]) -> list[str]:
     return []
 
 
+def only_paper(task: dict) -> bool:
+    """A project with real money in some repos, and this task touches none of them."""
+    cat = agent_roles.current()
+    ours = cat.LIVE_BOT_REPOS | cat.click_repos()[0]
+    known = {cat.normalise_repo(r) for r in task.get("repos") or []}
+    return bool(cat.LIVE_BOT_REPOS and known) and None not in known and not ours & known
+
+
 def _repo_refusals(task: dict) -> list[str]:
     live = agent_roles.LIVE_BOT_REPOS
     if not live:
@@ -535,8 +543,8 @@ def status() -> dict:
             record("objection", task=t)   # the chat may move on, the objection stays
     objections = sorted(known)
     shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest", "started", "start_failed",
-                                                "start_switch", "releasing", "released", "release_failed", "release_switch")]
+                                                "start_switch", "releasing", "released", "release_failed", "release_switch", "stuck")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
             "answers": decide.status(rows), "start": autostart.status(cfg, rows),
-            "release": autorelease.status(cfg, rows), "log": shown[-20:][::-1]}
+            "release": autorelease.status(cfg, rows), "release_trial": autorelease.trial(rows), "log": shown[-20:][::-1]}

@@ -71,6 +71,49 @@ def test_what_the_adviser_may_confirm(on, texts, change, may):  # noqa: F811
     assert ("less" if name.startswith(click_rules.LESS) else bool(name)) == may
 
 
+P = "web/privacy.html"
+
+
+@pytest.mark.parametrize("change,may", [
+    # Periods in words count like those in digits.
+    (patch(P, "-Bons speichern wir sechs Monate.", "+Bons speichern wir zwölf Monate."), False),
+    (patch(P, "-Bons speichern wir zwölf Monate.", "+Bons speichern wir sechs Monate."), "less"),
+    (patch(P, "-Bons speichern wir sechs Monate.", "+Wir heben Bons 6 Monate auf."), True),
+    (patch(P, "-Bons speichern wir ein Jahr.", "+Bons speichern wir unbegrenzt."), False),
+    (patch(P, "-Bons speichern wir unbegrenzt.", "+Bons speichern wir ein halbes Jahr."), "less"),
+    (patch(P, "-Bons löschen wir nach einem Jahr.", "+Bons werden nicht gelöscht."), False),
+    (patch(P, "-Bons löschen wir.", "+Bons bleiben dauerhaft gespeichert."), False),
+    (patch(P, "-Nach 30 Tagen löschen wir Bons.", "+Nach 30 Tagen werden Bons dauerhaft gelöscht."), True),
+    (patch(P, "-eine 14-tägige Frist", "+eine Frist von zwei Wochen"), True),
+    (patch(P, "-eine 14-tägige Frist", "+eine dreimonatige Frist"), False),
+    (patch(P, "-kept for a year", "+kept for half a year"), "less"),
+    (patch(P, "-kept for half a year", "+kept for a year"), False),
+    (patch(P, "-höchstens 30 Tage", "+mindestens 30 Tage"), False),
+    (patch(P, "-nach einigen Tagen", "+nach einigen Monaten"), False),
+    # Two that changed places.
+    (patch(P, "-Protokolle löschen wir nach 30 Tagen.", "-Bons löschen wir nach 7 Tagen.",
+           "+Protokolle löschen wir nach 7 Tagen.", "+Bons löschen wir nach 30 Tagen."), False),
+    (patch(P, "-<td>30 Tage</td>", "-<td>Bons</td>", "-<td>7 Tage</td>", "+<td>7 Tage</td>", "+<td>Bons</td>", "+<td>30 Tage</td>"), False),
+    (patch(P, "-Protokolle 90 Tage, Bons 30 Tage", "+Protokolle 30 Tage, Bons 60 Tage"), False),
+    (patch(P, "-Liste an a@x.test, Bons an b@x.test", "+Liste an b@x.test, Bons an a@x.test"), False),
+    # A sentence over two lines, and half of it in a line that did not change.
+    (patch(P, "-Bons löschen wir nach 30", "-Tagen.", "+Bons löschen wir nach 30", "+Monaten."), False),
+    (patch(P, "-Tagen löschen wir sie.", "+Monaten löschen wir sie."), False),
+    (patch(P, "-Bons löschen wir nach sechs", "+Bons löschen wir nach zwölf"), False),
+    (patch(P, "-Bons löschen wir nach sechs", "-Monaten.", "+Nach sechs Monaten", "+löschen wir Bons."), True),
+    (patch(P, "-Bons löschen wir nach <strong>30</strong> Tagen.", "+Bons löschen wir nach <strong>30</strong> Monaten."), False),
+    (patch(P, "-Bons löschen wir nach <strong>30</strong> Tagen.", "+Nach <em>30</em>&nbsp;Tagen löschen wir Bons."), True),
+    # A whole sentence may move.
+    (patch(P, "-Protokolle des Servers heben wir für die Fehlersuche höchstens 7 Tage auf.", "-Bons 30 Tage.",
+           "+Bons 30 Tage.", "+Protokolle des Servers heben wir für die Fehlersuche höchstens 7 Tage auf."), True),
+    # A second period, longer than the one it replaces.
+    (patch(P, "-Bons 30 Tage", "+Bons 7 Tage, Rechnungen ein Jahr"), False),
+])
+def test_what_a_text_states(on, texts, change, may):  # noqa: F811
+    name = click_rules.wording(change)
+    assert ("less" if name.startswith(click_rules.LESS) else bool(name)) == may
+
+
 def test_the_name_of_a_change(on, texts):  # noqa: F811
     name = click_rules.wording
     assert name("") == click_rules.PLANNED

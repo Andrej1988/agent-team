@@ -94,6 +94,8 @@ class TaskCreate(BaseModel):
     # here. A follow-up names its source and inherits the mark.
     origin: Optional[Literal["outside"]] = None
     from_task: Optional[int] = Field(None, ge=1, lt=10**15)
+    # The task whose change brought this error in, as the git history shows it.
+    caused_by: Optional[int] = Field(None, ge=1, lt=10**15)
 
 
 class TaskUpdate(BaseModel):
@@ -456,6 +458,13 @@ def _add_board_info(rows: list[dict]) -> None:
         t["board"] = {"stages": p, "pending_apply": bool(st and st.get("pending"))}
 
 
+@router.get("/releases")
+def releases(days: int = 7):
+    since = datetime.now().astimezone() - timedelta(days=max(1, min(days, 90)))
+    return {**tasks_db.releases(since.isoformat(timespec="seconds")), "trial": projects.current().autopilot_trial,
+            "looked": autorelease.looked(since.timestamp())}
+
+
 @router.get("/role-stats")
 def role_stats(days: int = 7):
     since = (datetime.now().astimezone() - timedelta(days=min(max(days, 1), 365))).isoformat(timespec="seconds")
@@ -599,6 +608,7 @@ def create_task(body: TaskCreate, request: Request):
         complexity_by="user" if user else "agent",
         origin=body.origin,
         from_task=body.from_task,
+        caused_by=body.caused_by,
     )
 
 

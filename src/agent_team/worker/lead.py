@@ -166,7 +166,8 @@ def parse_lead(text: str) -> Optional[dict]:
                            "complexity": str(c.get("complexity") or "").strip(),
                            "complexity_reason": str(c.get("complexity_reason") or "").strip(),
                            "auto": c.get("auto") if isinstance(c.get("auto"), dict) else None,
-                           "repos": [str(x) for x in (c.get("repos") or []) if isinstance(x, str)]})
+                           "repos": [str(x) for x in (c.get("repos") or []) if isinstance(x, str)],
+                           **scouts.cause(c)})
     park = []
     for r_ in raw.get("park") or []:
         if isinstance(r_, dict) and isinstance(r_.get("id"), int) and str(r_.get("reason") or "").strip():
@@ -189,7 +190,8 @@ def parse_lead(text: str) -> Optional[dict]:
                                   "details": str(task.get("details") or "").strip(),
                                   "prio": task.get("prio") if task.get("prio") in (1, 2, 3) else 2,
                                   "repos": [str(x) for x in (task.get("repos") or []) if isinstance(x, str)],
-                                  "complexity": str(task.get("complexity") or "").strip()}})
+                                  "complexity": str(task.get("complexity") or "").strip(),
+                                  **scouts.cause(task)}})
     recommend = rows("recommend", "note")
     for r, src in zip(recommend, [r_ for r_ in raw.get("recommend") or []
                                   if isinstance(r_, dict) and isinstance(r_.get("id"), int)
@@ -466,7 +468,8 @@ FOLLOW = """  Work or a later check that somebody should really do needs a task,
     for a look whose date or event is still to come.
   Never do this with a decision, a go-ahead, or a step only the user can do:
   that belongs in "decision". Do not invent work to get a task closed, and do
-  not cover a point with a task that is merely about something similar."""
+  not cover a point with a task that is merely about something similar.
+  """ + scouts.CAUSED_BY
 
 # tasks/red_lines.py: the app only has a few words as a net under this answer.
 TOUCHES_NOTE = """What "touches" may name, for the work itself and for what it does once it is
@@ -604,7 +607,7 @@ code, memory notes — and decide:
 - "dismiss": noise, expected behaviour, transient, or already fixed — the
   user gets a card to delete these alerts; the reason must say why (with the
   evidence you checked).
-Every listed alert id belongs to exactly one group.
+Every listed alert id belongs to exactly one group. {scouts.CAUSED_BY}
 
 {SITTING_RULES.format(follow=FOLLOW)}
 
@@ -730,7 +733,7 @@ async def _create_follow_ups(sid: str, rows: list[dict], most: int) -> tuple[lis
         try:
             t = await asyncio.to_thread(tasks_api.create_task, c["title"],
                                         f"{c['details']}\n\n{FOLLOW_MARK}{c['from']}, angelegt vom Lead)",
-                                        c["prio"], c["repos"], from_task=c["from"])
+                                        c["prio"], c["repos"], from_task=c["from"], **scouts.cause(c))
             created.append(t)
             c["task"] = t
             made.setdefault(c["from"], []).extend(_claims([{"point": p, "task": t["id"]} for p in c["covers"]]))
@@ -1234,7 +1237,7 @@ async def run_lead(scout: dict, team_dir: Path, control: Path, label: str, cwd: 
             try:
                 t = await asyncio.to_thread(tasks_api.create_task, w["task"]["title"],
                                             f"{w['task']['details']}\n\n{SCOUT_MARK} lead · Watchdog {src})",
-                                            w["task"]["prio"], w["task"]["repos"])
+                                            w["task"]["prio"], w["task"]["repos"], **scouts.cause(w["task"]))
                 await asyncio.to_thread(_post, api_base, f"/api/tasks/{t['id']}/propose",
                                         {"note": f"Watchdog: {w['reason']}", **_complexity_fields(w["task"])})
                 fixes.append((t, w, items))

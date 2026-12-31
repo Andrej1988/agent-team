@@ -132,7 +132,7 @@ def _green_today(lay: workspace.Layout, key: str, path: Path, rec: Optional[dict
 
 def stage_output(verdict: str, summary: str, questions: Optional[list[str]] = None,
                  options: Optional[list[str]] = None, background: str = "",
-                 option_details: Optional[list[str]] = None) -> str:
+                 option_details: Optional[list[str]] = None, unlock: Optional[list[str]] = None) -> str:
     """A ``# Stage result`` the worker writes itself (no agent ran)."""
     obj: dict = {"verdict": verdict, "summary": summary}
     if questions:
@@ -143,6 +143,8 @@ def stage_output(verdict: str, summary: str, questions: Optional[list[str]] = No
         obj["background"] = background
     if option_details:
         obj["option_details"] = option_details
+    if unlock:
+        obj["unlock"] = unlock
     return "# Stage result\n```json\n" + json.dumps(obj, ensure_ascii=False) + "\n```"
 
 
@@ -492,17 +494,17 @@ def docs_only(lay: workspace.Layout, tid: int, key: str, path: Path) -> bool:
 NOTES_RE = re.compile(r"(^|/)\.claude/")
 
 
-def deploy_repos(lay: workspace.Layout, tid: int) -> list[str]:
-    """Repos where the task's branch changes something a running service
+def deploy_files(lay: workspace.Layout, tid: int) -> dict[str, list[str]]:
+    """repo -> what the task's branch changes there that a running service
     could use: any file that is not documentation, a test (fixtures included)
     or an agent note under ``.claude/``. Committed changes vs the live branch,
     deletions included — call it before "Übernehmen" moves the live branch."""
-    out = []
+    out: dict[str, list[str]] = {}
     for name, p in workspace.worktrees(lay, tid):
         base = workspace.live_branch(workspace._main_repo(lay, name))
         files = [f for f in workspace._git(p, "diff", "--name-only", f"{base}...HEAD").splitlines() if f.strip()]
-        if any(not (is_doc(f) or is_test(f) or NOTES_RE.search(f)) for f in files):
-            out.append(name or ".")
+        if used := [f for f in files if not (is_doc(f) or is_test(f) or NOTES_RE.search(f))]:
+            out[name or "."] = used
     return out
 
 

@@ -148,10 +148,30 @@ def role_lines(stats: list[dict]) -> str:
         for r in stats) or "(keine Stufen)"
 
 
+def release_lines(rel: dict) -> str:
+    """The autopilot's own rollouts, and errors that earlier rollouts brought in."""
+    rows, found = rel.get("rollouts") or [], rel.get("found") or []
+    own = [r for r in rows if r["itself"]]
+    bad = [r for r in rows if not r["ok"]]
+    out = [f"{len(rows)} Rollouts, davon {len(own)} vom Autopiloten selbst gestartet; gescheitert: "
+           + (", ".join(f"#{r['id']}{' (Autopilot)' if r['itself'] else ''}" for r in bad) or "keiner")]
+    out += [f"- selbst ausgerollt: #{r['id']} {r['title']}" for r in own]
+    out += [f"- Fehler gefunden: #{e['id']} {e['title']}\n  kam mit #{e['by']} {e['by_title']}"
+            + (" (vom Autopiloten ausgerollt)" if e["itself"] else "") for e in found]
+    seen = rel.get("looked") or []
+    if rel.get("trial"):
+        would = [r for r in seen if not r["reasons"]]
+        out.append(f"Nur zur Probe, er rollt hier nichts aus: {len(would)} von {len(seen)} hätte der Autopilot selbst ausgerollt")
+        out += [f"- hätte er ausgerollt: #{r['task']} {r['title']} ({ {True: 'ging gut', False: 'ging schief', None: 'noch offen'}[r['ok']]})" for r in would]
+    left = [r for r in seen if r["reasons"] and not r["itself"]]
+    out += [f"- blieb beim User: #{r['task']} {r['title']}: {'; '.join(r['reasons'])[:300]}" for r in left[:15]]
+    return "\n".join(out)
+
+
 def facts(active: list[dict], done: list[dict], backlog: list[dict], costs: dict[int, float],
           commits: dict, budget: dict, cutoff: datetime, closed: Optional[list[dict]] = None,
           roles: Optional[list[dict]] = None, stale: Optional[list[dict]] = None,
-          tests: Optional[list[dict]] = None) -> str:
+          tests: Optional[list[dict]] = None, releases: Optional[dict] = None) -> str:
     def line(t: dict, with_summary: bool = False) -> str:
         s = f"- #{t['id']} [{t['status']}] {t['title']}"
         if t.get("stop_reason"):
@@ -186,6 +206,9 @@ def facts(active: list[dict], done: list[dict], backlog: list[dict], costs: dict
 
 ## Ideen: {len(ideas)} offen, {len(new_ideas)} neu diese Woche, {len(parked_w)} ins Backlog (später), {len(closed_w)} geschlossen (wird nicht gemacht)
 {chr(10).join(line(t) for t in new_ideas[:15]) or "(keine neuen)"}
+
+## Rollouts diese Woche, und Fehler, die ein früherer Task mitgebracht hat
+{release_lines(releases or {})}
 
 ## Commits diese Woche (Repo: Autor Anzahl)
 {chr(10).join(commit_lines) or "(keine)"}
@@ -230,6 +253,12 @@ German, for the phone, at most ~25 lines, plain language, no long test-name list
    (name them: they need a repair, not a rerun).
    If old side branches are listed: one line naming them and what to do —
    merge (after bringing the live branch in) or remove; never build from them.
+   Then the rollouts, only if the autopilot started some itself or an error is
+   listed that an earlier task brought in: how many it started and how many
+   failed, then per such error one line: "#X kam mit #Y", and which check of #Y
+   should have caught it (look at its stages: review, tests, goal). For a trial
+   one line: how many it would have rolled out itself, which of them went wrong,
+   and the most common reason why it left one to the user.
 5. Next week: the 2-3 things you would do, in order.
 Start your final message with the line `{MARKER}` and put nothing after the report.
 """
@@ -261,11 +290,15 @@ async def run_report(scout: dict, team_dir: Path, control: Path, label: str, cwd
         roles = []
     if not isinstance(roles, list):
         roles = []
+    try:
+        releases = await asyncio.to_thread(_get, api_base, "/api/tasks/releases?days=7")
+    except Exception:  # noqa: BLE001 — an older web app
+        releases = {}
     stale = await asyncio.to_thread(stale_worktrees, _repo_dirs(team_dir, cwd), now)
     tests = await asyncio.to_thread(lambda: suites.week_stats(suites.read_history(control), cutoff))
     week = now.strftime("%V")
     prompt = build_prompt(label, persona, facts(active, done, backlog, costs, commits, budget, cutoff, closed,
-                                                roles, stale, tests), week)
+                                                roles, stale, tests, releases), week)
     log.info("[report %s] starting (KW %s)", sid, week)
     text, tools = await scouts._run_agent(prompt, scout.get("model"), cwd, None)
     i = (text or "").find(MARKER)

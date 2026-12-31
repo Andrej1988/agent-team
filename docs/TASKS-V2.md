@@ -232,6 +232,14 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   echtes Geld, Live-Daten, Löschen, Rechtliches, neue Datenquellen, Nutzerdaten,
   Rollouts, Zugangsdaten oder eine Veröffentlichung, heißt es „hätte das dir überlassen“. Überspringen,
   Schließen und Abhaken sagt er nie voraus.
+- **Stillstand** (`tasks/standstill.py`): Ist der Autopilot an, sieht die Web-App jede
+  halbe Stunde nach, ob er vorankommt, und meldet im Lead-Chat (mit Push), was steht
+  und warum: Der Lead ist überfällig (mehr als das Anderthalbfache seines
+  Abstands), ein Rollout dürfte seit drei Stunden von selbst starten, oder
+  Vorschläge, die er starten dürfte, hält seit einem Tag eine Grenze auf (z. B. das
+  Budget). Je Grund höchstens eine Meldung am Tag. Geht ein Schalter ohne den User
+  aus, steht auch das dort. Was ohnehin beim User liegt, zählt nicht: Dafür gibt es
+  die Karte.
 - **Klare Tasks selbst starten** (`tasks/autostart.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten. Der Lead nennt im täglichen
   Lauf, welche Empfehlung klar nötig ist, und im kleinen Lauf, welche der gerade
@@ -265,12 +273,15 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   ihm nur seine Regeln.
 - **Fertige Tasks selbst ausrollen** (`tasks/autorelease.py`): eigener Schalter,
   Standard aus, nur bei eingeschaltetem Autopiloten, nur mit `autopilot:
-  {release: true}` in `projects.yaml` und nie in einem Projekt mit `live_repos`.
+  {release: true}` in `projects.yaml`. Repos aus `live_repos` und `click_repos`
+  bleiben beim User, ebenso Release-Rollen, die nicht in `release_roles` stehen (falls
+  gesetzt), und Rollouts, deren Ziel einen Dienst aus `click_services` neu baut oder
+  startet, z. B. eine gemeinsame Datenbank.
   Kein Agent wirkt mit: Die Web-App sieht jede Minute nach, ob ein
   Task nur noch auf seine Release-Stufe wartet, und prüft: alle
   Stufen davor fertig, letzte Prüfung bestanden, keine offenen schweren Befunde;
   grüner Testlauf je geändertem Repo; keine rote Linie im Plan oder Titel (keine
-  Angabe = nein); Repos bekannt und nicht in `click_repos`; im Task-Chat keine
+  Angabe = nein); Repos bekannt und frei; im Task-Chat keine
   Frage, kein laufender Agent, nichts vom User seit der letzten Stufe. Wer den
   Task gestartet hat, ist egal. Bei einem Task des Users gilt zusätzlich: nicht,
   wenn er jede Stufe selbst freigibt (Autopilot des Tasks aus) oder im Auftrag
@@ -285,7 +296,18 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   `.sql`-Datei hält ihn nicht auf, wenn sie nur liest (`sql_reads.py`: nur
   Abfragen, nur bekannte Funktionen) oder im Ordner des Tasks (`…/task<Nr>/`) einzelne
   Zeilen über ihre `id` auf feste Werte zurücksetzt (Rückweg-Skript); jede andere zählt als Schema-Änderung. Ein
-  Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden.
+  Rollout zur selben Zeit, höchstens `max_per_day` in 24 Stunden. Einer, der auf eine
+  Antwort oder eine Uhrzeit wartet, hält nur die in seinen eigenen Repos auf, und
+  seine Karte sagt das.
+  **Nur zur Probe** (`release: trial`): Er rollt nichts aus, sondern notiert für jeden
+  wartenden Rollout, was die Prüfungen sagen, auch bei ausgeschaltetem Autopiloten
+  (`_look`, Protokoll `looked`). Der Schalter im Lead-Chat zeigt, wie viele er
+  gestartet hätte, wie die ausgingen und warum der Rest beim User blieb.
+  **Der Live-Stand hat sich geändert:** Musste direkt vor dem Rollout ein Agent den
+  Branch mit dem Live-Stand zusammenführen, geht nichts live, was so niemand geprüft
+  hat: Der Prüfer sieht es noch einmal an (`db._check_again`), dann entscheidet die
+  Web-App neu. Höchstens zweimal, danach ist der User dran. Hat der User den Rollout
+  getippt, läuft er durch.
   **Was erst der Rollout behebt** (z. B. falsche Zeilen, für die ein geprüftes
   Skript bereitliegt): Die Stufen markieren so einen Befund mit `"by_release":
   true`. Steht das auch im Ergebnis der letzten Prüfung, hält er den Rollout
@@ -313,10 +335,23 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   nach, mindestens eine Minute lang. Läuft ein Dienst nicht oder endet die Stufe
   nicht mit `pass`, startet er die geänderten Dienste mit dem alten Image neu, und
   die Stufe zählt als gescheitert. Dann geht der Schalter aus, und eine Meldung
-  steht im Lead-Chat. **Grenzen:** Zurück gehen nur Images, der Code bleibt im
+  steht im Lead-Chat. Beurteilt und zurückgesetzt wird nur, was zu diesem Rollout
+  gehört: Dienste, die sein Ziel nennt, die aus den Repos des Tasks laufen oder seine
+  Änderung enthalten. Ein Container, der schon vorher regelmäßig neu startete (seine
+  Arbeit endet und beginnt von vorn), gilt deshalb nicht als kaputt. Startet ein Dienst
+  eigene Container und läuft danach nicht einmal mehr die Hälfte davon, zählt das als
+  Fehler. **Grenzen:** Zurück gehen nur Images, der Code bleibt im
   Live-Ordner und Datenänderungen bleiben bestehen (die Stufe sichert sie vorher).
-  Rollt zur selben Zeit jemand anderes einen Dienst des Projekts aus, geht der
-  bei einem Fehlschlag mit zurück.
+- **Kein Dienst bleibt zurück** (`worker/affected.py`, jeder Rollout, auch nach einem
+  Klick): Das Ziel einer Release-Stufe entstand vor der Arbeit und nennt manchmal nicht
+  alle Dienste. Darum vergleicht der Worker die geänderten Dateien mit den Build-Ordnern
+  und Mounts der laufenden Dienste und nennt der Stufe alle, die die Änderung enthalten
+  und noch alt sind. Lässt sie einen weg, ohne in `not_rolled_out` einen Grund zu nennen,
+  fragt er in derselben Sitzung einmal nach. Was dann weder neu noch begründet ist, wird
+  ein offener Befund (`DIENSTE`), und der Task schließt sich nicht von selbst. Container,
+  die ein Dienst selbst startet, zählen mit. **Grenzen:** Geänderte Compose-Dateien
+  zählen nicht (welche Dienste sie betreffen, steht im Ziel), und ein Dienst, der Code
+  über einen Weg außerhalb von Build und Mount bezieht, bleibt unsichtbar.
 - **Push nach dem Rollout** (`tasks/push_requests.py`, `push_released: true` in
   `projects.yaml`, Standard aus): Agenten haben keine Zugangsdaten für GitHub
   und bekommen keine. Die Web-App schreibt für jeden erledigten Task, dessen
@@ -337,10 +372,15 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Dienste ändern und testen, aber der Docker-Proxy des Deployments lässt sie von
   keinem Agenten bauen, starten, ersetzen oder betreten, auch nicht in der
   Release-Stufe. Braucht diese einen davon, endet sie mit `needs_input` und
-  `"unlock": ["<container>", …]`; die App setzt die Antwort „Freigeben: …“ selbst
-  davor. Nur das Antippen dieser Antwort öffnet die Sperre, kein eigener Text und
+  `"unlock": ["<container>", …]`. Die Karte hat dann genau zwei Antworten, beide von der
+  App: „Freigeben: …“ und „Nein, sie bleiben, wie sie sind“. Nur das Antippen der ersten
+  öffnet die Sperre, kein eigener Text und
   keine Antwort eines Agenten, nur für die genannten Container und nur, solange
-  diese Stufe läuft (höchstens 6 Stunden je Lauf). Die App schreibt das nach
+  diese Stufe läuft (höchstens 6 Stunden je Lauf). **Was mitkommt:** Die Karte listet jeden
+  Commit auf, der seit dem letzten Bau in den Code dieser Dienste kam, nach Tasks sortiert,
+  auch die anderer Tasks (`affected.along`, aus dem Reflog des Live-Ordners); lässt sich das
+  nicht feststellen, sagt sie es. Kommt nach der Freigabe noch etwas dazu, bevor die Stufe
+  weiterläuft, wird neu gefragt, und bis dahin ist wieder zu. Die App schreibt die Freigabe nach
   `<data>/unlock/<projekt>.json` (`{"until": <Unixzeit>, "open": [{"task", "stage",
   "containers"}]}`) und erneuert es; ohne Erneuerung läuft es nach 5 Minuten ab. Was
   überhaupt gesperrt ist, entscheidet der Proxy nach seiner eigenen Liste. Der Worker
@@ -355,7 +395,8 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Bilder), neue Datenquellen oder häufigere Abrufe, Nutzerdaten. Auch Veröffentlichen
   geht nicht von selbst live. Viermal geprüft:
   1. beim Start: Antwort des Leads (`touches`), dazu wenige Wörter im Titel
-     als Netz;
+     als Netz (ein Schildchen davor wie „[RISK: live-strategy]“ zählt nicht, wenn der
+     Task nur Repos ohne echtes Geld berührt);
   2. nach jedem Plan: Der Planer nennt selbst, was der Plan berührt. Bei allem
      außer Live-Daten und Veröffentlichen und bei fehlender Angabe wartet ein selbst
      gestarteter Task vor der nächsten Stufe auf den Klick des Users; der Klick
@@ -370,7 +411,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
      gestarteten Task einmal je Linie an und lassen jeden Rollout beim User; die Karte
      vor dem Rollout nennt jeden Fund, auch schon durchgelassene. Die Datei wird jedes
      Mal neu gelesen. Ist sie kaputt oder fehlt der Eintrag eines Projekts mit
-     `autopilot: {release: true}`, rollt nichts von selbst aus;
+     `autopilot: {release: true}` (oder `trial`), rollt nichts von selbst aus;
   4. in jeder Stufe jedes Tasks: feste Verbote im Auftrag (`RED_LINES`), im
      Zweifel fragt die Stufe. Fragen eines selbst gestarteten Tasks beantwortet
      nur der User.
@@ -391,7 +432,9 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   nennt. Code setzt die Grenze: Sind in einem solchen Text Beträge, Adressen oder Links
   anders, ist eine Frist länger oder fehlt sie, oder trifft noch eine andere Rechtsregel
   zu, zählt keine der beiden Bestätigungen; kürzere und neu genannte Fristen gehen nur mit
-  der zweiten. Alle anderen Linien (Löschen, Nutzerdaten, Datenquellen …) fragen weiter.
+  der zweiten. Fristen liest er auch in Worten („sechs Monate“, „unbegrenzt“) und in der
+  Reihenfolge des Textes: Haben zwei die Plätze getauscht, ist das nicht derselbe Text
+  (`tasks/legal_facts.py`). Alle anderen Linien (Löschen, Nutzerdaten, Datenquellen …) fragen weiter.
   **Was die App künftig löscht** (Linie `erase`): Code, der erst später löscht (ein Nutzer
   löscht sein Konto, eine Frist läuft ab), hält niemanden beim Bauen auf. Nennt
   `click-rules.yaml` einen `checker` (z. B. die Security-Rolle), kommt er dran, wenn alles
@@ -400,7 +443,8 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   Bestätigung für genau diese Änderung oder ohne `checker` gibt der User den Rollout frei.
   Pro Projekt in `projects.yaml`: `autopilot: {allow: [live_data],
   click_repos: [...]}`. `allow` lässt Korrekturen falscher Live-Daten zu (mehr
-  geht dort nicht), `click_repos` behandelt Repos wie Live-Repos. **Grenze:** 4 ist
+  geht dort nicht), `click_repos` behandelt Repos wie Live-Repos. Beide stehen dort und
+  nicht in `team.yaml`, weil Agenten diese Datei ändern können. **Grenze:** 4 ist
   eine Anweisung, keine technische Wand; Stufen haben weiter Shell, Internet und
   Docker-Zugriff auf die Container ihres Projekts. Einen ersten Testabruf während
   einer Stufe findet 3 also erst danach. 3 sieht auch keine Adresse, die erst beim
@@ -417,6 +461,11 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   was gestartet ist und warum der Rest nicht. Neue Ideen von Agenten mit Prio 1
   sieht er sich auf demselben Weg an, auch ohne Karte, höchstens alle 2 Stunden
   gebündelt; was er nicht startet, bleibt für den täglichen Lauf.
+- **Fehler durch eigene Tasks:** Legen Scouts oder Lead einen Task für einen Fehler an,
+  nennen sie, wenn sie es belegen können, den Task, dessen Änderung ihn mitgebracht hat
+  (`caused_by`). Der Wochenbericht bekommt dazu alle Rollouts der Woche
+  (`GET …/tasks/releases`) und sagt, wie viele eigene sich später als fehlerhaft zeigten
+  und welche Prüfung es hätte merken müssen.
 - **Ablage:** `<data>/autopilot/<projekt>/` mit `config.json` und `audit.jsonl`.
   Diesen Ordner darf nur die Web-App beschreiben (Worker nicht einhängen, beim
   Chat-Dienst nur lesbar).

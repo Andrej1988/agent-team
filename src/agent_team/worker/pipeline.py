@@ -273,16 +273,35 @@ are free. If the work needs more, say in your result what the release stage has
 to do; do not look for a way around it."""
 
 
+# What affected.py found, before the stage starts and once more when its result leaves some out.
+SERVICES_NOTE = """### Services that contain this change and still run without it (binding)
+The worker compared the changed files with the build folders and mounts of the running services:
+{rows}
+Your goal was written before the work was done and may have missed some: a correction already went into one service while
+the one that does the job kept the old code. Rebuild and recreate every one that uses the change, also when your goal does
+not name it, with the same care (rollback image, running jobs, logs). One stays as it is when it never runs the changed
+code, or when the goal leaves it out on purpose (a trial on one service first, a later stage for the rest): then say so in
+your JSON block, `"not_rolled_out": {{"<name>": "<reason, one short German sentence>"}}`. A name may end in `*`. The worker
+compares again afterwards: what neither runs the new code nor is named there counts as forgotten."""
+SERVICES_AGAIN = """[Automatic message from the worker] Before your result counts: these services contain the change, still
+run without it, and your result does not say why:
+{rows}
+Rebuild and recreate those that use the change, with the same care as before, or give the reason for each in
+`not_rolled_out`. Then end your turn with a complete, updated `{marker}` block."""
+
+
 # Env ``AT_LOCKED_SERVICES`` (worker): what the project's Docker proxy opens only
 # after the user's tap, e.g. "demo-live-*" (tasks/service_lock.py).
 LOCKED_RULE = """### Locked services (binding, enforced)
 {services}: Docker refuses to build, start, restart, replace, remove or enter them, also for you and also after the
 user's click on this stage. Reading (`docker logs`, `inspect`) and `docker stop` work. If your goal needs one changed:
-- First finish everything that works without it, and prepare the change: which commits the running container lacks, what
-  that changes in its behaviour, whether now is a safe moment (open orders, market hours, a job that runs).
+- First finish everything that works without it, and prepare the change: which commits the running container lacks, also
+  those of other tasks (`git log` since its image was made), what each of them changes in its behaviour, whether now is a
+  safe moment (open orders, market hours, a job that runs).
 - Then end with `needs_input` and `"unlock": ["<container>", ...]`: exact container names, only those you change next.
-  `questions` asks whether you may; `background` says in plain words what changes for each of them, the risk and the way
-  back. The app itself puts the answer that opens them first, so `options` holds only the other answers (e.g. later).
+  `questions` asks whether you may; `background` says in plain words what changes for each of them, also by the commits of
+  other tasks, the risk and the way back. The app adds the list of tasks that come along, and it offers the two answers
+  itself, opening them or leaving them as they are: leave out `options`, and do not tell the user what to type.
 - After that answer they are open for this stage alone, until it ends. Take them one after the other, look at the logs
   of each before the next, and go back to the old image if something is wrong.
 Any other answer leaves them locked: do not look for a way around it, finish without them and say what is left."""
@@ -658,12 +677,14 @@ _EXCEPT_SELF_STARTED = ("The only exception is what the user's own answer names 
 _EXCEPT_SEEN = (" The user has seen that the plan touches {lines} and let it go on: what your stage goal names there is "
                 "allowed.")
 _EXCEPT_RELEASE = (" The user's click on this release also covers deploying and restarting exactly the services that your stage "
-                   "goal names; a change of mode, amounts, limits or strategy must be named there too.")
+                   "goal names or that the worker lists as containing the change; a change of mode, amounts, limits or strategy "
+                   "must be named in the goal.")
 
 
 # Instead of _EXCEPT_RELEASE when nobody tapped (tasks/autorelease.py).
-_EXCEPT_AUTO_RELEASE = (" This release may deploy and restart exactly the services your stage goal names, and correct the live data it "
-                        "names after saving the old rows. Nothing else is allowed: no user has looked at it.")
+_EXCEPT_AUTO_RELEASE = (" This release may deploy and restart exactly the services that your stage goal names or that the worker lists "
+                        "as containing the change, and correct the live data the goal names after saving the old rows. Nothing else "
+                        "is allowed: no user has looked at it.")
 AUTO_RELEASE_RULES = """### The autopilot started this release, not the user (binding, overrides your role text and the notes above)
 Checks in code let this release start; the user has not seen it and is not watching. Where your role text or the goal
 says "after approval" or "the user clicked", that means these checks.

@@ -95,6 +95,9 @@ class Project:
     autopilot_max_level: str = "medium"
     autopilot_max_per_day: int = 3
     autopilot_release: bool = False   # may roll out by itself (tasks/autorelease.py)
+    autopilot_trial: bool = False     # release: trial = only notes what it would have rolled out
+    autopilot_release_roles: tuple[str, ...] = ()    # the release roles it may start, () = all of them
+    autopilot_click_services: tuple[str, ...] = ()   # a release that restarts one of these stays the user's
     push_released: bool = False       # what went live is noted for a push (tasks/push_requests.py)
     locked: str = ""    # what the Docker proxy opens only after a tap, in the user's words (tasks/service_lock.py)
 
@@ -147,22 +150,24 @@ def _autopilot(pid: str, cfg) -> dict:
     from .complexity import LEVELS
     from .tasks.red_lines import ALLOWABLE
     cfg = cfg or {}
-    if not isinstance(cfg, dict) or set(cfg) - {"allow", "click_repos", "max_level", "max_per_day", "release"}:
-        raise ValueError(f"project {pid!r}: autopilot knows only allow, click_repos, max_level, max_per_day and release")
-    lists = [cfg.get(k) or [] for k in ("allow", "click_repos")]
-    if any(not isinstance(v, list) or any(not isinstance(x, str) for x in v) for v in lists):
-        raise ValueError(f"project {pid!r}: autopilot.allow and click_repos are lists of names")
-    if bad := set(lists[0]) - set(ALLOWABLE):
+    names = ("allow", "click_repos", "release_roles", "click_services")
+    if not isinstance(cfg, dict) or set(cfg) - {*names, "max_level", "max_per_day", "release"}:
+        raise ValueError(f"project {pid!r}: autopilot knows only {', '.join(names)}, max_level, max_per_day and release")
+    lists = {k: cfg.get(k) or [] for k in names}
+    if any(not isinstance(v, list) or any(not isinstance(x, str) or not x for x in v) for v in lists.values()):
+        raise ValueError(f"project {pid!r}: autopilot.{', '.join(names)} are lists of names")
+    if bad := set(lists["allow"]) - set(ALLOWABLE):
         raise ValueError(f"project {pid!r}: autopilot.allow must not contain {', '.join(sorted(bad))}")
     level, per_day = cfg.get("max_level", "medium"), cfg.get("max_per_day", 3)
     if level not in LEVELS:
         raise ValueError(f"project {pid!r}: autopilot.max_level is one of {', '.join(LEVELS)}")
     if type(per_day) is not int or not 1 <= per_day <= 20:
         raise ValueError(f"project {pid!r}: autopilot.max_per_day is a number from 1 to 20")
-    if type(cfg.get("release", False)) is not bool:
-        raise ValueError(f"project {pid!r}: autopilot.release is true or false")
-    return {"autopilot_release": cfg.get("release", False), "autopilot_allow": tuple(lists[0]), "autopilot_click_repos": tuple(lists[1]),
-            "autopilot_max_level": level, "autopilot_max_per_day": per_day}
+    release = cfg.get("release", False)
+    if type(release) is not bool and release != "trial":
+        raise ValueError(f"project {pid!r}: autopilot.release is true, false or trial")
+    return {"autopilot_release": release is True, "autopilot_trial": release == "trial",
+            "autopilot_max_level": level, "autopilot_max_per_day": per_day, **{f"autopilot_{k}": tuple(v) for k, v in lists.items()}}
 
 
 CHANNEL_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")

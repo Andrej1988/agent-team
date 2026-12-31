@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -281,6 +283,111 @@ def test_a_release_applies_first_and_does_not_start_on_a_refusal(kit):
     ready(kit)
     run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
     assert (kit.live / "app" / "new.cfg").exists() and len(kit.runs) == 2 and "suites" not in kit.done[-1].ev
+
+
+def test_a_release_hears_of_services_it_leaves_behind(kit, monkeypatch):
+    ready(kit)
+    seen = {"web": {"why": "built from app", "old": True, "locked": False}, "jobs": {"why": "built from app", "old": True, "locked": False},
+            "done": {"why": "built from app", "old": False, "locked": False}}
+    asked = []
+    monkeypatch.setattr(worker.release_watch, "services", lambda roots: {"web": {"image": "sha256:old"}})
+    monkeypatch.setattr(worker.affected, "look", lambda files, roots, images: asked.append((files, images)) or seen)
+    session = kit._session
+
+    async def with_question(task, *, ask_again, **kw):
+        kit.asked = ask_again(section(not_rolled_out={"jobs": "liest die Datei nicht"}))
+        seen["web"]["old"] = kit.forgets
+        kit.result = section(not_rolled_out={"jobs": "liest die Datei nicht"})
+        return await session(task, **kw)
+    monkeypatch.setattr(worker, "_run_agent_session", with_question)
+    kit.forgets = True
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    files, images = asked[0]
+    assert list(files) == ["app/new.cfg"] and images == {"web": "sha256:old"}
+    assert "- `web`: built from app" in kit.runs[-1] and "- `jobs`" in kit.runs[-1] and "`done`" not in kit.runs[-1]
+    assert "`web`" in kit.asked and "jobs" not in kit.asked
+    left = kit.done[-1].ev["services"]
+    assert left == {"old": {"web": "built from app"}, "said": {"jobs": "liest die Datei nicht"}, "locked": []}
+    # The next attempt applies nothing new, and still knows what the task brought.
+    kit.forgets = False
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE, running=3))
+    assert list(asked[-1][0]) == ["app/new.cfg"] and kit.done[-1].ev["services"]["old"] == {}
+
+
+def test_what_comes_in_after_the_go_ahead_is_asked_about_again(kit, monkeypatch):
+    """The user opened the locked bots for what the card named, not for what another task merged since."""
+    ready(kit)
+    commits = [{"repo": "app", "id": "a1", "subject": "Task #7 Stufe 1"}]
+    looked = []
+    monkeypatch.setattr(worker.affected, "along", lambda names, roots, here: looked.append(names) or {
+        "commits": list(commits), "since": "2026-12-29T20:46:58+00:00", "unknown": []})
+    monkeypatch.setattr(worker.affected, "look", lambda *a: {})
+    kit.result = section("needs_input", questions=["Darf ich?"], unlock=["demo-live-a"])
+    stage = kit.plan(IMPL, REVIEW, RELEASE, running=3)
+    run(kit, stage)
+    assert kit.done[-1].ev["along"]["commits"] == commits and looked == [["demo-live-a"]]
+    runs, kit.result = len(kit.runs), section()
+    opened = {**stage, "status": "running", "pending_answer": "Freigeben: demo-live-a", "unlocked": ["demo-live-a"], "session_id": "s1"}
+    commits.append({"repo": "app", "id": "b2", "subject": "Task #8 Stufe 1"})
+    asyncio.run(worker.stage_one(kit.task, opened))
+    res = worker.stage_result.parse_stage_result(kit.done[-1].text)
+    assert len(kit.runs) == runs                              # no agent had the open lock
+    assert res.verdict == "needs_input" and res.unlock == ["demo-live-a"] and "Task #8" in res.background and "Task #7" not in res.background
+    assert [c["id"] for c in kit.done[-1].ev["along"]["commits"]] == ["a1", "b2"]
+    asyncio.run(worker.stage_one(kit.task, opened))           # the second yes was for both
+    assert len(kit.runs) == runs + 1 and worker.stage_result.parse_stage_result(kit.done[-1].text).verdict == "pass"
+
+
+@pytest.mark.parametrize("broken", ["not told", "unreadable"])
+def test_without_a_list_the_opened_release_goes_on(kit, monkeypatch, broken):
+    ready(kit)
+    monkeypatch.setattr(worker.affected, "look", lambda *a: {})
+
+    def along(*a):
+        raise RuntimeError("no docker")
+    monkeypatch.setattr(worker.affected, "along", along)
+    stage = kit.plan(IMPL, REVIEW, RELEASE, running=3)
+    if broken == "unreadable":
+        kit.result = section("needs_input", questions=["?"], unlock=["demo-live-a"])
+        run(kit, stage)
+        assert kit.done[-1].ev["along"] == {"commits": [], "since": "", "unknown": ["demo-live-a"]}
+        kit.result = section()
+    runs = len(kit.runs)
+    asyncio.run(worker.stage_one(kit.task, {**stage, "status": "running", "pending_answer": "Freigeben", "unlocked": ["demo-live-a"]}))
+    assert len(kit.runs) == runs + 1
+
+
+def test_a_failed_release_is_not_asked_about_services(kit, monkeypatch):
+    monkeypatch.setattr(worker.affected, "look", lambda *a: {"web": {"why": "x", "old": True, "locked": False}})
+    assert worker._ask_about_services(7, section("fail")) is None and worker._left_behind(7, section("needs_input")) == {}
+    assert "`web`" in worker._ask_about_services(7, section())
+
+
+@pytest.mark.parametrize("by", ["autopilot", None])
+def test_a_merge_right_before_a_release_nobody_tapped_is_checked_again(kit, monkeypatch, by):
+    monkeypatch.setattr(worker.release_watch, "begin", lambda *a: None)
+    monkeypatch.setattr(worker.release_watch, "finish", lambda *a: {"ok": True, "text": "", "rolled_back": []})
+
+    def writes(text):
+        return lambda cwd: (Path(cwd) / "app" / "a.py").write_text(text)
+    kit.agent = writes("x = 2\n")
+    run(kit, kit.plan(IMPL, REVIEW, RELEASE))
+    (kit.live / "app" / "a.py").write_text("x = 3\n")       # somebody else's change went live meanwhile
+    git(kit.live / "app", "commit", "-qam", "live")
+
+    def merge(cwd):
+        if len(kit.runs) == 2:
+            subprocess.run(["git", "merge", "main"], cwd=f"{cwd}/app", capture_output=True)
+            writes("x = 5\n")(cwd)
+            git(Path(cwd) / "app", "commit", "-qam", "both")
+    kit.agent = merge
+    run(kit, {**kit.plan(IMPL, REVIEW, RELEASE, running=3), "released_by": by})
+    live = (kit.live / "app" / "a.py").read_text()
+    if by:
+        assert live == "x = 3\n" and len(kit.runs) == 2 and kit.failed == [f"{stage_result.MERGED_ANEW} app: a.py"]
+        assert "+x = 5" in (kit.tmp / "control" / "worktrees" / "7.diff").read_text()      # what the web app looks at now
+    else:
+        assert live == "x = 5\n" and len(kit.runs) == 3 and kit.failed == []
 
 
 @pytest.mark.parametrize("error, word", [(workspace.GitError("Konflikt"), "nicht übernommen"),

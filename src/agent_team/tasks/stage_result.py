@@ -44,6 +44,9 @@ AGENT_ANSWER_MARK = "[Answer passed on by an agent, not typed or tapped by the u
 # the error of such a release starts when it ended before anything was live.
 BY_AUTOPILOT = "autopilot"
 NOTHING_YET = "Vor dem Ausrollen abgebrochen, live ist nichts geändert."
+# … because an agent had to combine the branch with the live one: what would go
+# live now is not what was checked, so it is checked again (db._check_again).
+MERGED_ANEW = f"{NOTHING_YET} Der Live-Stand hatte sich so geändert, dass ein Agent beide Stände zusammenführen musste:"
 
 # Answer to "the tests could not be measured": the worker repeats only its test
 # gate on the finished stage, no agent runs (worker.stage_one).
@@ -98,6 +101,8 @@ class StageResult:
     in_users_favour: bool = False
     # The checker: what the change deletes is the right data alone (db._checkup).
     deletes_right: bool = False
+    # A release: services that contain the change and stay as they are, with the reason (worker/affected.py).
+    not_rolled_out: dict[str, str] = field(default_factory=dict)
     # needs_input of a release stage: the services its first answer opens (service_lock.py).
     unlock: list[str] = field(default_factory=list)
     # wait: when the stage wants to go on (no offset = Europe/Berlin, see db).
@@ -374,6 +379,7 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         artifacts=_str_list(obj.get("artifacts")),
         next_hint=str(obj.get("next_hint") or "").strip(),
         **{k: obj.get(k) is True for k in ("wording_only", "in_users_favour", "deletes_right")},
+        not_rolled_out=_reasons(obj.get("not_rolled_out")),
         unlock=service_lock.names(obj.get("unlock")) if verdict == "needs_input" else [],
         parsed=True,
         metrics=_metrics(obj.get("metrics")),
@@ -383,6 +389,11 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         raw = str(obj.get("wait_until") or "")[:60]
         unusable_wait(res, f"genannt hat sie „{raw}“" if raw else "sie hat keinen genannt")
     return res
+
+
+def _reasons(raw: Any) -> dict[str, str]:
+    rows = raw.items() if isinstance(raw, dict) else ()
+    return {str(k).strip("` "): " ".join(v.split())[:200] for k, v in rows if isinstance(v, str) and len(v.strip()) >= 5}
 
 
 def _datetime(raw: Any) -> Optional[datetime]:

@@ -34,14 +34,13 @@ import hashlib
 import json
 import logging
 import re
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, NamedTuple, Optional
 
 import yaml
 
 from .. import projects
-from . import hosts, red_lines
+from . import hosts, legal_facts, red_lines
 
 log = logging.getLogger("agent_team.click_rules")
 
@@ -50,14 +49,6 @@ UNREADABLE = "die Klick-Regeln des Projekts sind nicht lesbar"
 _PATTERNS = ("files", "new_files", "added", "removed", "changed", "smaller", "larger")
 PLANNED = "plan"    # ``wording`` and ``change`` of a task that has changed nothing yet
 LESS = "less:"      # before ``wording``: also says something else, which can only help the users
-# What a legal text states as fact: numbers, addresses, links. Not the date it was revised, nor a task's number.
-_FACT = re.compile(r"[^\s<>\"'()|*]*(?:\d|@|://)[^\s<>\"'()|*]*")
-_NORM = re.compile(r"(\b(Art(ikel|icle)?|Abs(atz)?|Satz|lit|Nr|Ziff(er)?|ErwG|Recital)\b\.?|§+)\s*\d+[a-z]?\b", re.I)
-# How long something is kept. Shorter is better for the users, so an adviser can say so.
-_HOURS = {"stunde": 1, "hour": 1, "tag": 24, "day": 24, "woche": 168, "week": 168, "monat": 730, "month": 730, "jahr": 8760, "year": 8760}
-_TERM = re.compile(rf"\b(\d+)(?:&nbsp;|[\s-])*({'|'.join(_HOURS)})(?:e?[ns]?)\b", re.I)
-_LAYOUT = re.compile(r"""\b(class|id|style)=("[^"]*"|'[^']*')|</?h\d\b""", re.I)
-_REVISED = re.compile(r"\b(Stand|Fassung|as of|last updated)\b\W{0,12}(vom )?(\d{1,2}\.\s?(\w+|\d{1,2}\.)\s?\d{4}|\w+ \d{1,2}, \d{4}|\d{4}-\d\d-\d\d)|#\d+", re.I)
 
 
 class Hit(NamedTuple):
@@ -138,7 +129,7 @@ def load() -> Rules:
     if not isinstance(raw, dict):
         raise ValueError("click-rules.yaml is a mapping of projects")
     project = projects.current()
-    if raw.get(project.id) is None and project.autopilot_release:
+    if raw.get(project.id) is None and (project.autopilot_release or project.autopilot_trial):
         raise ValueError(f"no entry for {project.id} in click-rules.yaml, but its autopilot rolls out by itself")
     return parse(raw.get(project.id))
 
@@ -261,32 +252,14 @@ def found(diff: str, state: dict) -> list[Hit]:
     return out
 
 
-def _facts(lines: list[str], rule: Rule) -> tuple[Counter, Counter]:
-    """What ``lines`` state, and the periods among it (in hours); of a rule that
-    names lines, only in those."""
-    rx = [r for r in (rule.added, rule.removed, rule.changed) if r]
-    rest, terms = Counter(), Counter()
-    for x in lines:
-        if rx and not any(r.search(x) for r in rx):
-            continue
-        for strip in (_LAYOUT, _REVISED, _NORM):
-            x = strip.sub(" ", x)
-        terms.update(int(n) * _HOURS[unit.lower()] for n, unit in _TERM.findall(x))
-        rest.update(t for m in _FACT.findall(_TERM.sub(" ", x)) if (t := m.strip(".,;:!?")))
-    return rest, terms
-
-
 def _says(c: Change, rule: Rule) -> Optional[str]:
     """"" = the text states the same facts as before, LESS = periods in it are
-    new or shorter, None = something else is different: a longer period or one
-    that is no longer named, an amount, an address, a link."""
-    (old, before), (new, after) = _facts(c.removed, rule), _facts(c.added, rule)
-    if old != new:
-        return None
-    gone, come = (sorted((a - b).elements(), reverse=True) for a, b in ((before, after), (after, before)))
-    if len(come) < len(gone) or any(b > a for a, b in zip(gone, come)):
-        return None
-    return LESS if come else ""
+    new or shorter, None = something else is different (legal_facts.compare). Of
+    a rule that names lines, only those count."""
+    rx = [r for r in (rule.added, rule.removed, rule.changed) if r]
+    old, new = ([x if not rx or any(r.search(x) for r in rx) else "." for x in lines] for lines in (c.removed, c.added))
+    less = legal_facts.compare(old, new)
+    return None if less is None else LESS if less else ""
 
 
 def legal_texts(diff: str) -> set[str]:

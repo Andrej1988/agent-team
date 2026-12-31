@@ -290,6 +290,9 @@ def _ensure_db() -> Path:
         if "origin" not in cols:
             # NULL or OUTSIDE; set when the task is made, never changed.
             cx.execute("ALTER TABLE tasks ADD COLUMN origin TEXT")
+        if "caused_by" not in cols:
+            # The earlier task whose change brought this error in (weekly report).
+            cx.execute("ALTER TABLE tasks ADD COLUMN caused_by INTEGER")
         if "proposed_at" not in cols:
             # Tasks v2 lead: when the lead recommended the task for start
             # ("Zur Freigabe") and why (lead_note; also the park reason).
@@ -446,6 +449,25 @@ def role_stats(since: str) -> list[dict]:
              "avg_min": round(r[8] / r[1] / 60000, 1) if r[1] else 0.0} for r in rows]
 
 
+def releases(since: str) -> dict:
+    """For the weekly report: the ``rollouts`` that ended since ``since`` (ISO
+    time), who let each one go and how it ended, and the errors ``found`` since
+    then that an earlier task had brought in."""
+    roles = sorted(agent_roles.CONFIRM_ROLES)
+    of = f"s.role IN ({','.join('?' * len(roles))}) AND s.status IN ('done', 'failed')"
+    with _connect() as cx:
+        rows = cx.execute(
+            "SELECT s.task_id AS id, t.title, s.finished_at AS at, s.released_by='autopilot' AS itself, "
+            f"s.status='done' AND s.verdict='pass' AS ok FROM task_stages s JOIN tasks t ON t.id=s.task_id "
+            f"WHERE {of} AND s.finished_at >= ? ORDER BY s.finished_at", (*roles, since)).fetchall()
+        found = cx.execute(
+            "SELECT e.id, e.title, t.id AS by, t.title AS by_title, "
+            f"(SELECT MAX(s.released_by='autopilot') FROM task_stages s WHERE s.task_id=t.id AND {of}) AS itself "
+            "FROM tasks e JOIN tasks t ON t.id=e.caused_by WHERE e.created_at >= ? ORDER BY e.id", (*roles, since)).fetchall()
+    return {"rollouts": [{**dict(r), "itself": bool(r["itself"]), "ok": bool(r["ok"])} for r in rows],
+            "found": [{**dict(r), "itself": bool(r["itself"])} for r in found]}
+
+
 def stage_progress(task_ids: list[int]) -> dict[int, dict]:
     """Per task: stages done / total (skipped not counted) and the current
     stage — the one running, waiting or failed, else the next pending one."""
@@ -502,8 +524,11 @@ def create_task(
     complexity_by: Optional[str] = None,
     origin: Optional[str] = None,
     from_task: Optional[int] = None,
+    caused_by: Optional[int] = None,
 ) -> dict:
-    """``from_task``: the task this one grew out of (``inherited_origin``)."""
+    """``from_task``: the task this one grew out of (``inherited_origin``).
+    ``caused_by``: the one whose change brought the error in; one that does
+    not exist is left out."""
     if prio not in VALID_PRIO:
         raise ValueError(f"invalid prio: {prio}")
     if origin not in (None, OUTSIDE):
@@ -515,11 +540,11 @@ def create_task(
         cur = cx.execute(
             "INSERT INTO tasks "
             "(title, details, prio, repos_json, status, created_at, updated_at, "
-            " refine_model, execute_model, plan_model, complexity, complexity_note, complexity_by, origin) "
-            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " refine_model, execute_model, plan_model, complexity, complexity_note, complexity_by, origin, caused_by) "
+            "VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM tasks WHERE id=?))",
             (title, details, prio, json.dumps(repos), now, now,
              refine_model or None, execute_model or None, plan_model or None,
-             level, (complexity_note or None) if level else None, (complexity_by or None) if level else None, origin),
+             level, (complexity_note or None) if level else None, (complexity_by or None) if level else None, origin, caused_by),
         )
         task_id = cur.lastrowid
     result = get_task(task_id)
@@ -1381,6 +1406,37 @@ def _put_in_front(cx: sqlite3.Connection, task: dict, tail: list[dict], extra: d
     _set_task(cx, task["id"], now, plan_json=json.dumps(raw))
 
 
+# The review of what an agent put together right before a release that nobody tapped (``_check_again``).
+AGAIN_GOAL = """The app put you here, not the planner. This task had passed its review and was about to go live by itself, but the live
+branch had moved on, and the two did not combine on their own. An agent resolved the conflict. {files}
+Review the change as it is on the branch now, the merged places first: nothing of the newer live work is lost, nothing of
+this task is lost, and nothing is there that neither side had. Run the tests around these places. After a `pass` it goes
+live without the user."""
+MOST_AGAIN = 2      # a live branch that keeps moving: then the user decides
+
+
+def _check_again(cx: sqlite3.Connection, task: dict, stage: dict, why: str, now: str) -> bool:
+    """A release of the autopilot stopped before anything was live because the
+    branch is another by now: the final review comes again, then the release,
+    which is then checked and started like any other (tasks/autorelease.py)."""
+    final = agent_roles.FINAL
+    stages = _stage_rows(cx, task["id"])
+    before = sum((s["summary"] or "").startswith(stage_result.MERGED_ANEW) for s in stages if s["status"] == "skipped")
+    if final is None or before >= MOST_AGAIN or stage["seq"] != max(s["seq"] for s in stages):
+        return False
+    review = agent_roles.get_role(final.role)
+    cx.execute("UPDATE task_stages SET status='skipped', summary=?, finished_at=?, pending_answer=NULL, updated_at=? WHERE id=?",
+               (why, now, now, stage["id"]))
+    goal = AGAIN_GOAL.format(files=why.removeprefix(stage_result.MERGED_ANEW).strip())
+    _insert_stages(cx, task["id"], [{"role": review.id, "kind": review.kind, "goal": goal, "model": None},
+                                    {k: stage[k] for k in ("role", "kind", "goal", "model")}], stage["seq"] + 1, now)
+    raw = {**json.loads(task["plan_json"] or "{}"), "max_stages": task["plan"]["max_stages"] + 2}       # not the planner's
+    _set_task(cx, task["id"], now, status="plan_ready", error=None, stop_reason=None, last_busy_kind=None, plan_json=json.dumps(raw))
+    nxt = next(s for s in _stage_rows(cx, task["id"]) if s["status"] == "pending")
+    _autopilot_next(cx, _task_row(cx, task["id"]), nxt, now)
+    return True
+
+
 def _note_advised(cx: sqlite3.Connection, task_id: int, now: str, wording_only: bool = False, favour: bool = False) -> None:
     """The advisor has spoken about all that is known by now, or the user
     skipped it: not asked about the same again."""
@@ -1947,19 +2003,34 @@ def stage_retryable(task_status: str, stage: dict, stages: list[dict]) -> bool:
             and last is not None and last["seq"] == stage["seq"])
 
 
-def release_open() -> Optional[int]:
-    """A task whose release stage has begun and not ended (running, waiting,
-    or stopped with a question)."""
+def release_open(repos: Optional[Iterable[str]] = None) -> Optional[dict]:
     with _connect() as cx:
-        return _release_open(cx)
+        return _release_open(cx, repos)
 
 
-def _release_open(cx: sqlite3.Connection) -> Optional[int]:
+def _release_open(cx: sqlite3.Connection, repos: Optional[Iterable[str]] = None) -> Optional[dict]:
+    """The release that another one has to wait for, {task, until, asks}. One
+    that runs holds up all others. One that stopped (with a question, or until
+    a time) holds up only those in its repos, whose live checkout has its code
+    already: a question that waits all night must not stop everything else.
+    ``repos`` None = only those that run, [] = not known, so any."""
     roles = sorted(agent_roles.CONFIRM_ROLES)
-    row = cx.execute(
-        "SELECT s.task_id FROM task_stages s JOIN tasks t ON t.id=s.task_id WHERE s.status IN ('running','awaiting_input') "
-        f"AND t.status NOT IN ('done','closed','backlog') AND s.role IN ({','.join('?' * len(roles))}) LIMIT 1", roles).fetchone()
-    return int(row[0]) if row else None
+    rows = [dict(r) for r in cx.execute(
+        "SELECT s.task_id AS task, s.wait_until AS until, s.status AS status FROM task_stages s JOIN tasks t ON t.id=s.task_id "
+        "WHERE s.status IN ('running','awaiting_input') AND t.status NOT IN ('done','closed','backlog') "
+        f"AND s.role IN ({','.join('?' * len(roles))}) ORDER BY s.status='running' DESC, s.task_id", roles)]
+
+    def names(of: Iterable[str]) -> set[Optional[str]]:
+        return {agent_roles.current().normalise_repo(r) for r in of} or {None}
+    for r in rows:
+        if r.pop("status") == "running":
+            return {**r, "asks": False}
+        if repos is None:
+            continue
+        mine, theirs = names(repos), names(_task_row(cx, r["task"])["repos"] or [])
+        if None in mine | theirs or mine & theirs:
+            return {**r, "asks": not r["until"]}
+    return None
 
 
 def add_release(task_id: int, seq: int, role: str, goal: str, updated_at: str) -> Optional[dict]:
@@ -1995,7 +2066,7 @@ def start_release(task_id: int, seq: int, updated_at: str) -> Optional[dict]:
                 or int(pending[0]["attempt"] or 0) or blocking_stage(stages) is not None
                 or task.get("origin") == OUTSIDE or task["red_lines_open"] or task.get("paused_reason")
                 or task.get("user_paused_at") or _wait_until(cx, task_id, pending[0]) is not None
-                or _release_open(cx) is not None or not budget_gate()[0]):
+                or _release_open(cx, task["repos"] or []) is not None or not budget_gate()[0]):
             return None
         _start_stage(cx, task_id, pending[0], now, released_by=stage_result.BY_AUTOPILOT)
     return get_task(task_id)
@@ -2022,6 +2093,31 @@ def _release_gate(res: "stage_result.StageResult", stage: dict, evidence: Option
         res.questions, res.options = [], []
     res.findings = [*res.findings, {"id": "ROLLOUT", "severity": "high", "text": text, "resolved": False}]
     res.summary = f"{res.summary} — {text}".strip(" —")
+
+
+def _services_gate(res: "stage_result.StageResult", evidence: Optional[dict]) -> None:
+    """What a passed release left on the old code (worker/affected.py): a gap
+    nobody explained is a finding, so the task is not closed over it; what was
+    left on purpose is said."""
+    seen = (evidence or {}).get("services")
+    if res.verdict != "pass" or not isinstance(seen, dict):
+        return
+    old, said, locked = (seen.get(k) or v for k, v in (("old", {}), ("said", {}), ("locked", [])))
+    texts = []
+    if old:
+        text = ("Diese Dienste enthalten die Änderung, laufen aber noch mit dem alten Stand, und der Rollout sagt nicht, warum: "
+                + ", ".join(sorted(old)) + ".")
+        res.findings = [*res.findings, {"id": "DIENSTE", "severity": "med", "text": text, "resolved": False}]
+        texts.append(text)
+    if said:
+        why: dict[str, list[str]] = {}
+        for name in sorted(said):
+            why.setdefault(str(said[name]).rstrip("."), []).append(name)
+        texts.append("Bewusst nicht neu ausgerollt: " + "; ".join(f"{', '.join(n)} ({r})" for r, n in why.items()) + ".")
+    if locked:
+        texts.append(f"Gesperrt und weiter auf dem alten Stand: {', '.join(sorted(locked))}.")
+    if texts:
+        res.summary = f"{res.summary} — {' '.join(texts)}".strip(" —")
 
 
 def retry_stage(task_id: int, seq: int, agent: bool = False) -> Optional[dict]:
@@ -2705,7 +2801,11 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
         _evidence_gate(res, stage, _stage_rows(cx, task_id), evidence)
         _suite_gate(res, evidence)
         _release_gate(res, stage, evidence, _stage_rows(cx, task_id))
-        service_lock.ask(res, stage["role"] in agent_roles.CONFIRM_ROLES)
+        _services_gate(res, evidence)
+        service_lock.ask(res, stage["role"] in agent_roles.CONFIRM_ROLES, task_id, (evidence or {}).get("along"))
+        if res.unlock and stage["unlocked"]:       # asked about once more: closed until the new answer
+            cx.execute("UPDATE task_stages SET unlocked_json=? WHERE id=?",
+                       (json.dumps([n for n in stage["unlocked"] if n not in res.unlock]), stage["id"]))
         if res.verdict == "wait":
             _check_wait(stage, res)
         if res.metrics:
@@ -2807,6 +2907,9 @@ def fail_stage(task_id: int, seq: int, attempt: int, error: str) -> Optional[dic
         stage = _stage_row(cx, task_id, seq)
         if not stage or stage["status"] != "running" or int(stage["attempt"]) != int(attempt):
             return None
+        if (stage["released_by"] == stage_result.BY_AUTOPILOT and err.startswith(stage_result.MERGED_ANEW)
+                and _check_again(cx, task, stage, err, now)):
+            return _task_row(cx, task_id)
         cx.execute(
             "UPDATE task_stages SET status='failed', error=?, finished_at=?, pending_answer=NULL, "
             "updated_at=? WHERE id=?",

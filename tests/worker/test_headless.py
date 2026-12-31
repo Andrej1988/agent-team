@@ -90,6 +90,24 @@ def test_no_nudge_when_the_result_is_there_and_only_one_nudge(monkeypatch):
     assert len(client.queries) == 2   # then the stage goes to the user as before
 
 
+def test_a_result_can_be_asked_about_once(monkeypatch):
+    seen = []
+
+    def ask(text):
+        def fn(section):
+            seen.append(section)
+            return text
+        return fn
+    other = RESULT.replace("fertig", "jetzt alle")
+    client, done, _ = _run(monkeypatch, [RESULT, other], ask_again=ask("was ist mit web?"))
+    assert client.queries[1:] == ["was ist mit web?"] and "jetzt alle" in done[0] and '"fertig"' in seen[0] and len(seen) == 1
+    client, done, _ = _run(monkeypatch, [RESULT], ask_again=ask(None))
+    assert len(client.queries) == 1 and "fertig" in done[0]
+    # An answer without a new block: the first result stands.
+    client, done, _ = _run(monkeypatch, [RESULT, "web nutzt das nicht"], ask_again=ask("was ist mit web?"))
+    assert len(client.queries) == 2 and "fertig" in done[0]
+
+
 def test_empty_resumed_turn_resends_the_same_message_once(monkeypatch):
     # A resumed session that answers with zero turns dropped the user's answer:
     # the same message goes again, not the generic nudge.

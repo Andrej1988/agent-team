@@ -10,7 +10,7 @@ import pytest
 
 pytest.importorskip("claude_agent_sdk")  # chat/worker image only
 from agent_team.tasks import stage_result  # noqa: E402
-from agent_team.worker import pipeline, release_watch as rw, worker  # noqa: E402
+from agent_team.worker import affected, pipeline, release_watch as rw, worker  # noqa: E402
 
 from stage_kit import Kit, section  # noqa: E402
 
@@ -22,7 +22,7 @@ class Docker:
 
     def __init__(self):
         self.tags = {"data:latest": "sha256:old", "web:1": "sha256:web"}
-        self.n, self.calls, self.refuse, self.after = 0, [], "", {}
+        self.n, self.calls, self.refuse, self.after, self.bots = 0, [], "", {}, 0
         self.c = {}
         for name, ref, img, where in (("fetch", "data:latest", "sha256:old", ROOT + "/data"), ("web", "web:1", "sha256:web", ROOT),
                                       ("other", "x:1", "sha256:x", "/srv/demolition")):
@@ -47,7 +47,9 @@ class Docker:
         out, code = "", 0
         if self.refuse and self.refuse in " ".join(cmd):
             return subprocess.CompletedProcess(cmd, 1, "", "refused")
-        if cmd[1] == "ps":
+        if cmd[1] == "ps" and "-a" not in cmd:
+            out = "\n".join(f"bot-{i}|p||" for i in range(self.bots))
+        elif cmd[1] == "ps":
             out = "\n".join(f"{c['Id']}|{c['Config']['Labels'][rw.LABEL + 'project.working_dir']}" for c in self.c.values())
         elif cmd[1:3] == ["container", "inspect"]:
             out = json.dumps([c for c in self.c.values() if c["Id"] in cmd])
@@ -66,7 +68,7 @@ def d(tmp_path):
     d.path = tmp_path / "releases" / "7-4.json"
     d.waits = []
     d.begin = lambda: rw.begin(d.path, [ROOT, ""], d)
-    d.finish = lambda outcome="pass": rw.finish(d.path, [ROOT, ""], outcome, d, d.waits.append)
+    d.finish = lambda outcome="pass", ours=None: rw.finish(d.path, [ROOT, ""], outcome, d, d.waits.append, ours)
     d.begin()
     return d
 
@@ -164,6 +166,74 @@ def test_docker_away_for_a_moment(d):
     assert real["rolled_back"] == ["fetch"]
 
 
+def test_what_restarts_by_design_is_no_failure(d):
+    d.c["web"]["RestartCount"] = 186
+    d.path.unlink()
+    d.begin()
+    d.c["web"].update(RestartCount=189, State={"Status": "restarting"})
+    d.deploy()
+    assert d.finish()["ok"]
+    d.begin()
+    d.up("web")
+    d.c["web"]["RestartCount"] = 1      # made anew: its job ended once meanwhile
+    assert d.finish()["ok"]
+    d.c["web"]["RestartCount"] = 186
+    d.begin()
+    d.up("web")
+    d.c["web"]["RestartCount"] = 5      # five times within the look
+    assert "web startet immer wieder neu" in d.finish()["text"]
+
+
+def test_what_somebody_else_rolled_out_meanwhile_stays(d):
+    d.deploy()
+    d.tags["web:1"] = "sha256:theirs"
+    d.up("web", Status="exited")
+    out = d.finish("fail", ours=["fetch"])
+    assert out["rolled_back"] == ["fetch"] and d.c["web"]["Image"] == "sha256:theirs"
+    assert "Nicht zurückgesetzt, weil nicht Teil dieses Rollouts: web" in out["text"] and "läuft nicht" not in out["text"]
+
+
+def test_somebody_elses_trouble_does_not_fail_a_good_release(d):
+    d.deploy()
+    d.tags["web:1"] = "sha256:theirs"
+    d.up("web", Status="exited")
+    assert d.finish(ours=["fetch"])["ok"] and d.c["fetch"]["Image"] == "sha256:new"
+
+
+def test_an_unchanged_service_that_fell_over_counts_whoever_owns_it(d):
+    d.deploy()
+    d.c["web"]["State"] = {"Status": "exited"}
+    out = d.finish(ours=["fetch"])
+    assert not out["ok"] and "web läuft nicht" in out["text"] and out["rolled_back"] == ["fetch"]
+
+
+def test_containers_a_service_started_itself_are_counted(d):
+    d.bots = 28
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    d.bots = 20
+    assert d.finish()["ok"]
+    d.bots = 28
+    d.begin()
+    d.tags["data:latest"] = "sha256:newer"
+    d.up("fetch")
+    d.bots = 3
+    out = d.finish()
+    assert not out["ok"] and "nur noch 3 von 28" in out["text"] and out["rolled_back"] == ["fetch"]
+
+
+def test_another_projects_container_is_not_looked_at(d, monkeypatch):
+    monkeypatch.setattr(rw, "OWN", "demo")
+
+    def ps(cmd):
+        r = d(cmd)
+        if cmd[1] == "ps":
+            r.stdout = "\n".join(ln + ("|other" if "id2" in ln else "|demo") for ln in r.stdout.splitlines())
+        return r
+    assert list(rw.services([ROOT], ps)) == ["fetch"]
+
+
 def test_no_services_no_release(tmp_path):
     d = Docker()
     with pytest.raises(rw.Unreadable):
@@ -177,9 +247,13 @@ def kit(tmp_path, monkeypatch):
     kit = Kit(tmp_path, monkeypatch)
     kit.docker = Docker()
     monkeypatch.setattr(worker, "_service_roots", lambda: [ROOT])
-    begin, finish = rw.begin, rw.finish
+    begin, finish, services = rw.begin, rw.finish, rw.services
     monkeypatch.setattr(rw, "begin", lambda path, roots: begin(path, roots, kit.docker))
-    monkeypatch.setattr(rw, "finish", lambda path, roots, outcome: finish(path, roots, outcome, kit.docker, lambda s: None))
+    monkeypatch.setattr(rw, "finish", lambda path, roots, outcome, ours: finish(path, roots, outcome, kit.docker, lambda s: None, ours))
+    monkeypatch.setattr(rw, "services", lambda roots, run=kit.docker: services(roots, run))
+    kit.task["repos"] = ["data"]
+    kit.seen = {}       # what affected.look says
+    monkeypatch.setattr(affected, "look", lambda files, roots, images=None: kit.seen)
     return kit
 
 
@@ -221,6 +295,16 @@ def test_a_correction_shown_only_later_stays_live(kit):
     release(kit)
     assert kit.done[0].ev["release"]["ok"] and kit.docker.c["fetch"]["Image"] == "sha256:new"
     assert pipeline.PROOF_LATER_RULE in kit.runs[0]
+
+
+def test_only_the_services_of_the_release_are_its_own(kit):
+    assert worker._our_services(kit.task, {}) == {"fetch"}
+    assert worker._our_services(kit.task, {"goal": "svc-web neu bauen."}) == {"fetch", "web"}
+    assert worker._our_services({**kit.task, "repos": []}, {"goal": "Rollt `web` aus, nicht web-alt"}) == {"web"}
+    kit.seen = {"web": {"why": "x", "old": False, "locked": False}}
+    assert worker._our_services(kit.task, {}) == {"fetch", "web"}
+    kit.docker.refuse = "ps"
+    assert worker._our_services(kit.task, {}) is None
 
 
 def test_the_users_release_stays_as_it_was(kit):

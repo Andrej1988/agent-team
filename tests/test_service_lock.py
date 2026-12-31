@@ -47,16 +47,27 @@ def file():
 
 def test_the_tap_opens_and_the_end_closes(locked):
     user, _ = locked
-    tid, seq, s = asks(options=["Heute Abend"], option_details=["Ich frage dann wieder."])
-    assert s["options"] == ["Freigeben: demo-live-a, demo-live-b", "Heute Abend"] and s["unlock"] == BOTS and s["explained"]
+    tid, seq, s = asks()
+    assert s["options"] == ["Freigeben: demo-live-a, demo-live-b", service_lock.NO] and s["unlock"] == BOTS and s["explained"]
     card = mirror.question_text(db.get_task(tid), s)
-    assert "Nur dieser Knopf öffnet die Sperre (Bots mit echtem Geld)" in card and "demo-live-b" in card
+    assert "Öffnet die Sperre (Bots mit echtem Geld)" in card and "demo-live-b" in card
     assert service_lock.tick() == [] and file() is None                      # asked, not opened
     tap(user, tid, s)
     f = file()                                                                # there before the stage goes on
     assert f["open"] == [{"task": tid, "stage": seq, "containers": BOTS}] and 0 < f["until"] - time.time() <= service_lock.HOLD_S
     _finish_running(tid)
     assert service_lock.tick() == [] and file() is None
+
+
+def test_no_other_answer_sounds_like_a_yes(locked):
+    """#590: the stage offered "Ja, jetzt freigeben" beside the button that
+    opens the lock; the user took that one, twice, and nothing was open."""
+    said = ["Ja, jetzt freigeben", "Erst morgen vor Börsenbeginn"]
+    s = asks(options=said, option_details=["Ich baue sie neu.", "Ich warte."])[2]
+    assert s["options"] == ["Freigeben: demo-live-a, demo-live-b", service_lock.NO] and len(s["option_details"]) == 2
+    assert "eigene Antwort" in s["option_details"][1]        # "later" can still be said
+    # Without the lock the stage's own answers stay as they are.
+    assert asks([], options=said, option_details=["a", "b"])[2]["options"] == said
 
 
 @pytest.mark.parametrize("how", ["other option", "own text", "agent", "skip", "retry"])
@@ -96,6 +107,57 @@ def test_a_second_question_adds_and_a_wait_keeps(locked):
     assert s["unlock"] == [] and s["options"] == ["Rot", "Blau"]
     tap(user, tid, s)                                                         # an ordinary answer: what is open stays so
     assert service_lock.tick() == BOTS
+
+
+def _asked(tid, seq, along, **more):
+    out = _result("needs_input", questions=["Darf ich?"], background="Neuer Code.", unlock=BOTS, **more)
+    db.complete_stage(tid, seq, db.get_stage(tid, seq)["attempt"], out, {"along": along} if along is not None else {})
+    return db.get_stage(tid, seq)
+
+
+def test_the_card_names_everything_that_comes_along(locked):
+    tid, seq = _before_release()
+    other = db.create_task("Kauf bei leerem Orderbuch", "", 2, [])["id"]
+    db.request_next_stage(tid)
+    commits = [{"repo": "demo-bots", "id": str(i), "subject": s} for i, s in enumerate(
+        [f"Task #{other} Stufe 1 · Implementation Engineer", f"Task #{tid} Stufe 1 · X", f"Task #{other} Stufe 2 · Y", "Kleineres Image", "Task #999 weg"])]
+    s = _asked(tid, seq, {"commits": commits, "since": "2026-12-29T20:46:58+00:00", "unknown": []})
+    card = mirror.question_text(db.get_task(tid), s)
+    assert card.index("Neuer Code.") < card.index("Was mitkommt") < card.index("Darf ich?") and s["explained"]
+    rows = card.split("nicht nur diesen Task:\n")[1].split("\n\n")[0].splitlines()
+    assert rows == [f"- #{tid} {db.get_task(tid)['title']} (dieser Task)", "- #999 ", f"- #{other} Kauf bei leerem Orderbuch",
+                    "- ohne Task: Kleineres Image (demo-bots)"]
+
+
+@pytest.mark.parametrize("along,text", [
+    (None, "ließ sich nicht feststellen"), ({}, "ließ sich nicht feststellen"), ({"commits": "x"}, "ließ sich nicht feststellen"),
+    ({"commits": [], "since": "2026-12-29T20:46:58+00:00", "unknown": []}, "hat sich am Code dieser Dienste nichts geändert"),
+    ({"commits": [], "since": "", "unknown": ["demo-live-b"]}, "ließ sich nicht feststellen für: demo-live-b")])
+def test_the_card_also_says_what_is_unknown(locked, along, text):
+    tid, seq = _before_release()
+    db.request_next_stage(tid)
+    assert text in _asked(tid, seq, along)["background"]
+
+
+def test_a_long_background_does_not_push_the_list_out(locked):
+    tid, seq = _before_release()
+    db.request_next_stage(tid)
+    out = _result("needs_input", questions=["?"], background="x " * 4000, unlock=BOTS)
+    db.complete_stage(tid, seq, 1, out, {"along": {"commits": [{"repo": "r", "id": str(i), "subject": f"Commit {i}"} for i in range(60)],
+                                                   "since": "2026-12-29T20:46:58+00:00", "unknown": []}})
+    card = mirror.question_text(db.get_task(tid), db.get_stage(tid, seq))
+    assert "Commit 19 (r)" in card and "und 40 weitere" in card and "Mögliche Antworten" in card
+
+
+def test_asked_once_more_it_is_closed_until_the_new_answer(locked):
+    user, _ = locked
+    tid, seq, s = asks()
+    tap(user, tid, s)
+    assert service_lock.tick() == BOTS
+    s = _asked(tid, seq, None)                                                # something came in since
+    assert service_lock.tick() == []
+    tap(user, tid, s, index=1)                                                # "Nein" now
+    assert db.get_stage(tid, seq)["status"] == "running" and service_lock.tick() == []
 
 
 @pytest.mark.parametrize("unlock", ["demo-live-a", ["demo-live-*"], ["demo-live-a", "x/../y"], ["-a"], [""], [1], [f"a{i}" for i in range(20)], {}, None])

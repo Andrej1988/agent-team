@@ -6,8 +6,8 @@ bots that trade real money) names them in projects.yaml, in the user's words:
     locked: Bots mit echtem Geld
 
 A release stage that has to change one ends with ``needs_input`` and
-``"unlock": ["<container>", …]``. The app writes the answer that opens them
-itself, so its text says what it does; only a tap on it counts, no text and no
+``"unlock": ["<container>", …]``. The app writes both answers itself, so their
+text says what they do; only a tap on the first one counts, no text and no
 agent's answer. As long as that stage runs, ``<data>/unlock/<project>.json``
 names the open containers, and the proxy, which decides by its own list what is
 locked at all, lets them through. Only the web app can write that folder (the
@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -34,7 +35,8 @@ MAX_S = 6 * 3600.0      # a run that takes longer asks again
 MOST = 12
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,127}")
 NO = "Nein, sie bleiben, wie sie sind"
-_NO_DETAIL = "Die Sperre bleibt zu. Die Stufe macht ohne diese Dienste fertig, so weit es geht."
+_NO_DETAIL = ("Die Sperre bleibt zu. Die Stufe macht ohne diese Dienste fertig, so weit es geht. Soll es erst später sein, schreib "
+              "das als eigene Antwort.")
 
 
 def names(raw: Any) -> list[str]:
@@ -45,20 +47,53 @@ def names(raw: Any) -> list[str]:
     return list(dict.fromkeys(raw))
 
 
-def ask(res, release: bool) -> None:
-    """Put the answer that opens ``res.unlock`` in front of the stage's own
-    options, or drop the request where it means nothing."""
+def _coming(along: Any, task_id: int) -> str:
+    """For the card: everything that a new build brings into these services
+    (worker/affected.along), by task. Changes that nobody had approved for real
+    money got there with the rollout of a later task (#571)."""
+    from . import db as tasks_db  # late: it imports this module
+    unclear = "Was mit dem Neubau sonst noch mitkommt, ließ sich nicht feststellen"
+    if not isinstance(along, dict) or not isinstance(along.get("commits"), list) or not (along.get("since") or along.get("unknown")):
+        return f"{unclear}. Frag im Zweifel im Task-Chat nach, bevor du freigibst."
+    tasks, other = {}, []
+    for c in along["commits"]:
+        if m := re.match(r"Task #(\d+)\b", str(c.get("subject"))):
+            tasks.setdefault(int(m.group(1)), None)
+        else:
+            other.append(f"- ohne Task: {c.get('subject')} ({c.get('repo')})")
+    rows = []
+    for tid in sorted(tasks, key=lambda t: (t != task_id, -t)):
+        t = tasks_db.get_task(tid)
+        rows.append(f"- #{tid} {t['title'][:120] if t else ''}" + (" (dieser Task)" if tid == task_id else ""))
+    rows += other
+    out = []
+    if along.get("since"):
+        when = f"{datetime.fromisoformat(along['since']).astimezone():%d.%m. um %H:%M}"
+        out.append(f"Was mitkommt: Ein Neubau nimmt alles auf, was seit dem letzten Bau am {when} in den Code dieser Dienste kam, "
+                   "nicht nur diesen Task:\n" + "\n".join(rows[:20]) + (f"\n- … und {len(rows) - 20} weitere" if len(rows) > 20 else "")
+                   if rows else f"Was mitkommt: Seit dem letzten Bau am {when} hat sich am Code dieser Dienste nichts geändert.")
+    if along.get("unknown"):
+        out.append(f"{unclear} für: {', '.join(map(str, along['unknown']))}.")
+    return "\n\n".join(out)
+
+
+def ask(res, release: bool, task_id: int = 0, along: Any = None) -> None:
+    """The two answers to a question for ``res.unlock``: opening it or not. The
+    stage's own options go away: "Ja, jetzt freigeben" among them opened
+    nothing and looked as if it did (#590). Drops the request where it means
+    nothing."""
     label = projects.current().locked
     if res.verdict != "needs_input" or not release or not label:
         res.unlock = []
     if not res.unlock:
         return
     who = ", ".join(res.unlock)
-    others = [(o, d) for o, d in zip(res.options, res.option_details or [""] * len(res.options))][:3] or [(NO, _NO_DETAIL)]
-    res.options = [f"Freigeben: {who}", *(o for o, _ in others)]
-    res.option_details = [f"Nur dieser Knopf öffnet die Sperre ({label}), und nur für diese Stufe: Sie darf dann genau das neu bauen, "
-                          f"ersetzen und starten: {who}. Sobald sie fertig ist, ist wieder gesperrt.", *(d for _, d in others)]
-    res.explained = bool(res.background and all(res.option_details))
+    said = res.background if len(res.background) <= 2500 else res.background[:2500].rstrip() + " …"
+    res.background = "\n\n".join(x for x in (said, _coming(along, task_id)[:2400]) if x)
+    res.options = [f"Freigeben: {who}", NO]
+    res.option_details = [f"Öffnet die Sperre ({label}), und nur für diese Stufe: Sie darf dann genau das neu bauen, ersetzen und "
+                          f"starten: {who}. Sobald sie fertig ist, ist wieder gesperrt.", _NO_DETAIL]
+    res.explained = bool(said and all(res.option_details))
 
 
 def _path() -> Path:

@@ -508,8 +508,8 @@ def new_hosts(lay: Layout, task_id: int) -> dict[str, Optional[list[list[str]]]]
 # never a half-written file.
 _STATE_LOCK = threading.RLock()
 # Written by the gates and "Übernehmen"; they survive ``write_state``.
-KEPT_KEYS = ("deploy_all", "applied", "applied_at", "deploy_repos", "suites", "suites_baseline", "suites_evidence",
-             "apply_failed")
+KEPT_KEYS = ("deploy_all", "applied", "applied_at", "deploy_repos", "deploy_files", "deploy_images", "suites", "suites_baseline",
+             "suites_evidence", "apply_failed")
 
 
 def read_state(lay: Layout, task_id: int) -> dict:

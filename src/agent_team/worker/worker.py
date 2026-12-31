@@ -41,7 +41,7 @@ from ..agent_notes import QUIET_NOTE
 from ..chat import auth as chat_auth
 from ..chat import claude_login
 from ..tasks import stage_result
-from . import docker_gc, evidence, live_run, monitor_control, pipeline, release_watch, scouts, suites, test_gate, workspace
+from . import affected, docker_gc, evidence, live_run, monitor_control, pipeline, release_watch, scouts, suites, test_gate, workspace
 from . import usage as usage_fwd
 
 from claude_agent_sdk import (
@@ -111,6 +111,7 @@ _WORKER_CFG = TEAM.get("worker") or {}
 # Project id from TASKS_API_URL (…/p/<id>): names the agents' git identity.
 _api_url = os.environ.get("TASKS_API_URL", "").rstrip("/")
 PROJECT_ID = _api_url.rsplit("/p/", 1)[1] if "/p/" in _api_url else "project"
+release_watch.OWN = PROJECT_ID
 PROJECT_LABEL = str(_WORKER_CFG.get("label") or f"the {TEAM.get('project') or 'project'} repository")
 EXECUTE_CONVENTIONS = " ".join(str(_WORKER_CFG.get("execute_conventions") or "").split())
 REPO_PREFIX = str(TEAM.get("repo_prefix") or "")
@@ -608,6 +609,7 @@ async def _run_agent_session(
     on_session: "callable[[str, str], object] | None" = None,
     require_marker: str | None = None,
     raise_dead_resume: bool = False,
+    ask_again: "callable[[str], str | None] | None" = None,
 ) -> tuple[str | None, str]:
     """Drive one Claude session for a task, streaming events as <kind>.jsonl
     and posting the extracted final section to the monitoring backend on
@@ -622,7 +624,10 @@ async def _run_agent_session(
     answer can resume); refine keeps its task-level persistence.
 
     `raise_dead_resume`: a resumed session that breaks before the agent said
-    anything raises DeadResume instead of failing the task."""
+    anything raises DeadResume instead of failing the task.
+
+    `ask_again(section)` may return a message about the finished result; it
+    goes into the same session once, and the agent answers with a new result."""
     # Backend comes from the caller, which resolved it from the task's own
     # model override (_backend_for). Falls back to the env default only when
     # the caller didn't resolve one.
@@ -646,7 +651,7 @@ async def _run_agent_session(
     try:
         await client.connect()
         pending: str | None = prompt
-        nudged = False
+        nudged = asked = False
         resent = False
         while pending is not None:
             sent = pending
@@ -740,9 +745,14 @@ async def _run_agent_session(
             # "I'll report back" after starting something in the background)
             # gets one nudge in the same session instead of a question to the user.
             so_far = "\n\n".join(final_text_parts)
-            if (require_marker and not nudged and not result_meta.get("is_error")
-                    and require_marker not in so_far
-                    and not _limit_phrase_in_text(so_far, final_text_parts[-1] if final_text_parts else "")):
+            cut_off = result_meta.get("is_error") or _limit_phrase_in_text(so_far, final_text_parts[-1] if final_text_parts else "")
+            if ask_again and not asked and not cut_off and require_marker and require_marker in so_far:
+                asked = True
+                pending = await asyncio.to_thread(ask_again, extract(so_far) or "")
+                if pending:
+                    log.info("[task %s] %s: asked about its result once", tid, kind)
+                    await _safe_append(tid, kind, _event("user_reply", text=pending))
+            elif require_marker and not nudged and not cut_off and require_marker not in so_far:
                 nudged = True
                 pending = pipeline.WAIT_NUDGE.format(marker=require_marker) + (
                     pipeline.PARK_HINT if on_session is not None else "")    # only stages can wait
@@ -1271,6 +1281,10 @@ async def stage_one(task: dict, stage: dict) -> None:
         # Gate numbers from the raw backtest files, computed here by code
         # (the backend only uses them for roles with metric_files).
         ev = {**evidence.collect(Path(cwd), tid), **_gate_evidence(task, stage, kind, role, env, isolated, section)}
+        if release and (gap := _left_behind(tid, section)):
+            ev["services"] = gap
+        if release and (names := stage_result.parse_stage_result(section).unlock):
+            ev["along"] = _coming_along(tid, seq, names)
         if watched:
             res = stage_result.parse_stage_result(section)
             # The backend fails such a pass (db._release_gate): then the old images belong back, too.
@@ -1309,7 +1323,7 @@ async def stage_one(task: dict, stage: dict) -> None:
     def _look_after(outcome: str) -> dict:
         if not looked:      # once per run: a result that cannot be delivered ends in _fail
             try:
-                looked.update(release_watch.finish(watched, _service_roots(), outcome))
+                looked.update(release_watch.finish(watched, _service_roots(), outcome, ours=_our_services(task, stage)))
             except Exception as e:  # noqa: BLE001 — never lose the stage result, and never call it good
                 log.exception("[task %s] %s: look at the services failed", tid, kind)
                 looked.update(ok=False, text=f"Die Nachkontrolle der Dienste ist abgebrochen: {e}", rolled_back=[])
@@ -1320,6 +1334,7 @@ async def stage_one(task: dict, stage: dict) -> None:
 
     try:
         role = pipeline.load_role(stage["role"])
+        release = role.id in CONFIRM_ROLES
         common = pipeline.load_common_prompt()
         stages = await asyncio.to_thread(tasks_api.list_stages, tid)
     except Exception as e:
@@ -1358,7 +1373,6 @@ async def stage_one(task: dict, stage: dict) -> None:
     # A session of this very attempt: its run was cut off (worker restart, or
     # its end never reached the web app). Go on in it, without a new answer.
     cut = bool(sid) and stage.get("session_attempt") == attempt
-    release = role.id in CONFIRM_ROLES
     if cut:
         can_resume = (backend == "claude" and session_backend != "codex"
                       and int(stage.get("session_cuts") or 0) < MAX_CUT_RESUMES
@@ -1391,10 +1405,17 @@ async def stage_one(task: dict, stage: dict) -> None:
             if role.id in CONFIRM_ROLES and workspace.APPLY_MODE != "pr":
                 if WS.ws(tid).exists():
                     await asyncio.to_thread(_refuse_unreviewed, tid, stages, seq)
+                    merged: list[dict] = []
                     err = await _sync_live(task, stages, kind, identity,
-                                           "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.")
+                                           "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.", merged)
                     if err:
                         raise workspace.GitError(err)
+                    if merged and stage.get("released_by") == stage_result.BY_AUTOPILOT:
+                        # The web app let another change go live: it looks at this one anew.
+                        await asyncio.to_thread(workspace.write_state, WS, tid)
+                        await asyncio.to_thread(_fail, tid, f"{stage_result.MERGED_ANEW} " + "; ".join(
+                            f"{c['repo']}: {', '.join(c['files'][:12]) or '?'}" for c in merged)[:1500])
+                        return
                 applied = await asyncio.to_thread(_apply_branch, tid, identity)
             else:
                 await asyncio.to_thread(workspace.ensure, WS, tid, task.get("repos") or [], ISOLATE_REPOS)
@@ -1501,8 +1522,19 @@ async def stage_one(task: dict, stage: dict) -> None:
                 await _safe_append(tid, kind, _event("text", text=notice[:3000]))
             if text:
                 prompt += "\n\n" + text
-    elif applied is not None:
+    if release and stage.get("unlocked"):      # the user opened real money for what the card named, nothing more
+        try:
+            ask = await asyncio.to_thread(_more_than_agreed, tid, seq, stage["unlocked"])
+            if ask:
+                await _safe_append(tid, kind, _event("text", text="🔒 Seit der Freigabe ist etwas dazugekommen — neue Rückfrage an dich."))
+                await asyncio.to_thread(_complete, tid, ask)
+                return
+        except Exception:  # noqa: BLE001 — the stage goes on, its card had named what was known
+            log.exception("[task %s] %s: what came in since the go-ahead is unknown", tid, kind)
+    if applied is not None:
         prompt += "\n\n" + pipeline.RELEASE_APPLIED_NOTE.format(branch=workspace.branch(tid))
+        if waiting := {n: s for n, s in (await asyncio.to_thread(_containing, tid)).items() if s["old"]}:
+            prompt += "\n\n" + pipeline.SERVICES_NOTE.format(rows=affected.rows(waiting))
 
     disallowed = pipeline.stage_disallowed_tools(role.kind, task, role.id, CONFIRM_ROLES)
     opt_kwargs: dict = dict(
@@ -1544,6 +1576,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         complete_field="result_chars",
         backend=backend,
         on_session=_on_session,
+        ask_again=(lambda section: _ask_about_services(tid, section)) if release else None,
     )
     try:
         section, _ = await _run_agent_session(task, prompt=prompt, options=opts, raise_dead_resume=can_resume, **run)
@@ -1608,12 +1641,14 @@ def _resolver_role(stages: list[dict]):
     return None
 
 
-async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, why: str) -> str | None:
+async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, why: str,
+                     merged: list[dict] | None = None) -> str | None:
     """Bring the task branch up to date with the live branch (workspace.sync_live).
     Conflicts are resolved by one agent session of the task's implementing role
     in the worktree — no extra stage, so a reviewed task does not run into the
     stage limit over a merge (#89). Returns an error text, or None when the
-    branch now contains the live branch everywhere."""
+    branch now contains the live branch everywhere. ``merged`` gets the
+    conflicts that the agent resolved."""
     tid = task["id"]
     env = {**workspace.stage_env(WS, tid, identity), **docker_gc.label_env(PROJECT_ID, tid, "merge"),
            **guard.stage_docker_env()}
@@ -1669,6 +1704,8 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
         why_not = f" ({str(result['err'])[:300]})" if result.get("err") else ""
         return ("Konflikt mit dem Live-Branch nicht aufgelöst" + why_not + ":\n"
                 + "\n".join(f"· {c['repo']}: {', '.join(c['files'][:6]) or '?'}" for c in left))
+    if merged is not None:
+        merged.extend(conflicts)
     await asyncio.to_thread(_notify_task, tid, "✓ Konflikt mit dem Live-Branch aufgelöst",
                             (str(result.get("ok") or "").strip() or short)[:2500])
     return None
@@ -1854,10 +1891,10 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
             on_run=on_run)
     # What the branch changes, read before the live branch moves: the ✅ card
     # offers a deploy only when there is something a service could use.
-    deploy: list[str] | None = None
+    deploy: dict[str, list[str]] | None = None
     try:
         workspace.commit(WS, tid, f"Task #{tid}: letzte Änderungen vor dem Übernehmen", identity)
-        deploy = test_gate.deploy_repos(WS, tid)
+        deploy = test_gate.deploy_files(WS, tid)
     except Exception:  # noqa: BLE001 — unknown: the card keeps offering the deploy
         log.exception("[task %s] changed files not readable", tid)
 
@@ -1868,6 +1905,12 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
         known = st.get("deploy_all", None if st.get("applied") else [])
         st["deploy_all"] = None if known is None or deploy is None else sorted({*known, *deploy})
     workspace.update_state(WS, tid, remember)
+    images = {}
+    if deploy:
+        try:
+            images = {n: s["image"] for n, s in release_watch.services(_service_roots()).items()}
+        except Exception as e:  # noqa: BLE001 — then a cached build counts as old, and the stage says why
+            log.info("[task %s] images before the apply not noted: %s", tid, e)
     caller = suites.caller("apply", tid, on_wait=lambda ahead: _notify_task(
         tid, f"{suites.RUN_TASK} wartet", f"Vorher läuft noch: {ahead}"))
     if workspace.APPLY_MODE == "pr":
@@ -1881,7 +1924,11 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
             out = workspace.apply(WS, tid, identity, check=check)
     extra = {"applied": out, "applied_at": _now_iso()} if out else None
     if extra and deploy is not None:
-        extra["deploy_repos"] = deploy
+        extra["deploy_repos"] = list(deploy)
+    if extra and deploy:      # since when each file is live, and what the services ran on before (affected.py)
+        extra["deploy_files"] = {**(workspace.read_state(WS, tid).get("deploy_files") or {}),
+                                 **{f if repo == "." else f"{repo}/{f}": extra["applied_at"] for repo, fs in deploy.items() for f in fs}}
+        extra["deploy_images"] = images
     try:
         workspace.write_state(WS, tid, extra)
     except Exception:  # noqa: BLE001 — it IS applied: never report that as a failure
@@ -1924,6 +1971,84 @@ def _apply_resolving(tid: int, identity: dict) -> list[str]:
             _resolve_for_apply(tid, identity)
             _apply_step(tid, "")
     return _apply_branch(tid, identity)
+
+
+def _containing(tid: int) -> dict[str, dict]:
+    """The running services that contain what the task brought into the live
+    checkout (affected.py). A help, no gate: {} when it cannot be told."""
+    st = workspace.read_state(WS, tid)
+    try:
+        return affected.look(st.get("deploy_files") or {}, _service_roots(), st.get("deploy_images"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[task %s] services that contain the change unknown: %s", tid, e)
+        return {}
+
+
+def _left_behind(tid: int, section: str) -> dict:
+    """What a release that passes leaves on the old code (``affected.left``)."""
+    res = stage_result.parse_stage_result(section)
+    return affected.left(_containing(tid), res.not_rolled_out) if res.verdict == "pass" else {}
+
+
+def _along_file(tid: int, seq: int) -> Path:
+    return Path(_control_dir()) / "releases" / f"{tid}-{seq}.along.json"
+
+
+def _coming_along(tid: int, seq: int, names: list[str]) -> dict:
+    """For the card that asks to open locked services: what a new build brings
+    in, also of other tasks. Kept, to notice what comes in after the answer."""
+    try:
+        got = affected.along(names, _service_roots(), CWD)
+    except Exception as e:  # noqa: BLE001 — the card then says so
+        log.warning("[task %s] what a build of %s brings in is unknown: %s", tid, names, e)
+        got = {"commits": [], "since": "", "unknown": names}
+    path = _along_file(tid, seq)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(got), encoding="utf-8")
+    return {**got, "commits": got["commits"][:200]}
+
+
+def _more_than_agreed(tid: int, seq: int, names: list[str]) -> str:
+    """The question for the user when more would come into the services they
+    opened than the card had named; "" = it is still the same."""
+    try:
+        said = json.loads(_along_file(tid, seq).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ""
+    known = {c["id"] for c in said["commits"]}
+    new = [c for c in affected.along(names, _service_roots(), CWD)["commits"] if c["id"] not in known]
+    if not new or said["unknown"]:
+        return ""
+    return test_gate.stage_output(
+        "needs_input", "Seit der Freigabe ist etwas dazugekommen.",
+        questions=["Seit deiner Freigabe ist noch etwas in den Live-Ordner gekommen, das mit eingebaut würde. Trotzdem freigeben?"],
+        background="Neu dazugekommen: " + "; ".join(f"{c['repo']}: {c['subject']}" for c in new[:10])
+                   + (f" und {len(new) - 10} weitere" if len(new) > 10 else "")
+                   + ". Bis du antwortest, ist an diesen Diensten nichts geändert, was du nicht schon freigegeben hattest.",
+        unlock=names)
+
+
+def _ask_about_services(tid: int, section: str) -> str | None:
+    if not (old := _left_behind(tid, section).get("old")):
+        return None
+    return pipeline.SERVICES_AGAIN.format(rows="\n".join(f"- `{n}`: {why}" for n, why in sorted(old.items())),
+                                          marker=pipeline.STAGE_RESULT_MARKER)
+
+
+def _our_services(task: dict, stage: dict) -> set[str] | None:
+    """The services this release may have changed: those its goal names, those
+    started from the task's repos, those that contain its change. None =
+    unknown, then all."""
+    roots, files = _service_roots(), workspace.read_state(WS, task["id"]).get("deploy_files") or {}
+    repos = {*(task.get("repos") or []), *(f.split("/")[0] for f in files)}
+    named = set(re.findall(r"[\w.-]*\w", stage.get("goal") or ""))
+    try:
+        return {*(n for n, s in release_watch.services(roots).items()
+                  if (affected.rel(s["dir"], roots) or "").split("/")[0] in repos or named & {n, s["service"]}),
+                *_containing(task["id"])}
+    except Exception as e:  # noqa: BLE001
+        log.warning("[task %s] services of its repos unknown: %s", task["id"], e)
+        return None
 
 
 def _service_roots() -> list[str]:

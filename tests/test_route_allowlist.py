@@ -202,6 +202,7 @@ AGENT_OK = {
     ("GET", T + "/models"): (None, None, 200),
     ("POST", T + "/models/upgrade"): (None, None, 504),                           # nobody answers here
     ("GET", T + "/roles"): (None, None, 200),
+    ("GET", T + "/releases"): (None, None, 200),
     ("GET", T + "/role-stats"): (None, None, 200),
     ("GET", T + "/board"): (None, None, 200),
     ("GET", T + "/closeout"): (None, None, 200),

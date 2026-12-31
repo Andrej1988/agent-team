@@ -249,7 +249,8 @@ def test_no_agent_answers_for_the_user_in_a_self_started_task(on, own, status):
 
 @pytest.mark.parametrize("cfg", [{"allow": ["money"]}, {"allow": "live_data"}, {"alow": []}, ["live_data"],
                                  {"max_level": "hoch"}, {"max_level": None}, {"max_per_day": 0}, {"max_per_day": True},
-                                 {"max_per_day": "8"}, {"max_per_day": 99}])
+                                 {"max_per_day": "8"}, {"max_per_day": 99}, {"release": "probe"}, {"release_roles": "ops"},
+                                 {"click_services": [""]}])
 def test_a_wrong_setting_stops_the_app_instead_of_opening_it(cfg):
     with pytest.raises(ValueError):
         projects._autopilot("shop", cfg)
@@ -258,11 +259,15 @@ def test_a_wrong_setting_stops_the_app_instead_of_opening_it(cfg):
 def test_the_setting(on):
     got = projects._autopilot("shop", {"allow": ["live_data"], "click_repos": ["shop-infra"]})
     assert got == {"autopilot_allow": ("live_data",), "autopilot_click_repos": ("shop-infra",),
-                   "autopilot_max_level": "medium", "autopilot_max_per_day": 3, "autopilot_release": False}
+                   "autopilot_max_level": "medium", "autopilot_max_per_day": 3, "autopilot_release": False,
+                   "autopilot_trial": False, "autopilot_release_roles": (), "autopilot_click_services": ()}
     got = projects._autopilot("shop", {"max_level": "high", "max_per_day": 8})
     assert (got["autopilot_max_level"], got["autopilot_max_per_day"]) == ("high", 8)
     assert projects._autopilot("shop", None)["autopilot_allow"] == ()
     assert projects._autopilot("shop", {"release": True})["autopilot_release"] is True
+    got = projects._autopilot("shop", {"release": "trial", "release_roles": ["ops"], "click_services": ["shop-db"]})
+    assert got["autopilot_release"] is False and got["autopilot_trial"] is True
+    assert (got["autopilot_release_roles"], got["autopilot_click_services"]) == (("ops",), ("shop-db",))
     with pytest.raises(ValueError):
         projects._autopilot("shop", {"release": "ja"})
 

@@ -212,7 +212,18 @@ def question_text(task: dict, stage: dict) -> str:
                      "die Stufe.")
     else:
         parts.append("Tipp „Eigene Antwort schreiben“: dein Text geht direkt an die Stufe.")
+    if stage.get("role") in agent_roles.CONFIRM_ROLES and task.get("repos"):
+        from . import autorelease  # late: it builds on this module
+        if autorelease.load():
+            parts.append(f"Bis du antwortest, startet der Autopilot keinen anderen Rollout in {', '.join(task['repos'])}.")
     return "\n\n".join(parts)
+
+
+def _by_itself(held: str) -> str:
+    """What the card of a release says that the autopilot starts."""
+    first = (f"Gerade geht es noch nicht: {held}. Danach startet er von selbst." if held else
+             "Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft.")
+    return f"{first} Kommt etwas dazwischen, steht der Task wieder in deiner Inbox.\n\n"
 
 
 def _wait_text(stage: dict) -> str:
@@ -258,7 +269,7 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         "text": _wait_text(s),
                         "buttons": button_rows(available_actions(task, stages))})
         elif st == "skipped":
-            out.append({"title": f"↷ {label} übersprungen", "text": "übersprungen"})
+            out.append({"title": f"↷ {label} übersprungen", "text": _short(s.get("summary")) or "übersprungen"})
     # The user's own pause (container button) sits beside paused_reason.
     if new["user_paused"] != bool((old or {}).get("user_paused")):
         out.append({"title": "⏸ Von dir pausiert", "text": "Neue Stufen starten erst, wenn du fortsetzt."}
@@ -277,8 +288,7 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
             itself = autorelease.pending(task, stages)
             out.append({"title": f"⏳ Stufe {nxt['seq']} · {label}: rollt der Autopilot selbst aus" if itself else
                         f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
-                        "text": ("Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft. Kommt etwas "
-                         "dazwischen, steht der Task wieder in deiner Inbox.\n\n" if itself else "")
+                        "text": (_by_itself(autorelease.held(task)) if itself else "")
                         + "".join(f"{x}\n\n" for x in (
                             red_lines.contains(task), _opinion(stages),
                             red_lines.erases(task.get("plan") or {}) and _opinion(stages, tasks_db.is_checker)) if x)

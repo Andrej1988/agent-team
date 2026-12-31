@@ -6,7 +6,7 @@ import time
 import pytest
 
 pytest.importorskip("tasks_api")  # bridge module: chat/worker image only
-from agent_team.worker import scouts  # noqa: E402
+from agent_team.worker import lead, report, scouts  # noqa: E402
 
 
 def test_parse_proposals():
@@ -527,3 +527,19 @@ def test_lead_run_starts_what_the_app_lets_it(tmp_path, monkeypatch, case):
     assert cards == [f"/api/tasks/{i}/propose" for i in ((2, 3) if case == "started" else (1, 2, 3))]
     title, text = notes[0]
     assert ("1 selbst gestartet" in title) == ("Selbst gestartet: #1" in text) == (case == "started")
+
+
+def test_an_error_names_the_task_that_brought_it_in():
+    rows = scouts.parse_proposals('# Proposals\n```json\n[{"title": "a", "caused_by": 469}, {"title": "b", "caused_by": "469"}, '
+                                  '{"title": "c", "caused_by": true}, {"title": "d"}]\n```', 5)
+    assert [scouts.cause(r) for r in rows] == [{"caused_by": 469}, {}, {}, {}] and "caused_by" not in rows[1]
+    out = lead.parse_lead('# Lead\n```json\n{"create": [{"from": 1, "title": "a", "caused_by": 7}], "watchdog": [{"action": "fix", '
+                          '"alerts": [1], "reason": "r", "task": {"title": "t", "caused_by": 8}}]}\n```')
+    assert out["create"][0]["caused_by"] == 7 and out["watchdog"][0]["task"]["caused_by"] == 8
+    text = report.release_lines({"rollouts": [{"id": 7, "title": "Alt", "itself": True, "ok": True}, {"id": 9, "title": "Neu", "itself": False, "ok": False}],
+                                 "found": [{"id": 12, "title": "Preis falsch", "by": 7, "by_title": "Alt", "itself": True}]})
+    assert "2 Rollouts, davon 1 vom Autopiloten" in text and "gescheitert: #9" in text and "#12 Preis falsch\n  kam mit #7 Alt (vom Auto" in text
+    assert "gescheitert: keiner" in report.release_lines({})
+    text = report.release_lines({"trial": True, "looked": [{"task": 5, "title": "A", "reasons": [], "ok": True, "itself": False},
+                                                          {"task": 6, "title": "B", "reasons": ["betrifft: echtes Geld"], "ok": None, "itself": False}]})
+    assert "1 von 2 hätte der Autopilot" in text and "#5 A (ging gut)" in text and "blieb beim User: #6 B: betrifft: echtes Geld" in text

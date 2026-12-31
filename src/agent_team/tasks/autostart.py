@@ -30,7 +30,7 @@ import time
 from typing import Any, Optional
 
 from .. import complexity, projects
-from . import agent_roles, autoclose, autorelease, red_lines, similar
+from . import agent_roles, autoclose, autorelease, mirror, red_lines, similar
 from . import db as tasks_db
 
 DAY_S = 24 * 3600.0
@@ -142,7 +142,7 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
         out.append("unklar, was der Task berührt")
         touches = []
     # "erase" is looked at before it goes live (db._checkup), building it harms nobody.
-    hit = (set(touches) - {"erase", *projects.current().autopilot_allow}) | red_lines.words(task["title"], note)
+    hit = (set(touches) - {"erase", *projects.current().autopilot_allow}) | red_lines.words(task["title"], note, autoclose.only_paper(task))
     if hit:
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
     active = [t for t in tasks_db.list_tasks() if t["id"] != tid and (
@@ -192,6 +192,14 @@ def card(task: dict, note: str, models: str) -> dict:
                          {"label": "Zum Task", "data": f"goto:{task['id']}"}]]}
 
 
+def _say_off(what: str, task: dict, why: str) -> None:
+    if lead := projects.lead_channel(projects.current().id):
+        mirror._post(lead.id, "alert", {
+            "title": f"{what} ist jetzt aus", "source": "autopilot", "level": "important",
+            "text": f"Du hast #{task['id']} „{task['title']}“ beendet, {why} War das nicht so gemeint, schalte es oben in diesem Chat "
+                    "beim Autopiloten wieder ein."})
+
+
 def users_no(task: Optional[dict], ticked: bool = False) -> None:
     """The user stopped, closed, merged, parked or deleted ``task`` (as it was
     before), or ticked it off (``ticked``: ends only one that got stuck).
@@ -204,8 +212,10 @@ def users_no(task: Optional[dict], ticked: bool = False) -> None:
             return
         if task.get("self_started") and autoclose.load_config()["start"]:
             autoclose.set_start(False, f"aus, weil du #{task['id']} beendet hast")
+            _say_off("Selbst starten", task, "den er selbst gestartet hatte. Neue Tasks startet er deshalb nicht mehr.")
         if autorelease.running(task["id"]) and autoclose.load_config()["release"]:
             autoclose.set_release(False, f"aus, weil du #{task['id']} beim Ausrollen beendet hast")
+            _say_off("Selbst ausrollen", task, "während er ihn ausgerollt hat. Fertige Tasks warten deshalb auf dich.")
     except Exception:  # noqa: BLE001 — a note about the user's tap, not the tap
         pass
 

@@ -87,6 +87,17 @@ def due(scout: dict, state: dict, now: float) -> bool:
     return now - float(state.get("last_run") or 0) >= every
 
 
+# For whoever files a task: the weekly report counts what earlier rollouts broke.
+CAUSED_BY = ("When the git history shows that an earlier task brought the error in (its commits are called \"Task #N ...\"; "
+             "`git log -S`, `git blame`), add \"caused_by\": N to the entry. Only what you saw there, never a guess.")
+
+
+def cause(raw: dict) -> dict:
+    """An entry's ``caused_by`` for ``create_task``; nothing when it names none."""
+    n = raw.get("caused_by")
+    return {"caused_by": n} if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 10**9 else {}
+
+
 def parse_proposals(text: str, limit: int) -> Optional[list[dict]]:
     """The last ``# Proposals`` JSON block -> [{title, details, prio, repos}],
     or None when there is none (the run is then not counted)."""
@@ -109,6 +120,7 @@ def parse_proposals(text: str, limit: int) -> Optional[list[dict]]:
             "details": str(p.get("details") or "").strip(),
             "prio": prio if prio in (1, 2, 3) else 2,
             "repos": [str(r) for r in (p.get("repos") or []) if isinstance(r, str)],
+            **cause(p),
         })
     return out
 
@@ -232,7 +244,7 @@ fine answer. End your message with exactly this block, nothing after it:
 ```json
 [{{"title": "...", "details": "problem, evidence (numbers), proposed change, how to verify", "prio": 2, "repos": ["..."]}}]
 ```
-(`[]` if you found nothing worth proposing.)
+(`[]` if you found nothing worth proposing.) {CAUSED_BY}
 
 A proposal becomes a task — only for something that needs doing. A finding
 that needs no action (e.g. a backfill that runs, noise you checked) is not a
@@ -556,7 +568,7 @@ async def _run_scout(scout: dict, team_dir: Path, control: Path, label: str, cwd
         async def create(more: str = "", **k) -> dict:
             return await asyncio.to_thread(
                 tasks_api.when_back, tasks_api.create_task, p["title"],
-                f"{p['details']}{more}\n\n(Vorschlag des Scouts {sid})", p["prio"], p["repos"], **origin, **k)
+                f"{p['details']}{more}\n\n(Vorschlag des Scouts {sid})", p["prio"], p["repos"], **cause(p), **origin, **k)
         try:
             t = await create()
         except tasks_api.TasksApiError as e:

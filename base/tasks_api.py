@@ -133,14 +133,17 @@ def get_task(task_id: int) -> Optional[dict]:
 
 def create_task(title: str, details: str = "", prio: int = 2, repos: Optional[list[str]] = None,
                 origin: Optional[str] = None, from_task: Optional[int] = None,
-                allow_similar: bool = False) -> dict:
+                allow_similar: bool = False, caused_by: Optional[int] = None) -> dict:
     """``origin="outside"``: it grew out of what strangers wrote. ``from_task``:
-    the task it follows from; the backend hands that one's origin on."""
+    the task it follows from; the backend hands that one's origin on.
+    ``caused_by``: the task whose change brought the error in."""
     body: dict = {"title": title, "details": details, "prio": prio, "repos": repos or []}
     if origin:
         body["origin"] = origin
     if from_task is not None:
         body["from_task"] = from_task
+    if caused_by is not None:
+        body["caused_by"] = caused_by
     if allow_similar:
         body["allow_similar"] = True
     return _request("POST", "/api/tasks", body)

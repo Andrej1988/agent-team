@@ -16,6 +16,7 @@ function entry(e: State['log'][number]): string {
   if (e.event === 'released') return `#${e.task} ${e.title ?? ''} ausgerollt, alle Dienste laufen`
   if (e.event === 'release_failed') return `#${e.task} Rollout nicht geklappt: ${e.error ?? 'Fehler'}`
   if (e.event === 'release_switch') return e.on ? 'Selbst ausrollen eingeschaltet' : 'Selbst ausrollen ausgeschaltet'
+  if (e.event === 'stuck') return `Stillstand gemeldet: ${e.title ?? ''}`
   return `#${e.task} ${e.title ?? ''} abgeschlossen`
 }
 
@@ -36,6 +37,25 @@ function AnswersTrial({ a }: { a: Answers }) {
           <li key={`${e.ts}-${e.task}`}>
             <span className="text-slate-500">{when(e.ts)}</span> #{e.task} {e.did === null ? '…' : e.same === null ? '?' : e.same ? '✓' : '✗'} Er: „{e.guess}“
             {e.did !== null && !e.same && <> · Du: „{e.did}“</>}
+          </li>))}
+      </ul>
+    </div>
+  )
+}
+
+type ReleaseTrial = NonNullable<State['release_trial']>
+
+/** Rolling out on trial: what it would have done with each finished task, and how my own rollout ended. */
+function ReleasesTrial({ t }: { t: ReleaseTrial }) {
+  return (
+    <div className="mt-2 border-t border-slate-800 pt-1">
+      <p>Ausrollen, nur zur Probe: {t.would + t.left === 0 ? 'noch kein fertiger Task.'
+        : `${t.would} hätte er selbst ausgerollt (${t.good} gingen gut, ${t.bad} nicht), ${t.left} hätte er dir überlassen.`} Er rollt hier nichts aus.</p>
+      <ul className="mt-1 space-y-1">
+        {t.log.map((e) => (
+          <li key={`${e.task}-${e.ts}`}>
+            <span className="text-slate-500">{when(e.ts)}</span> #{e.task} {e.title}: {e.reasons.length ? `dir überlassen (${e.reasons.join('; ')})` : 'hätte er ausgerollt'}
+            {e.ok !== null && (e.ok ? ' · Rollout ging gut' : ' · Rollout ging schief')}
           </li>))}
       </ul>
     </div>
@@ -117,13 +137,14 @@ export default function LeadAutopilot({ project, refresh }: { project: string; r
             <ul className="mt-1 space-y-0.5">
               {rel.waiting.map((w) => <li key={w.task}>#{w.task} {w.title}: {w.reasons.length ? `Rollout wartet auf dich (${w.reasons.join('; ')})`
                 : !rel.on ? 'Rollout wartet auf dich (Selbst ausrollen ist aus)'
-                : rel.hold ? `rollt er danach selbst aus (${rel.hold})` : 'rollt er gleich selbst aus'}</li>)}
+                : w.hold || rel.hold ? `rollt er danach selbst aus (${w.hold || rel.hold})` : 'rollt er gleich selbst aus'}</li>)}
             </ul>)}
           <ul className="mt-1 space-y-0.5">
             {s.log.map((e, i) => <li key={`${e.ts}-${i}`}><span className="text-slate-500">{when(e.ts)}</span> {entry(e)}</li>)}
             {!s.log.length && <li>Noch kein Eintrag.</li>}
           </ul>
           {s.answers && <AnswersTrial a={s.answers} />}
+          {s.release_trial && <ReleasesTrial t={s.release_trial} />}
         </div>
       )}
     </div>

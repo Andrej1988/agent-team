@@ -61,9 +61,12 @@ _WORDS = (
 _NOTE = r"(?<!kein )(?<!keine )(?<!keinen )(?<!ohne )(echt(es )?geld|live[ -]?(strateg|konto|depot|handel)|live schalten|scharf ?schalten|zahlung auslösen|TRADING_MODE)"
 
 
-def words(title: str, note: str = "") -> set[str]:
-    """The red lines the wording names."""
+def words(title: str, note: str = "", paper: bool = False) -> set[str]:
+    """The red lines the wording names. ``paper``: only repos without real money
+    are touched, so a tag like "[RISK: live-strategy]" in front is about paper."""
     hit = {name for name, rx in _WORDS if re.search(rx, title, re.I)}
+    if paper and "money" in hit and "money" not in words(re.sub(r"^\s*\[[^\]]*\]\s*", "", title)):
+        hit.discard("money")
     if title.lower().startswith("tests:"):      # work on tests alone changes no login and no text
         hit -= {"security", *ADVICE}
     return hit | ({"money"} if re.search(_NOTE, note, re.I) else set())
