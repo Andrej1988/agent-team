@@ -349,10 +349,16 @@ def _plan_from_json(raw: Optional[str]) -> dict:
         # what the advisor has already spoken about (lines and texts).
         "found": plan["found"] if isinstance(plan.get("found"), dict) else {},
         "advised": plan["advised"] if isinstance(plan.get("advised"), list) else [],
-        # click_rules.wording: the change as it is, and the one the advisor
-        # called a mere rewording of legal texts (red_lines.wording_only).
+        # click_rules.wording: the change as it is, and the one for which the
+        # advisor let the legal texts through (red_lines.text_confirmed), as a
+        # rewording or (``favour``) because it only helps the users.
         "wording": str(plan.get("wording") or ""),
         "wording_ok": str(plan.get("wording_ok") or ""),
+        "favour": plan.get("favour") is True,
+        # click_rules.change: the last one the checker saw, and the one of
+        # which it confirmed that it deletes the right data alone (_checkup).
+        "erase_seen": str(plan.get("erase_seen") or ""),
+        "erase_ok": str(plan.get("erase_ok") or ""),
     }
 
 
@@ -1292,6 +1298,30 @@ the app does. When both stay as they are — the rights and duties of everybody,
 how long and who gets it — add `"wording_only": true` to the JSON block. A mistake in the text that is put right to match
 what the app did before this change as well counts as wording. It is not wording when a notice, a warning or a restriction
 goes away or gets weaker, or when this change makes the app do something else with data. In doubt leave the key out."""
+FAVOUR_GOAL = """
+{one} does not need the user: the change only helps the people who use the app. Compare the old and the new text, and what
+the app does before and after. When it stores less, keeps it shorter, gives it to fewer or deletes it sooner or more
+completely, the text says so correctly, and nobody loses a right or gets a duty — add `"in_users_favour": true` to the JSON
+block. Not when anything new is stored or kept longer, somebody new gets data, the purpose is another, or a notice, a
+warning or a consent goes away or gets weaker. In doubt leave the key out."""
+# The checker's stage (``_checkup``), also put under the goal of one that the planner has planned.
+CHECK_GOAL = """The app put you here, not the planner: this task changes what the app deletes. Judge the change on the branch
+for that alone. Change nothing and delete nothing."""
+DELETES_GOAL = """
+
+### Does it delete the right data alone?
+The task goes live without the user when you add `"deletes_right": true` to the JSON block. Do so only when you have seen
+in the code, and where it counts in the database (read-only), that all of this is true:
+- Rolling it out deletes nothing that is there today: no migration, script or start-up step does, and the first run of a
+  job with a new or shorter period finds nothing to delete. Count it and put the number into `summary`.
+- Later it deletes only what belongs to the person who asked for it or whose period is over: nothing of others, nothing
+  that is shared, nothing that is still needed.
+- A test shows both: the right data is gone, and somebody else's is still there.
+In doubt, or when one of them is not true, leave the key out and say in `summary` in plain German which one and why: then
+the user decides."""
+
+
+_CONFIRMED = ("wording", "wording_ok", "favour", "erase_seen", "erase_ok")
 
 
 def _to_judge(plan: dict) -> dict[str, str]:
@@ -1308,9 +1338,9 @@ def _advice(task: dict, plan: dict, tail: list[dict], done: Iterable[dict]) -> O
     """The advisor's stage to put before ``tail``, None when none is needed:
     no such role, nothing it has not spoken about, first in the tail anyway,
     or nothing left but the release (the user's click, right after the review).
-    What it called a mere rewording it sees again once the change is another."""
+    What it let through it sees again once the change is another."""
     from . import click_rules  # late: reads the project's config
-    again = bool(plan.get("wording_ok") and plan.get("wording")) and not red_lines.wording_only(plan)
+    again = bool(plan.get("wording_ok") and plan.get("wording")) and not red_lines.text_confirmed(plan)
     legal = {"legal", *((plan.get("found") or {}).get("legal") or [])}
     new = {k: v for k, v in _to_judge(plan).items() if k not in (plan.get("advised") or []) or again and k in legal}
     if not new or (task.get("autopilot") or "off") == "off" or not tail or tail[0]["role"] in agent_roles.CONFIRM_ROLES:
@@ -1323,31 +1353,80 @@ def _advice(task: dict, plan: dict, tail: list[dict], done: Iterable[dict]) -> O
     changed = any(s["kind"] == agent_roles.KIND_IMPLEMENT for s in done)
     return {"role": role.id, "kind": role.kind, "model": None,
             "goal": ADVICE_GOAL.format(lines="; ".join(what)[:1200], change=", the change on the branch" if changed else "")
-            + (WORDING_GOAL if plan.get("wording") and set(new) & legal else "")}
+            + (_text_goal(plan["wording"]) if plan.get("wording") and set(new) & legal else "")}
+
+
+def _text_goal(wording: str) -> str:
+    from . import click_rules  # late: reads the project's config
+    if wording.startswith(click_rules.LESS):
+        return FAVOUR_GOAL.format(one="One case")
+    return WORDING_GOAL + FAVOUR_GOAL.format(one="One other case")
 
 
 def _ask_advisor(cx: sqlite3.Connection, task_id: int, now: str) -> None:
     """After a passed stage: the advisor comes next if the change contains
     something new that the user has to decide about."""
     task, stages = _task_row(cx, task_id), _stage_rows(cx, task_id)
-    raw = json.loads(task["plan_json"] or "{}")
     tail = [s for s in stages if s["status"] == "pending"]
-    extra = _advice(task, raw, tail, [s for s in stages if s["status"] != "pending"])
+    extra = _advice(task, json.loads(task["plan_json"] or "{}"), tail, [s for s in stages if s["status"] != "pending"])
     if extra:
-        for s in reversed(tail):
-            cx.execute("UPDATE task_stages SET seq=seq+1 WHERE id=?", (s["id"],))
-        _insert_stages(cx, task_id, [extra], tail[0]["seq"], now)
-        raw["max_stages"] = task["plan"]["max_stages"] + 1       # not one of the planner's
-        _set_task(cx, task_id, now, plan_json=json.dumps(raw))
+        _put_in_front(cx, task, tail, extra, now)
 
 
-def _note_advised(cx: sqlite3.Connection, task_id: int, now: str, wording_only: bool = False) -> None:
+def _put_in_front(cx: sqlite3.Connection, task: dict, tail: list[dict], extra: dict, now: str) -> None:
+    for s in reversed(tail):
+        cx.execute("UPDATE task_stages SET seq=seq+1 WHERE id=?", (s["id"],))
+    _insert_stages(cx, task["id"], [extra], tail[0]["seq"], now)
+    raw = {**json.loads(task["plan_json"] or "{}"), "max_stages": task["plan"]["max_stages"] + 1}       # not one of the planner's
+    _set_task(cx, task["id"], now, plan_json=json.dumps(raw))
+
+
+def _note_advised(cx: sqlite3.Connection, task_id: int, now: str, wording_only: bool = False, favour: bool = False) -> None:
     """The advisor has spoken about all that is known by now, or the user
     skipped it: not asked about the same again."""
+    from . import click_rules  # late: reads the project's config
     raw = json.loads(_task_row(cx, task_id)["plan_json"] or "{}")
     raw["advised"] = sorted({*(raw.get("advised") or []), *_to_judge(raw)})
-    raw["wording_ok"] = raw.get("wording") or "" if wording_only else ""
+    now_is = raw.get("wording") or ""
+    wording_only = wording_only and not now_is.startswith(click_rules.LESS)
+    raw["wording_ok"], raw["favour"] = now_is if wording_only or favour else "", favour and not wording_only
     _set_task(cx, task_id, now, plan_json=json.dumps(raw))
+
+
+def is_checker(stage: dict) -> bool:
+    from . import click_rules  # late: reads the project's config
+    return stage.get("kind") == agent_roles.KIND_ADVISE and stage["role"] == click_rules.checker()
+
+
+def _asked_to_check(stage: dict) -> bool:
+    return DELETES_GOAL in (stage["goal"] or "") and is_checker(stage)
+
+
+def _checkup(cx: sqlite3.Connection, task_id: int, now: str, change: str) -> None:
+    """After a passed stage of a task that changes what the app deletes
+    (red line "erase"): the checker comes next once all the building is done,
+    unless it has seen this very change or the planner has planned it anyway;
+    that one is told what it may confirm."""
+    from . import click_rules  # late: reads the project's config
+    task = _task_row(cx, task_id)
+    plan, tail = task["plan"], [s for s in _stage_rows(cx, task_id) if s["status"] == "pending"]
+    if (not red_lines.erases(plan) or (task.get("autopilot") or "off") == "off" or not tail
+            or change in ("", click_rules.PLANNED, plan["erase_seen"]) or tail[0]["role"] in agent_roles.CONFIRM_ROLES):
+        return
+    if planned := next((s for s in tail if is_checker(s)), None):
+        if DELETES_GOAL not in (planned["goal"] or ""):
+            cx.execute("UPDATE task_stages SET goal=? WHERE id=?", ((planned["goal"] or "") + DELETES_GOAL, planned["id"]))
+        return
+    role = agent_roles.get_role(click_rules.checker())
+    if (role is None or not role.is_stage or role.kind != agent_roles.KIND_ADVISE
+            or any(s["kind"] == agent_roles.KIND_IMPLEMENT and s["role"] not in agent_roles.CONFIRM_ROLES for s in tail)):
+        return
+    _put_in_front(cx, task, tail, {"role": role.id, "kind": role.kind, "model": None, "goal": CHECK_GOAL + DELETES_GOAL}, now)
+
+
+def _note_checked(cx: sqlite3.Connection, task_id: int, now: str, change: str, right: bool = False) -> None:
+    raw = json.loads(_task_row(cx, task_id)["plan_json"] or "{}")
+    _set_task(cx, task_id, now, plan_json=json.dumps({**raw, "erase_seen": change, "erase_ok": change if right else ""}))
 
 
 def _finish_rule(stages: list[dict]) -> tuple[bool, str]:
@@ -1643,7 +1722,7 @@ def update_plan(
             "max_stages": stage_cap,
             "rationale": plan["rationale"],
             "new_repo": plan.get("new_repo"),
-            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised", "wording", "wording_ok")},
+            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised", *_CONFIRMED)},
         })
         _set_task(cx, task_id, now, plan_json=plan_json, budget_usd=budget_usd)
     return get_task(task_id)
@@ -1817,7 +1896,8 @@ def keep_waiting(task_id: int, seq: int, expect_attempt: Optional[int] = None) -
 def skip_stage(task_id: int, seq: int) -> Optional[dict]:
     """Skip a pending / awaiting / failed stage. Gate roles (auditor,
     reviewer) cannot be skipped — that is the whole point of them."""
-    now = _now()
+    from . import click_rules  # late: reads the project's config
+    now, change = _now(), click_rules.change_in_task(task_id)
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] not in PLAN_EDITABLE_STATUS:
@@ -1834,6 +1914,8 @@ def skip_stage(task_id: int, seq: int) -> Optional[dict]:
         )
         if is_advisor(stage):
             _note_advised(cx, task_id, now)
+        if _asked_to_check(stage):
+            _note_checked(cx, task_id, now, change)
         if stage.get("wait_until"):
             _set_task(cx, task_id, now, paused_reason=None)
         if task["status"] in ("awaiting_input", "failed"):
@@ -2125,7 +2207,7 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             # "Not said" was let through for that one plan only.
             "touches_ok": [t for t in plan["touches_ok"] if t != red_lines.UNKNOWN],
             "found": plan["found"] if found is None else found, "advised": plan["advised"],
-            "wording": wording, "wording_ok": plan["wording_ok"],
+            **{k: plan[k] for k in _CONFIRMED}, "wording": wording,
         })
         limits = _plan_from_json(plan_json)
         repos = _reconcile_repos(task, parsed)
@@ -2567,7 +2649,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
     running, or attempt mismatch after a stop/retry)."""
     from . import click_rules  # late: reads the project's config
     now = _now()
-    found, wording = click_rules.in_task(task_id), click_rules.wording_in_task(task_id)
+    found, wording, change = click_rules.in_task(task_id), click_rules.wording_in_task(task_id), click_rules.change_in_task(task_id)
     with _tx() as cx:
         task = _task_row(cx, task_id)
         if not task or task["status"] != "running":
@@ -2704,8 +2786,11 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
             return _task_row(cx, task_id)
         _set_task(cx, task_id, now, status="plan_ready", last_busy_kind=None)
         if is_advisor(stage):
-            _note_advised(cx, task_id, now, res.wording_only)
+            _note_advised(cx, task_id, now, res.wording_only, res.in_users_favour)
+        if _asked_to_check(stage):
+            _note_checked(cx, task_id, now, change, res.deletes_right)
         _ask_advisor(cx, task_id, now)
+        _checkup(cx, task_id, now, change)
         nxt = next(s for s in _stage_rows(cx, task_id) if s["status"] == "pending")
         _autopilot_next(cx, _task_row(cx, task_id), nxt, now)
         return _task_row(cx, task_id)

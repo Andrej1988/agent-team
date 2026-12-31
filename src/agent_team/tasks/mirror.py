@@ -22,7 +22,7 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -279,7 +279,9 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
                         f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
                         "text": ("Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft. Kommt etwas "
                          "dazwischen, steht der Task wieder in deiner Inbox.\n\n" if itself else "")
-                        + "".join(f"{x}\n\n" for x in (red_lines.contains(task), _opinion(stages)) if x)
+                        + "".join(f"{x}\n\n" for x in (
+                            red_lines.contains(task), _opinion(stages),
+                            red_lines.erases(task.get("plan") or {}) and _opinion(stages, tasks_db.is_checker)) if x)
                         + (_short(nxt.get("goal"), 900) or label)
                         + ("\n\nVorher spielt der Worker Branch task/%d in den Live-Ordner ein; deployt wird aus "
                            "diesem Stand (ohne Push)." % tid if worktree_state(tid) is not None
@@ -305,9 +307,9 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
     return out
 
 
-def _opinion(stages: list[dict]) -> str:
-    """What the advisor last said about this change ("" = not asked)."""
-    s = next((s for s in reversed(stages) if s["status"] == "done" and tasks_db.is_advisor(s)
+def _opinion(stages: list[dict], of: Callable[[dict], bool] = tasks_db.is_advisor) -> str:
+    """What the advisor (or who ``of`` tells) last said about this change ("" = not asked)."""
+    s = next((s for s in reversed(stages) if s["status"] == "done" and of(s)
               and (s.get("summary") or "").strip()), None)
     return f"{_role_label(s['role'])}: {_clip(s['summary'], 1200)}" if s else ""
 

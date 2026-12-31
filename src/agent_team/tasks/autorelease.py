@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Optional
+from typing import Iterable, Optional
 
 from .. import projects, triggers
 from . import agent_roles, autoclose, click_rules, mirror, red_lines, sql_reads, stage_result
@@ -51,10 +51,11 @@ LOCKED = (
                                r"permissions?|security|konto|konten|accounts?)([/_.-]|$)"),
 )
 # Changed lines outside tests and docs.
+ERASES = "Löschen von Daten"
 LOCKED_LINES = (
     ("Datenbank-Schema", r"\b(ALTER|CREATE|DROP|RENAME)\s+(TABLE|UNIQUE\s+INDEX|INDEX|VIEW|MATERIALIZED|SCHEMA|TYPE|TRIGGER|FUNCTION)\b"
                          r"|SCHEMA_VERSION|\buser_version\b"),
-    ("Löschen von Daten", r"\bDELETE\s+FROM\b|\bTRUNCATE\b|\brmtree\b"),
+    (ERASES, r"\bDELETE\s+FROM\b|\bTRUNCATE\b|\brmtree\b"),
 )
 
 # A skill is a guide that agents read. What it may do by itself is a setting.
@@ -134,29 +135,31 @@ def _only_guides(task_id: int) -> set[str]:
     return {r for r, found in paths.items() if all(_SKILL.search(p) for p in found)}
 
 
-def _wording_only(task: dict) -> bool:
-    """The adviser confirmed exactly what is on the branch now."""
-    ok = (task.get("plan") or {}).get("wording_ok") or ""
-    return ok not in ("", click_rules.PLANNED) and ok == click_rules.wording_in_task(task["id"])
+def _confirmed(task: dict) -> set[str]:
+    """The red lines for which somebody looked at exactly what is on the branch
+    now: the adviser at its legal texts, the checker at what it deletes."""
+    plan = task.get("plan") or {}
+    now = {"legal": (plan.get("wording_ok"), click_rules.wording_in_task), "erase": (plan.get("erase_ok"), click_rules.change_in_task)}
+    return {line for line, (ok, of_task) in now.items() if ok and ok != click_rules.PLANNED and ok == of_task(task["id"])}
 
 
-def _click_refusals(task_id: int, state: dict, repos: set[str], reworded: bool) -> list[str]:
+def _click_refusals(task_id: int, state: dict, repos: set[str], confirmed: set[str]) -> list[str]:
     """What only the user lets through by the project's own rules, and new
-    internet addresses (click_rules.py). ``reworded``: _wording_only, there is
-    no other legal rule in the change then."""
+    internet addresses (click_rules.py). ``confirmed``: _confirmed; there is
+    no other legal rule in the change when "legal" is in it."""
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
         hits = click_rules.found(diff, {"repos": {n: state["repos"][n] for n in repos}})
     except (OSError, ValueError, TypeError) as e:
         log.warning("release of #%s: click rules not checked: %s", task_id, e)
         return ["nicht geprüft, ob neue Internet-Adressen oder etwas Rechtliches in der Änderung steckt"]
-    return [f"enthält: {h}" for h in hits if not (reworded and h.line == "legal")]
+    return [f"enthält: {h}" for h in hits if h.line not in confirmed]
 
 
-def _diff_refusals(task_id: int, repos: set[str], reworded: bool) -> list[str]:
+def _diff_refusals(task_id: int, repos: set[str], confirmed: set[str]) -> list[str]:
     try:
         diff = (projects.current().control_dir / "worktrees" / f"{int(task_id)}.diff").read_text(encoding="utf-8")
-        texts = click_rules.legal_texts(diff) if reworded else set()
+        texts = click_rules.legal_texts(diff) if "legal" in confirmed else set()
     except (OSError, ValueError):
         return ["Änderungen nicht lesbar"]
     if click_rules.CUT in diff[-100:]:
@@ -196,7 +199,7 @@ def _diff_refusals(task_id: int, repos: set[str], reworded: bool) -> list[str]:
             if name in sql:
                 sql[name].append(line[1:])
             for what, rx in LOCKED_LINES:
-                if re.search(rx, line, re.I):
+                if re.search(rx, line, re.I) and not (what == ERASES and "erase" in confirmed and not re.search(r"\bTRUNCATE\b", line, re.I)):
                     hits.setdefault(what, name)
     for path, lines in sql.items():
         text, own = "\n".join(lines), re.search(rf"(^|/)task-?{int(task_id)}/[^/]+$", path, re.I)
@@ -207,7 +210,7 @@ def _diff_refusals(task_id: int, repos: set[str], reworded: bool) -> list[str]:
     return [f"ändert {what} ({path})" for what, path in hits.items()]
 
 
-def _branch_refusals(task_id: int, again: bool = False, reworded: bool = False) -> list[str]:
+def _branch_refusals(task_id: int, again: bool = False, confirmed: Iterable[str] = ()) -> list[str]:
     """``again``: the change may be merged already, by the release that failed."""
     st = mirror.worktree_state(task_id) or {}
     repos = st.get("repos")
@@ -233,7 +236,7 @@ def _branch_refusals(task_id: int, again: bool = False, reworded: bool = False) 
         out.append(f"Repo nur mit deinem Klick: {', '.join(hit)}")
     if unknown:
         out.append("autopilot.click_repos nennt unbekannte Repos")
-    return out + _diff_refusals(task_id, changed, reworded) + _click_refusals(task_id, st, changed, reworded)
+    return out + _diff_refusals(task_id, changed, {*confirmed}) + _click_refusals(task_id, st, changed, {*confirmed})
 
 
 def _chat_refusals(task_id: int, since: Optional[float], now: float) -> list[str]:
@@ -287,14 +290,14 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     if not isinstance(touches, list) or any(t not in red_lines.TOUCHES for t in touches):
         out.append("der Plan sagt nicht klar, was er berührt")
         touches = []
-    reworded = _wording_only(task)
-    if hit := ((set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"])) - ({"legal"} if reworded else set()):
+    confirmed = _confirmed(task)
+    if hit := ((set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"])) - confirmed:
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
-    if not reworded and (adviser := click_rules.advisor()) and any(s["role"] == adviser for s in ran):
+    if "legal" not in confirmed and (adviser := click_rules.advisor()) and any(s["role"] == adviser for s in ran):
         out.append(f"{mirror._role_label(adviser)} war beteiligt")
     if task.get("paused_reason") or task.get("user_paused_at"):
         out.append("pausiert")
-    out += _branch_refusals(task["id"], again, reworded)
+    out += _branch_refusals(task["id"], again, confirmed)
     out += _chat_refusals(task["id"], max((autoclose._when(s.get("finished_at")) or 0 for s in ran), default=None), now)
     return out
 
@@ -390,13 +393,17 @@ def tick(now: Optional[float] = None) -> Optional[int]:
         if not task or changed is None or now - changed < QUIET_S or refusals(task, stages, now):
             continue
         seq = _waiting(task, stages)["seq"]
-        said = mirror._opinion(stages) if _wording_only(task) else ""
+        confirmed = _confirmed(task)
+        said = [f"Rechtstexte sind geändert, aber nur {'zugunsten der Nutzer' if task['plan']['favour'] else 'im Wortlaut'}. "
+                f"{mirror._opinion(stages)}"] if "legal" in confirmed else []
+        if "erase" in confirmed and red_lines.erases(task["plan"]):
+            said.append(f"Es ändert sich, was die App künftig löscht. {mirror._opinion(stages, tasks_db.is_checker)}")
         # The record first: nothing goes live that the lead chat does not show.
         if not mirror._post(lead.id, "alert", {
                 "title": f"Rollt selbst aus: #{tid} {task['title']}"[:200], "source": "autopilot", "level": "info",
                 "text": "Alle Stufen sind bestanden, die Tests sind grün, keine rote Linie ist berührt. Danach wird geprüft, "
                         "ob alle Dienste laufen. Wenn nicht, kommt der alte Stand zurück, und du bekommst eine Meldung."
-                        + (f"\n\nRechtstexte sind geändert, aber nur im Wortlaut. {said}" if said else ""),
+                        + "".join(f"\n\n{x}" for x in said),
                 "buttons": _goto(tid)}):
             return None
         autoclose.record("releasing", task=tid, title=task["title"], seq=seq)

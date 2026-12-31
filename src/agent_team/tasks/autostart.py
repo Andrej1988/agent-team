@@ -141,7 +141,8 @@ def refusals(task: dict, note: str, level: Any, touches: Any, same_topic: Any, q
     if not isinstance(touches, list) or any(t not in red_lines.TOUCHES for t in touches):
         out.append("unklar, was der Task berührt")
         touches = []
-    hit = (set(touches) - set(projects.current().autopilot_allow)) | red_lines.words(task["title"], note)
+    # "erase" is looked at before it goes live (db._checkup), building it harms nobody.
+    hit = (set(touches) - {"erase", *projects.current().autopilot_allow}) | red_lines.words(task["title"], note)
     if hit:
         out.append("betrifft: " + ", ".join(sorted(red_lines.TOUCHES[t] for t in hit)))
     active = [t for t in tasks_db.list_tasks() if t["id"] != tid and (

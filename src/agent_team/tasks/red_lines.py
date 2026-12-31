@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-TOUCHES = {"money": "echtes Geld", "costs": "Kosten oder Abo", "security": "Sicherheit", "delete": "Löschen ohne Rückweg",
+TOUCHES = {"money": "echtes Geld", "costs": "Kosten oder Abo", "security": "Sicherheit", "delete": "Löschen ohne Rückweg", "erase": "was die App löscht",
            "live_data": "Live-Daten", "legal": "Rechtliches", "source": "neue Datenquelle oder anderer Abruf",
            "privacy": "Nutzerdaten", "publish": "Veröffentlichen"}
 # A project may only release this one; the others hold everywhere.
@@ -23,6 +23,9 @@ ALLOWABLE = ("live_data",)
 # In a plan these stop a self-started task before its next stage. The rest
 # only takes effect at the release, and that is the user's click anyway.
 HOLD = ("money", "costs", "security", "delete", "legal", "source", "privacy")
+# "erase", code that later deletes at a user's wish or when a period is over,
+# stops nobody at work. It goes live without the user once the project's
+# ``checker`` has confirmed that it hits only the right data (db._checkup).
 # For these the user first gets the opinion of the project's advisor
 # (``advisor`` in click-rules.yaml), then decides.
 ADVICE = ("legal", "source", "privacy")
@@ -74,10 +77,15 @@ def from_plan(value: Any) -> list[str]:
     return sorted({v if v in TOUCHES else UNKNOWN for v in got})
 
 
-def wording_only(plan: dict) -> bool:
-    """The adviser confirmed that legal texts change in their wording alone, and
-    the change is still the one it saw (click_rules.wording)."""
+def text_confirmed(plan: dict) -> bool:
+    """The adviser confirmed that legal texts change in their wording alone or
+    only in the users' favour, and the change is still the one it saw
+    (click_rules.wording)."""
     return bool(plan.get("wording")) and plan["wording"] == plan.get("wording_ok")
+
+
+def erases(plan: dict) -> bool:
+    return "erase" in (plan.get("touches") or []) or "erase" in (plan.get("found") or {})
 
 
 def open_in(task: dict) -> list[str]:
@@ -90,7 +98,7 @@ def open_in(task: dict) -> list[str]:
         return []
     seen = plan.get("touches_ok") or []
     lines = [*(touches or []), *(t for t in plan.get("found") or {} if t not in (touches or []))]
-    if wording_only(plan):
+    if text_confirmed(plan):
         lines = [t for t in lines if t != "legal"]
     return [t for t in lines if (t in HOLD or t == UNKNOWN) and t not in seen]
 

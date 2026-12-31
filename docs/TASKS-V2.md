@@ -350,7 +350,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
 - **Rote Linien** (`tasks/red_lines.py`): Nie von selbst geht, was nicht
   zurückzuholen ist oder wirklich schadet: echtes Geld, Kosten und Abos,
   Sicherheit (Login, Zugriff, Firewall, Zugangsdaten, Erreichbarkeit), Löschen
-  ohne Rückweg, dazu alles, was dem Betreiber rechtlich schaden kann: Rechtliches
+  ohne Rückweg (was beim Ausrollen schon da ist), dazu alles, was dem Betreiber rechtlich schaden kann: Rechtliches
   (Rechtstexte, Hinweise, Werbung, Gesundheits- oder Preisaussagen, fremde Logos und
   Bilder), neue Datenquellen oder häufigere Abrufe, Nutzerdaten. Auch Veröffentlichen
   geht nicht von selbst live. Viermal geprüft:
@@ -386,9 +386,18 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   bestätigt: Rechte, Pflichten und der Umgang mit Daten bleiben gleich, der Text ist nur
   anders gesagt oder an das angepasst, was die App vorher schon tat. Die Bestätigung gilt
   für genau die geprüfte Änderung (Prüfsumme ohne Tests); ändert sich danach etwas, wird
-  er neu gefragt. Code setzt die Grenze: Sind in einem solchen Text Zahlen, Adressen oder
-  Links anders oder trifft noch eine andere Rechtsregel zu, zählt seine Bestätigung nicht.
-  Alle anderen Linien (Löschen, Nutzerdaten, Datenquellen …) fragen weiter.
+  er neu gefragt. **Nur zugunsten der Nutzer:** Ebenso mit `"in_users_favour": true`, wenn
+  die App weniger speichert, früher oder vollständiger löscht und der Text das richtig
+  nennt. Code setzt die Grenze: Sind in einem solchen Text Beträge, Adressen oder Links
+  anders, ist eine Frist länger oder fehlt sie, oder trifft noch eine andere Rechtsregel
+  zu, zählt keine der beiden Bestätigungen; kürzere und neu genannte Fristen gehen nur mit
+  der zweiten. Alle anderen Linien (Löschen, Nutzerdaten, Datenquellen …) fragen weiter.
+  **Was die App künftig löscht** (Linie `erase`): Code, der erst später löscht (ein Nutzer
+  löscht sein Konto, eine Frist läuft ab), hält niemanden beim Bauen auf. Nennt
+  `click-rules.yaml` einen `checker` (z. B. die Security-Rolle), kommt er dran, wenn alles
+  gebaut ist, und bestätigt mit `"deletes_right": true`: Das Ausrollen löscht nichts
+  Vorhandenes, später trifft es nur die richtigen Daten, und ein Test zeigt beides. Ohne
+  Bestätigung für genau diese Änderung oder ohne `checker` gibt der User den Rollout frei.
   Pro Projekt in `projects.yaml`: `autopilot: {allow: [live_data],
   click_repos: [...]}`. `allow` lässt Korrekturen falscher Live-Daten zu (mehr
   geht dort nicht), `click_repos` behandelt Repos wie Live-Repos. **Grenze:** 4 ist

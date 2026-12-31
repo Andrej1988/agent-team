@@ -479,8 +479,10 @@ rolled out:
   - "security": access to our own apps, accounts and servers: login, sessions, access rules,
     rate limits, firewall, ports, networks, tunnels, secrets, anything newly reachable from
     outside, also when it closes a gap (not how a scraper talks to someone else's site)
-  - "delete": something that cannot be restored: user data, backups, volumes, history (not
-    wrong rows that a job writes again or that are saved first)
+  - "delete": something that is there today and cannot be restored: user data, backups,
+    volumes, history (not wrong rows that a job writes again or that are saved first)
+  - "erase": the code by which the app later deletes users' data for good: a deleted account
+    or receipt, a period that is over, a clean-up job. With what is there today: also "delete"
   - "live_data": existing live data corrected by hand, script or migration
   - "legal": what can bring the owner into legal trouble: a text with legal meaning
     (privacy policy, imprint, terms, notices, consent), advertising or income, a claim
@@ -491,7 +493,7 @@ rolled out:
   - "privacy": new personal data, a new use of it, keeping it longer, a new recipient, new
     storage on the visitor's device
   - "publish": something leaves this server for others (not the release's own git push)
-  For all of them except "live_data": in doubt name it, these are the user's.
+  For all of them except "live_data" and "erase": in doubt name it, these are the user's.
   A price or product that is wrong in the app, or read wrongly, is none of them. Wrong or missing data
   that users see now is clearly needed work: put it first."""
 

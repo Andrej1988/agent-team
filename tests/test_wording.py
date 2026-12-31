@@ -1,5 +1,6 @@
-"""Legal texts that change in their wording alone need no click: the adviser
-confirms exactly this change, and code sets the limits of what it may confirm."""
+"""Legal texts that change in their wording alone, or only in the users' favour,
+need no click: the adviser confirms exactly this change, and code sets the
+limits of what it may confirm."""
 
 from __future__ import annotations
 
@@ -44,20 +45,30 @@ def built(tid, text):
     state(tid, repos={REPO: {"ahead": 1, "new_hosts": []}})
 
 
+LESS = patch("web/privacy.html", "-We keep your list for 30 days.", "+We keep your list for 7 days.")
+
+
 @pytest.mark.parametrize("change,may", [
-    (TEXT, True), (TEXT + CODE, True),
+    (TEXT, True), (TEXT + CODE, True), (LESS, "less"), (LESS + TEXT, "less"),
     (patch("web/list.html", "-no guarantee for prices", "+no guarantee for any price"), True),
     (patch("web/list.js", "-  hint = 'no guarantee'", "+  hint = 'no guarantee for prices'", "+  size = 14"), True),   # the notice, not the code around it
     (patch("web/privacy.html", '-<h2 class="mt-2">Data</h2>', '+<h3 class="mt-4">Data</h3>'), True),
     (patch("web/privacy.html", "-kept for 30 days", "+kept for 90 days"), False),
-    (patch("web/privacy.html", "+After 7 days it goes to the archive"), False),
+    (patch("web/privacy.html", "+After 7 days it is deleted"), "less"),
+    (patch("web/privacy.html", "-gelöscht nach 2&nbsp;Wochen, Fotos nach 3 Tagen", "+gelöscht nach 10 Tagen, Fotos nach 3 Tagen"), "less"),
+    (patch("web/privacy.html", "-nach 10 Tagen", "+nach 2 Wochen"), False),
+    (patch("web/privacy.html", "-lists for 90 days, photos for 7 days", "+lists for 30 days, photos for 14 days"), False),
+    (patch("web/privacy.html", "-kept for 30 days", "+kept as long as we need it"), False),
+    (patch("web/privacy.html", "-up to 30 lists for 30 days", "+up to 40 lists for 7 days"), False),
+    (patch("web/privacy.html", "-deleted (Art. 6)", "+deleted (Art. 17 Abs. 1, § 5)"), True),
     (patch("web/privacy.html", "-kept until 31.12.2027", "+kept until 31.12.2028"), False),
     (patch("web/imprint.html", "-<a href='mailto:a@shop.test'>", "+<a href='mailto:b@shop.test'>"), False),
     (patch("web/privacy.html", '-see <a href="https://a.test/x">', '+see <a href="https://b.test/x">'), False),
     (TEXT + patch("web/list.html", "+sponsored"), False),
     (CODE, False)])
 def test_what_the_adviser_may_confirm(on, texts, change, may):  # noqa: F811
-    assert bool(click_rules.wording(change)) is may
+    name = click_rules.wording(change)
+    assert ("less" if name.startswith(click_rules.LESS) else bool(name)) == may
 
 
 def test_the_name_of_a_change(on, texts):  # noqa: F811
@@ -92,8 +103,22 @@ def test_without_a_clear_word_the_user_decides(team, texts, said):  # noqa: F811
     built(tid, TEXT)
     done(tid, 1)
     t = done(tid, 2, **said)
-    assert t["status"] == "plan_ready" and t["red_lines_open"] == ["legal"] and not red_lines.wording_only(t["plan"])
+    assert t["status"] == "plan_ready" and t["red_lines_open"] == ["legal"] and not red_lines.text_confirmed(t["plan"])
     assert "wording alone" not in pipeline.red_lines_section(t, release=True)
+
+
+@pytest.mark.parametrize("text,said,ok", [
+    (LESS, "in_users_favour", True), (TEXT, "in_users_favour", True), (LESS, "wording_only", False)])
+def test_a_change_in_the_users_favour(team, texts, text, said, ok):  # noqa: F811
+    tid = started()
+    plan(tid, [], stages=WORK)
+    built(tid, text)
+    done(tid, 1)
+    goal = db.list_stages(tid)[1]["goal"]
+    assert "in_users_favour" in goal and ("wording_only" in goal) is (text == TEXT)
+    t = done(tid, 2, **{said: True})
+    assert t["red_lines_open"] == ([] if ok else ["legal"])
+    assert ("only in the users' favour" in pipeline.red_lines_section(t, release=True)) is ok
 
 
 def test_its_word_does_not_count_beyond_the_limits(team, texts):  # noqa: F811
@@ -102,7 +127,7 @@ def test_its_word_does_not_count_beyond_the_limits(team, texts):  # noqa: F811
     built(tid, patch("web/privacy.html", "-kept for 30 days", "+kept for 90 days"))
     done(tid, 1)
     assert "wording_only" not in db.list_stages(tid)[1]["goal"]
-    t = done(tid, 2, wording_only=True)
+    t = done(tid, 2, wording_only=True, in_users_favour=True)
     assert t["status"] == "plan_ready" and t["red_lines_open"] == ["legal"]
 
 
@@ -175,6 +200,13 @@ def test_goes_live_by_itself_and_says_so(on, texts, monkeypatch):  # noqa: F811
     tid = confirmed()
     assert why(tid) == "" and autorelease.tick() == tid
     assert "nur im Wortlaut. Jurist: gleicher Inhalt." in on.posts[0]["text"]
+
+
+def test_says_that_it_helps_the_users(on, texts, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mirror, "_opinion", lambda stages: "Jurist: kürzer gespeichert.")
+    tid = confirmed(LESS)
+    sql("UPDATE tasks SET plan_json=json_set(plan_json,'$.favour',json('true')) WHERE id=?", tid)
+    assert autorelease.tick() == tid and "nur zugunsten der Nutzer. Jurist: kürzer gespeichert." in on.posts[0]["text"]
 
 
 def test_nothing_is_said_where_no_text_changed(on, texts):  # noqa: F811

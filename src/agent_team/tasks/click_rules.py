@@ -8,6 +8,7 @@ to projects.yaml, where agents cannot write, read anew each time:
 
     myproject:
       advisor: legal        # role that gives its opinion before the user decides
+      checker: security     # role that may confirm what the app deletes (line "erase")
       rules:
         - {line: legal, what: Impressum, files: 'templates/imprint\\.html$'}
         - {line: source, what: neues Quellen-Modul, new_files: 'providers/[^/]+\\.py$'}
@@ -20,7 +21,8 @@ Of the patterns ``added``, ``removed`` (fewer such lines than before),
 limit that is gone counts too, and one that is new for ``larger``) one is
 enough; without any, the change of the file is. ``wording: true`` (only with
 ``legal``) marks a text that may change without the user as long as the
-adviser confirms that it is the wording alone (``wording``).
+adviser confirms that it is the wording alone, or a change that only helps the
+users (``wording``).
 
 A project whose autopilot rolls out by itself needs its entry, if only
 ``{rules: []}``: a lost file or a typo must not pass for "nothing to ask".
@@ -34,7 +36,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Iterable, NamedTuple, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 import yaml
 
@@ -46,9 +48,14 @@ log = logging.getLogger("agent_team.click_rules")
 CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 UNREADABLE = "die Klick-Regeln des Projekts sind nicht lesbar"
 _PATTERNS = ("files", "new_files", "added", "removed", "changed", "smaller", "larger")
-PLANNED = "plan"    # ``wording`` of a task that has changed nothing yet
+PLANNED = "plan"    # ``wording`` and ``change`` of a task that has changed nothing yet
+LESS = "less:"      # before ``wording``: also says something else, which can only help the users
 # What a legal text states as fact: numbers, addresses, links. Not the date it was revised, nor a task's number.
 _FACT = re.compile(r"[^\s<>\"'()|*]*(?:\d|@|://)[^\s<>\"'()|*]*")
+_NORM = re.compile(r"(\b(Art(ikel|icle)?|Abs(atz)?|Satz|lit|Nr|Ziff(er)?|ErwG|Recital)\b\.?|§+)\s*\d+[a-z]?\b", re.I)
+# How long something is kept. Shorter is better for the users, so an adviser can say so.
+_HOURS = {"stunde": 1, "hour": 1, "tag": 24, "day": 24, "woche": 168, "week": 168, "monat": 730, "month": 730, "jahr": 8760, "year": 8760}
+_TERM = re.compile(rf"\b(\d+)(?:&nbsp;|[\s-])*({'|'.join(_HOURS)})(?:e?[ns]?)\b", re.I)
 _LAYOUT = re.compile(r"""\b(class|id|style)=("[^"]*"|'[^']*')|</?h\d\b""", re.I)
 _REVISED = re.compile(r"\b(Stand|Fassung|as of|last updated)\b\W{0,12}(vom )?(\d{1,2}\.\s?(\w+|\d{1,2}\.)\s?\d{4}|\w+ \d{1,2}, \d{4}|\d{4}-\d\d-\d\d)|#\d+", re.I)
 
@@ -94,14 +101,15 @@ class Rule:
 class Rules:
     rules: tuple[Rule, ...] = ()
     advisor: str = ""
+    checker: str = ""
 
 
 def parse(cfg: object) -> Rules:
     """One project's block; raises ValueError."""
     if cfg is None:
         return Rules()
-    if not isinstance(cfg, dict) or set(cfg) - {"advisor", "rules"} or not isinstance(cfg.get("rules") or [], list):
-        raise ValueError("click rules know only advisor and a list of rules")
+    if not isinstance(cfg, dict) or set(cfg) - {"advisor", "checker", "rules"} or not isinstance(cfg.get("rules") or [], list):
+        raise ValueError("click rules know only advisor, checker and a list of rules")
     out = []
     for r in cfg.get("rules") or []:
         texts = {k: v for k, v in r.items() if k != "wording"} if isinstance(r, dict) else {}
@@ -115,7 +123,7 @@ def parse(cfg: object) -> Rules:
             out.append(Rule(r["line"], r["what"], wording=bool(r.get("wording")), **{k: re.compile(r[k], re.I) for k in _PATTERNS if k in r}))
         except re.error as e:
             raise ValueError(f"click rule {r['what']!r}: {e}") from None
-    return Rules(tuple(out), str(cfg.get("advisor") or ""))
+    return Rules(tuple(out), str(cfg.get("advisor") or ""), str(cfg.get("checker") or ""))
 
 
 def load() -> Rules:
@@ -139,6 +147,14 @@ def advisor() -> str:
     """The role whose opinion the user gets before deciding, "" = none."""
     try:
         return load().advisor
+    except ValueError:
+        return ""
+
+
+def checker() -> str:
+    """The role that may confirm a change to what the app deletes, "" = none."""
+    try:
+        return load().checker
     except ValueError:
         return ""
 
@@ -245,15 +261,32 @@ def found(diff: str, state: dict) -> list[Hit]:
     return out
 
 
-def _facts(lines: list[str], rule: Rule) -> Counter:
-    """What ``lines`` state; of a rule that names lines, only in those."""
+def _facts(lines: list[str], rule: Rule) -> tuple[Counter, Counter]:
+    """What ``lines`` state, and the periods among it (in hours); of a rule that
+    names lines, only in those."""
     rx = [r for r in (rule.added, rule.removed, rule.changed) if r]
-    return Counter(t for x in lines if not rx or any(r.search(x) for r in rx)
-                   for m in _FACT.findall(_REVISED.sub(" ", _LAYOUT.sub(" ", x))) if (t := m.strip(".,;:!?")))
+    rest, terms = Counter(), Counter()
+    for x in lines:
+        if rx and not any(r.search(x) for r in rx):
+            continue
+        for strip in (_LAYOUT, _REVISED, _NORM):
+            x = strip.sub(" ", x)
+        terms.update(int(n) * _HOURS[unit.lower()] for n, unit in _TERM.findall(x))
+        rest.update(t for m in _FACT.findall(_TERM.sub(" ", x)) if (t := m.strip(".,;:!?")))
+    return rest, terms
 
 
-def _same_facts(c: Change, rule: Rule) -> bool:
-    return _facts(c.removed, rule) == _facts(c.added, rule)
+def _says(c: Change, rule: Rule) -> Optional[str]:
+    """"" = the text states the same facts as before, LESS = periods in it are
+    new or shorter, None = something else is different: a longer period or one
+    that is no longer named, an amount, an address, a link."""
+    (old, before), (new, after) = _facts(c.removed, rule), _facts(c.added, rule)
+    if old != new:
+        return None
+    gone, come = (sorted((a - b).elements(), reverse=True) for a, b in ((before, after), (after, before)))
+    if len(come) < len(gone) or any(b > a for a, b in zip(gone, come)):
+        return None
+    return LESS if come else ""
 
 
 def legal_texts(diff: str) -> set[str]:
@@ -281,31 +314,47 @@ def _print(diff: str) -> str:
 
 
 def wording(diff: str) -> str:
-    """What the adviser confirms with ``wording_only``: this very change, or
-    PLANNED while there is none. "" = nobody can confirm it, the user decides:
-    no marked legal text in it, another legal rule hit as well, or a number, an
-    address or a link in a legal text is different (periods, amounts, who is
-    responsible). Raises ValueError when something is not readable."""
+    """What the adviser confirms with ``wording_only`` or ``in_users_favour``:
+    this very change, or PLANNED while there is none. With LESS before it only
+    the second is possible. "" = nobody can confirm it, the user decides: no
+    marked legal text in it, another legal rule hit as well, or a number, an
+    address or a link in a legal text is different (amounts, who is responsible,
+    a longer period). Raises ValueError when something is not readable."""
     changes, rules = read(diff), [r for r in load().rules if r.line == "legal"]
     if not changes:
         return PLANNED
     texts = [(c, r) for c in changes for r in rules if r.wording and in_changes([c], [r])]
-    if not texts or in_changes(changes, [r for r in rules if not r.wording]) or not all(_same_facts(c, r) for c, r in texts):
+    if not texts or in_changes(changes, [r for r in rules if not r.wording]):
         return ""
-    return _print(diff)
+    says = {_says(c, r) for c, r in texts}
+    return "" if None in says else max(says) + _print(diff)
+
+
+def change(diff: str) -> str:
+    """What the checker confirms with ``deletes_right``: this very change, or PLANNED."""
+    return _print(diff) if read(diff) else PLANNED
+
+
+def _of_task(task_id: int, name: Callable[[str], str]) -> str:
+    try:
+        base = projects.current().control_dir / "worktrees" / str(int(task_id))
+        diff = base.with_suffix(".diff").read_text(encoding="utf-8")
+        return "" if CUT in diff[-100:] else name(diff)
+    except FileNotFoundError:
+        return PLANNED
+    except (OSError, ValueError, LookupError, RuntimeError) as e:
+        log.warning("task #%s: %s not checked: %s", task_id, name.__name__, e)
+        return ""
 
 
 def wording_in_task(task_id: int) -> str:
     """``wording`` of the task's branch as it is now; "" also when it is not readable."""
-    try:
-        base = projects.current().control_dir / "worktrees" / str(int(task_id))
-        diff = base.with_suffix(".diff").read_text(encoding="utf-8")
-        return "" if CUT in diff[-100:] else wording(diff)
-    except FileNotFoundError:
-        return PLANNED
-    except (OSError, ValueError, LookupError, RuntimeError) as e:
-        log.warning("task #%s: wording not checked: %s", task_id, e)
-        return ""
+    return _of_task(task_id, wording)
+
+
+def change_in_task(task_id: int) -> str:
+    """``change`` of the task's branch as it is now; "" when it is not readable."""
+    return _of_task(task_id, change)
 
 
 def in_task(task_id: int) -> Optional[dict[str, list[str]]]:

@@ -92,8 +92,12 @@ class StageResult:
     # {"oos_sharpe": 1.3, "max_drawdown_pct": 18.0}. Non-numeric values dropped.
     metrics: dict = field(default_factory=dict)
     next_hint: str = ""
-    # The adviser: legal texts change in their wording alone (db._note_advised).
+    # The adviser: legal texts change in their wording alone, or only in the
+    # users' favour (db._note_advised).
     wording_only: bool = False
+    in_users_favour: bool = False
+    # The checker: what the change deletes is the right data alone (db._checkup).
+    deletes_right: bool = False
     # needs_input of a release stage: the services its first answer opens (service_lock.py).
     unlock: list[str] = field(default_factory=list)
     # wait: when the stage wants to go on (no offset = Europe/Berlin, see db).
@@ -369,7 +373,7 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         explained=explained,
         artifacts=_str_list(obj.get("artifacts")),
         next_hint=str(obj.get("next_hint") or "").strip(),
-        wording_only=obj.get("wording_only") is True,
+        **{k: obj.get(k) is True for k in ("wording_only", "in_users_favour", "deletes_right")},
         unlock=service_lock.names(obj.get("unlock")) if verdict == "needs_input" else [],
         parsed=True,
         metrics=_metrics(obj.get("metrics")),
