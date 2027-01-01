@@ -257,6 +257,90 @@ def test_unlabeled_objects_are_only_reported():
     assert len(notes) == 2 and "task-3-net" in notes[1]
 
 
+def docker(containers, images):
+    """``containers``: (name, image, labels), all ended; ``images``: id -> (tag, labels), without a tag as
+    Docker 29 has it: not listed, but there when asked for."""
+    def run(cmd):
+        out = ""
+        if cmd[1] == "images":
+            out = "\n".join(f"{i} {tag or '<none>:<none>'}" for i, (tag, _) in images.items() if tag is not None)
+        elif cmd[1] == "ps":
+            out = "\n".join(json.dumps({"ID": n, "Names": n, "State": "exited", "Image": i, "CreatedAt": "2020-01-01 00:00:00 +0000 UTC",
+                                        "Labels": ",".join(f"{k}={v}" for k, v in lb.items())}) for n, i, lb in containers)
+        elif cmd[1:3] == ["image", "inspect"]:
+            if not set(cmd[3:]) <= set(images):
+                return subprocess.CompletedProcess(cmd, 1, "[]", "Error: No such image")
+            out = json.dumps([{"Id": i, "RepoTags": [images[i][0]] if images[i][0] else [], "Config": {"Labels": images[i][1]}}
+                              for i in cmd[3:]])
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    return run
+
+
+STAGE = {gc.L_PROJECT: P, gc.L_TASK: "7", gc.L_STAGE: "dev"}
+SERVICE = {"com.docker.compose.project": "shop", gc.L_COMPOSE: "False"}
+
+
+@pytest.mark.parametrize("built_by", [STAGE, {gc.L_PROJECT: P, "at.image.task": "7", "at.image.stage": "dev"}])
+def test_who_runs_a_tasks_image_is_not_the_task(built_by):
+    """An image hands its labels down to whatever runs from it; older ones have those of the stage itself."""
+    i = gc.inventory(docker(
+        [("bench-76", "sha256:b", {**built_by, gc.L_CHAT: "research"}), ("shop-web", "sha256:b", {**built_by, **SERVICE}),
+         ("by-hand", "sha256:b", built_by), ("task-70-x", "sha256:b", {**built_by, gc.L_TASK: "70"}),
+         ("task-(", "sha256:b", {**built_by, gc.L_TASK: "("}),
+         ("task-7-x", "sha256:b", {**built_by, **STAGE}), ("eager_hopper", "sha256:pg", STAGE)],
+        {"sha256:b": ("shop-x:bench", built_by), "sha256:pg": ("postgres:16", {})}))
+    plan = gc.task_plan(i, P, 7, now=NOW)
+    assert ids(plan, "container") == ["task-7-x", "eager_hopper"]
+    assert [n.split()[1] for n in gc.unlabeled(i, P)] == ["bench-76", "shop-web", "by-hand"]      # said, not removed
+    assert gc.task_ids(i, P) == {7, 70}
+
+
+def test_a_container_whose_image_lost_its_tag():
+    """Built again since: docker no longer lists the image, but still has what it says."""
+    scout = {gc.L_PROJECT: P, gc.L_SCOUT: "tests"}
+    i = gc.inventory(docker(
+        [("first-run", "sha256:old", STAGE), ("bench-76", "sha256:older", STAGE), ("by-digest", "redis@sha256:d", STAGE),
+         ("scouts", "sha256:old", scout), ("not-the-scouts", "sha256:scouts", scout)],
+        {"sha256:old": (None, {gc.L_PROJECT: P, "at.image.task": "7"}), "sha256:older": (None, STAGE), "redis@sha256:d": (None, {}),
+         "sha256:scouts": (None, scout)}))
+    assert ids(gc.task_plan(i, P, 7, now=NOW)) == ["first-run", "by-digest"]
+    assert [c.name for c in i.containers if gc.L_SCOUT in c.labels] == ["scouts"]
+    assert i.images == []                       # only looked at: what docker does not list is not up for removal
+
+
+def test_a_container_whose_image_is_gone():
+    """Nobody can tell what it has from there, only its name does."""
+    i = gc.inventory(docker([("bench", "sha256:gone", STAGE), ("task-7-x", "sha256:gone", STAGE), ("task-70-x", "sha256:gone", STAGE)], {}))
+    assert ids(gc.task_plan(i, P, 7, now=NOW)) == ["task-7-x"]
+
+
+def test_a_committed_image_says_no_more_than_a_built_one():
+    """It takes over the labels of its container, and those of that one's image: what they do not say is empty."""
+    def by(**who):
+        keys = ("task", "stage", "chat", "scout", "suite")
+        return {gc.L_PROJECT: P, **{f"at.{k}": "" for k in keys}, **{f"at.image.{k}": who.get(k, "") for k in keys}}
+    i = gc.inventory(docker(
+        [("bench", "sha256:own", {**by(task="7", stage="dev"), **STAGE}), ("by-hand", "sha256:own", by(task="7", stage="dev")),
+         ("scouts", "sha256:scouts", {**by(scout="tests"), gc.L_SCOUT: "tests"})],
+        {"sha256:own": ("task-7-x:1", by(task="7", stage="dev")), "sha256:chat": ("task-9-x:1", by(chat="research")),
+         "sha256:scouts": ("x:1", by(scout="tests"))}))
+    assert ids(gc.task_plan(i, P, 7, now=NOW)) == ["bench"] and gc.task_ids(i, P) == {7}
+    assert [n.split()[1] for n in gc.unlabeled(i, P)] == ["by-hand", "scouts"]
+    i.containers = [c for c in i.containers if c.name == "scouts"]
+    assert ids(gc.scout_plan(i, P, now=NOW)) == ["scouts"] and ids(gc.task_plan(i, P, 7, now=NOW)) == ["sha256:own"]
+
+
+def test_an_image_still_belongs_to_the_task_that_built_it():
+    def by(stage, **more):
+        return {gc.L_PROJECT: P, "at.image.task": "7", "at.image.stage": stage, **more}
+    i = gc.inventory(docker([], {
+        "sha256:t": ("task-7-x:1", by("dev")), "sha256:child": ("", {**by("dev"), gc.L_TASK: "9", gc.L_STAGE: "ops"}),
+        "sha256:ops": ("", by("ops")), "sha256:other": ("", by("dev", **{"at.image.task": "8"}))}))
+    plan = gc.task_plan(i, P, 7, confirm_roles={"ops"}, now=NOW)
+    assert sorted(ids(plan)) == ["sha256:child", "sha256:t"] and "beim Deploy gebaut" in " ".join(plan.notes)
+    assert gc.task_ids(i, P) == {7, 8}
+
+
 def test_inventory_failure_is_unreadable():
     def run(cmd):
         return subprocess.CompletedProcess(cmd, 1, "", "agent-docker-proxy: denied")
@@ -352,6 +436,9 @@ def wrapper():
 
 SPEC = "at.project=shop,at.task=7,at.stage=dev"
 L = ["--label", "at.project=shop", "--label", "at.task=7", "--label", "at.stage=dev"]
+BUILT = ["--label", "at.project=shop", "--label", "at.image.task=7", "--label", "at.image.stage=dev"]
+COMMITTED = ["--change", 'LABEL at.task="" at.stage="" at.chat="" at.scout="" at.suite="" at.image.task="7" at.image.stage="dev"'
+             ' at.image.chat="" at.image.scout="" at.image.suite="" at.project="shop"']
 
 
 @pytest.mark.parametrize("args,expect", [
@@ -359,9 +446,11 @@ L = ["--label", "at.project=shop", "--label", "at.task=7", "--label", "at.stage=
     (["--context", "x", "run", "img"], ["--context", "x", "run", *L, "img"]),
     (["-H", "unix:///s", "create", "img"], ["-H", "unix:///s", "create", *L, "img"]),
     (["container", "run", "img"], ["container", "run", *L, "img"]),
-    (["build", "-t", "t", "."], ["build", *L, "-t", "t", "."]),
-    (["buildx", "build", "."], ["buildx", "build", *L, "."]),
-    (["image", "build", "."], ["image", "build", *L, "."]),
+    (["build", "-t", "t", "."], ["build", *BUILT, "-t", "t", "."]),
+    (["buildx", "build", "."], ["buildx", "build", *BUILT, "."]),
+    (["image", "build", "."], ["image", "build", *BUILT, "."]),
+    (["commit", "-a", "me", "c", "x:1"], ["commit", *COMMITTED, "-a", "me", "c", "x:1"]),
+    (["container", "commit", "c"], ["container", "commit", *COMMITTED, "c"]),
     (["volume", "create", "v"], ["volume", "create", *L, "v"]),
     (["network", "create", "n"], ["network", "create", *L, "n"]),
     (["ps", "-a"], ["ps", "-a"]),
@@ -458,8 +547,9 @@ def test_docker_ps_time():
     assert gc._created(gc._ISO_RE.sub(r"\1 \2 ", "2027-01-15T09:00:00.1+01:00")) == NOW
 
 
-def test_a_scouts_image_does_not_carry_its_label():
-    spec = "at.project=shop,at.scout=tests"
-    assert "at.scout=tests" in wrapper().rewrite(["run", "x"], spec)
+@pytest.mark.parametrize("who", ["at.scout=tests", "at.chat=shop-lead", "at.suite=1"])
+def test_an_image_does_not_say_who_starts_it(who):
+    spec = f"at.project=shop,{who}"
+    assert who in wrapper().rewrite(["run", "x"], spec)
     built = wrapper().rewrite(["build", "."], spec)
-    assert "at.project=shop" in built and "at.scout=tests" not in built
+    assert "at.project=shop" in built and who not in built and who.replace("at.", "at.image.") in built

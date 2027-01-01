@@ -7,6 +7,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
+from ..worker.docker_gc import L_COMPOSE
 from . import docker_ro
 
 _UP_RE = re.compile(r"^Up (?:About an? |(\d+) )(second|minute|hour|day|week|month|year)")
@@ -15,7 +16,7 @@ _UNIT_S = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week": 604800
 _cache: dict[str, tuple[float, object]] = {}
 _locks: dict[str, asyncio.Lock] = {}
 _EMPTY = {"cpu_pct": 0.0, "mem_mb": 0.0, "mem_pct": 0.0, "mem_limit_mb": 0.0}
-_KEEP_LABEL = ("at.", "com.docker.compose.project")
+_KEEP_LABEL = ("at.", L_COMPOSE)        # what owned.py goes by
 CONTAINERS_TTL_S, DISK_TTL_S = 30.0, 60.0
 
 

@@ -8,8 +8,10 @@ deliberately stricter than convenient:
 Marking. A stage's environment carries ``AT_DOCKER_LABELS``
 (``label_env``); the ``docker`` wrapper in the worker image
 (``tools/docker-labels``) adds them as ``--label`` to ``run``/``create``/
-``build``/``volume create``/``network create``. Objects are attributed by
-label only, never by name: task numbers overlap between projects.
+``build``/``volume create``/``network create``, on an image under names of
+their own (``BUILT``). Objects are attributed by label, never by name alone:
+task numbers overlap between projects. What a container may only have from its
+image does not count (``_its_own``).
 
 Removed (``task_plan``), once the task is ``done``/``closed``:
 * stopped containers with ``at.project``/``at.task`` of the task
@@ -70,9 +72,13 @@ Runner = Callable[[Sequence[str]], subprocess.CompletedProcess]
 LABELS_ENV = "AT_DOCKER_LABELS"
 L_PROJECT, L_TASK, L_STAGE, L_CHAT = "at.project", "at.task", "at.stage", "at.chat"
 L_SCOUT = "at.scout"
-# Compose sets this on containers only; its other labels are on the images it
-# built too, and a plain ``docker run`` inherits them.
-L_COMPOSE = "com.docker.compose.config-hash"
+# An image hands its labels down to whatever runs from it, whoever starts that.
+# So it says under these names who built it: ``at.image.task`` for ``at.task``.
+BUILT = "at.image."
+# Compose sets this on containers only, as does a service on those it starts
+# itself; compose's project and service are on the images it built too, and a
+# plain ``docker run`` inherits them.
+L_COMPOSE = "com.docker.compose.oneoff"
 # Test databases a stage starts beside its tests and forgets. Only these go
 # while they still run: any other running container may be work in progress.
 THROWAWAY_IMAGES = {"postgres", "redis", "valkey", "mysql", "mariadb"}
@@ -266,7 +272,8 @@ def _anonymous(v: dict) -> bool:
 
 
 def _labels(raw: str) -> dict:
-    """``docker ps`` label string ``k=v,k=v`` (a value may contain commas)."""
+    """``docker ps`` label string ``k=v,k=v`` (a value may contain commas). An
+    empty one says nothing: a committed image has those of ours it lacks."""
     out: dict = {}
     last = None
     for part in (raw or "").split(","):
@@ -275,7 +282,7 @@ def _labels(raw: str) -> dict:
             out[k], last = v, k
         elif last is not None:
             out[last] += "," + part
-    return out
+    return {k: v for k, v in out.items() if v}
 
 
 def image_refs(run: Runner) -> dict[str, str]:
@@ -293,7 +300,7 @@ def image_refs(run: Runner) -> dict[str, str]:
 def _resolve(ref: str, refs: dict[str, str]) -> str:
     """``docker ps`` shows the tag while it still points at the container's
     image, else the image id itself."""
-    ref = ref.split("@", 1)[0] or ref        # repo:tag@sha256:<digest>: the digest is not the id
+    raw, ref = ref, ref.split("@", 1)[0] or ref        # repo:tag@sha256:<digest>: the digest is not the id
     if ref in refs:
         return refs[ref]
     if not ref.startswith("sha256:") and ":" not in ref.rsplit("/", 1)[-1] and f"{ref}:latest" in refs:
@@ -303,7 +310,7 @@ def _resolve(ref: str, refs: dict[str, str]) -> str:
         hit = [i for i in refs.values() if i.replace("sha256:", "").startswith(bare)]
         if len(set(hit)) == 1:
             return hit[0]
-    return ref
+    return raw
 
 
 def containers(run: Runner, refs: Optional[dict[str, str]] = None) -> list[Container]:
@@ -329,15 +336,42 @@ def containers(run: Runner, refs: Optional[dict[str, str]] = None) -> list[Conta
     return out
 
 
+def _labels_of_unlisted(run: Runner, image: str) -> Optional[dict]:
+    """``docker images`` leaves out what has no tag (since Docker 29), and a
+    reference by digest is not among its names. None: the image is gone."""
+    try:
+        return (_inspect(run, ["image"], [image])[0].get("Config") or {}).get("Labels") or {}
+    except (Unreadable, IndexError):
+        return None
+
+
+def _its_own(c: Container, of_image: Optional[dict]) -> dict:
+    """The container's labels without those it may only have from its image: the
+    same one there (an older image, or one built on it), or nobody knows what
+    the image says. A name like ``task-12-…`` still says whose it is."""
+    named = re.match(r"task-(\d+)", c.name)
+    if named and named[1] == c.labels.get(L_TASK):
+        return c.labels
+    return {k: v for k, v in c.labels.items() if k not in (L_TASK, L_STAGE, L_CHAT, L_SCOUT)
+            or (of_image is not None and of_image.get(k) != v)}
+
+
 def inventory(run: Runner = _run) -> Inventory:
     refs = image_refs(run)
     inv = Inventory(containers=containers(run, refs))
     img_ids = sorted(set(refs.values()))
+    on_image: dict[str, Optional[dict]] = {}
     for i in _inspect(run, ["image"], img_ids) if img_ids else []:
         tags = [t for t in i.get("RepoTags") or [] if t and t != "<none>:<none>"]
-        inv.images.append(Image(i.get("Id", ""), tags, int(i.get("Size") or 0),
-                                (i.get("Config") or {}).get("Labels") or {},
+        labels = (i.get("Config") or {}).get("Labels") or {}
+        on_image[i.get("Id", "")] = labels
+        builder = {"at." + k.removeprefix(BUILT): v for k, v in labels.items() if k.startswith(BUILT)}
+        inv.images.append(Image(i.get("Id", ""), tags, int(i.get("Size") or 0), {**labels, **builder},
                                 _created(_ISO_RE.sub(r"\1 \2 ", str(i.get("Created") or "")))))
+    for c in inv.containers:
+        if c.image not in on_image:
+            on_image[c.image] = _labels_of_unlisted(run, c.image)
+        c.labels = _its_own(c, on_image.get(c.image))
     vols = _call(run, ["docker", "volume", "ls", "-q"]).split()
     for v in _inspect(run, ["volume"], vols) if vols else []:
         labels = dict(v.get("Labels") or {})
@@ -730,9 +764,9 @@ def image_plan(inv: Inventory, project: str, usage: dict, protect: Protect, task
 
 def unlabeled(inv: Inventory, project: str) -> list[str]:
     """The project's stopped containers and unused networks without a task
-    label (from before the labels, or created outside a stage): reported."""
+    label of their own (from before the labels, or created outside a stage): reported."""
     used = {n for c in inv.containers for n in c.networks}
-    out = [f"Container {c.name} ({c.state}) ohne Task-Label — nur gemeldet" for c in inv.containers
+    out = [f"Container {c.name} ({c.state}) ohne eigenes Task-Label — nur gemeldet" for c in inv.containers
            if c.labels.get(L_PROJECT) == project and L_TASK not in c.labels and c.state in STOPPED]
     nets = [n.name for n in inv.networks if n.labels.get(L_PROJECT) == project and L_TASK not in n.labels
             and not n.attached and n.name not in used]

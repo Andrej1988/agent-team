@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..worker.docker_gc import L_CHAT, L_PROJECT, L_TASK
-
-COMPOSE_LABEL = "com.docker.compose.project"
+from ..worker.docker_gc import L_CHAT, L_COMPOSE, L_PROJECT, L_TASK
 
 
 @dataclass(frozen=True)
@@ -17,11 +15,13 @@ class Owner:
 
 
 def owns(labels: dict[str, str], owner: Owner) -> bool:
+    """Started by the owner itself: no service, and nothing a service started. A
+    chat's name goes before a task's number, which may be that of the image."""
     labels = labels or {}
-    if COMPOSE_LABEL in labels or labels.get(L_PROJECT) != owner.project:
+    if L_COMPOSE in labels or labels.get(L_PROJECT) != owner.project:
         return False
-    if owner.chat is not None and labels.get(L_CHAT) == owner.chat:
-        return True
+    if owner.chat is not None and labels.get(L_CHAT):
+        return labels[L_CHAT] == owner.chat
     return owner.task_id is not None and labels.get(L_TASK) == str(owner.task_id)
 
 

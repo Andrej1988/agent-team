@@ -1,3 +1,5 @@
+import pytest
+
 from agent_team.system import owned
 from agent_team.system.owned import Owner
 
@@ -22,9 +24,20 @@ def test_not_owned_other_project():
     assert not owned.owns({"at.project": "other", "at.chat": "c1"}, Owner("demo", "c1", None))
 
 
-def test_compose_never_owned():
-    labels = {"at.project": "demo", "at.chat": "c1", "com.docker.compose.project": "x"}
-    assert not owned.owns(labels, Owner("demo", "c1", None))
+@pytest.mark.parametrize("more,mine", [
+    ({"com.docker.compose.project": "x"}, True),                                    # run from an image that compose built
+    ({"com.docker.compose.project": "x", "com.docker.compose.oneoff": "False"}, False),       # a service
+    ({"com.docker.compose.project": "x", "com.docker.compose.oneoff": "True"}, False)])       # and what it starts itself
+def test_services_are_never_owned(more, mine):
+    for who, owner in (({"at.chat": "c1"}, Owner("demo", "c1", None)), ({"at.task": "7"}, Owner("demo", "t7", 7))):
+        assert owned.owns({"at.project": "demo", **who, **more}, owner) is mine
+
+
+def test_a_chat_that_runs_a_tasks_image_owns_the_container():
+    labels = {"at.project": "demo", "at.chat": "c1", "at.task": "7"}        # the number may be the image's
+    assert owned.owns(labels, Owner("demo", "c1", None)) and not owned.owns(labels, Owner("demo", "t7", 7))
+    assert owned.owns({**labels, "at.chat": "t7"}, Owner("demo", "t7", 7))
+    assert owned.owns({**labels, "at.chat": ""}, Owner("demo", "t7", 7))                    # from an image that says nothing
 
 
 def test_summarize_sums_and_skips_exited():

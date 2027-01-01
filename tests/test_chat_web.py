@@ -376,13 +376,13 @@ def test_check_works_in_an_own_chat(chat_project, monkeypatch):
 
 def _rows():
     mine = {"at.project": "demo", "at.chat": "demo-chat"}
+    service = {**mine, "com.docker.compose.oneoff": "False"}
     return [
         {"name": "mine", "status": "running", "labels": mine, "cpu_pct": 150.0, "mem_mb": 100.0,
          "mem_limit_mb": 1000.0, "started_at": "t"},
         {"name": "other-chat", "status": "running", "labels": {"at.project": "demo", "at.chat": "x"},
          "cpu_pct": 50.0, "mem_mb": 5.0},
-        {"name": "compose", "status": "running",
-         "labels": {**mine, "com.docker.compose.project": "stack"}, "cpu_pct": 10.0, "mem_mb": 1.0},
+        {"name": "compose", "status": "running", "labels": service, "cpu_pct": 10.0, "mem_mb": 1.0},
     ]
 
 

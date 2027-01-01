@@ -202,9 +202,19 @@ ohne Shell, und was daraus entsteht, startet nur der User:
 Was eine Stufe in Docker anlegt, bekommt die Labels `at.project`, `at.task`
 und `at.stage`: der Worker setzt `AT_DOCKER_LABELS`, der `docker`-Wrapper im
 Worker-Image (`tools/docker-labels`) hängt sie an `run`, `create`, `build`,
-`volume create` und `network create`. Zugeordnet wird nur über Labels, nie
+`commit`, `volume create` und `network create`. Zugeordnet wird über Labels, nie allein
 über Namen (Task-Nummern gibt es in jedem Projekt). `docker compose` bekommt
 keine Labels.
+
+Ein Image vererbt seine Labels an jeden Container, der aus ihm startet, egal wer
+ihn startet. Deshalb steht auf einem Image unter eigenen Namen, wer es gebaut hat
+(`at.image.task`, `at.image.stage`, `at.image.chat`; nur `at.project` bleibt), und
+`at.task` auf einem Container heißt immer: von diesem Task gestartet. Bei
+`docker commit` übernimmt das Image die Labels seines Containers; was für das
+Image nicht gilt, setzt der Wrapper leer, und ein leeres Label zählt nicht. Ältere
+Images und was auf ihnen aufbaut, tragen noch `at.task` selbst. Hat ein Container
+dasselbe Label wie sein Image, zählt es deshalb nur, wenn auch der Name zum Task
+passt (`task-<id>…`). Sonst bleibt er und wird, sobald er beendet ist, nur gemeldet.
 
 **Wann:** wenn ein Task `done`/`closed` wird (beim Entfernen seines
 Arbeitsordners) und einmal täglich für Verpasstes (`worker/docker_gc.py`).
@@ -257,7 +267,10 @@ Chat-Sitzungen setzen `AT_DOCKER_LABELS` ebenfalls (`worker/docker_gc.chat_label
 ein Chat markiert seine Container mit `at.project` und `at.chat` (Kanal), der
 Chat eines Tasks zusätzlich mit `at.task`; Stufen setzen wie oben
 `at.project`, `at.task` und `at.stage`. Ob ein Container zu einem Chat oder
-Task gehört, entscheidet `system/owned.py` über diese Labels.
+Task gehört, entscheidet `system/owned.py` über diese Labels. Dienste und was ein
+Dienst selbst startet, gehören nie dazu: Sie tragen `com.docker.compose.oneoff`.
+Projekt- und Dienstname von Compose sagen das nicht, denn sie stehen auch auf den
+Images, die Compose gebaut hat.
 
 - **Anzeige:** Chat-Kopf und Task-Seite zeigen eine Zeile mit CPU und RAM der
   eigenen Container (aus dem Stats-Speicher der Web-App, nur lesend; RAM
@@ -278,8 +291,9 @@ Task gehört, entscheidet `system/owned.py` über diese Labels.
   Task-Chat zeigen „von dir pausiert“. Nach 2 Stunden Pause erscheint
   einmalig ein Hinweis im Chat; er kommt aus dem Chat-Dienst, ein Task, der
   nur über `user_paused_at` angehalten ist, bekommt keinen.
-- **Nie betroffen:** Container mit dem Label `com.docker.compose.project`
-  (Compose-Dienste) werden weder angezeigt noch pausiert.
+- **Nie betroffen:** Container mit dem Label `com.docker.compose.oneoff`
+  (Compose-Dienste und was ein Dienst selbst startet) werden weder angezeigt
+  noch pausiert.
 
 ## Test-Suiten (`test_suites`)
 

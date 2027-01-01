@@ -196,7 +196,7 @@ def test_container_list_joins_the_numbers_and_survives_a_dead_container(monkeypa
     monkeypatch.setenv("AT_DOCKER_RO_URL", "http://docker.invalid")
     raw = [{"Names": ["/web"], "State": "running", "Status": "Up 2 hours", "Image": "demo:1",
             "Labels": {"com.docker.compose.project": "demo", "com.docker.compose.service": "web",
-                       "at.project": "demo", "secret.note": "x"}},
+                       "com.docker.compose.oneoff": "False", "at.project": "demo", "secret.note": "x"}},
            {"Names": ["/gone"], "State": "running", "Status": "Up 1 second"},
            {"Names": ["/old"], "State": "exited", "Status": "Exited (0) 3 days ago"}]
     asked = []
@@ -215,6 +215,6 @@ def test_container_list_joins_the_numbers_and_survives_a_dead_container(monkeypa
         base_url="http://docker.invalid", transport=httpx.MockTransport(handler)))
     web, gone, old = asyncio.run(m._containers_with_stats())
     assert (web["name"], web["service"], web["cpu_pct"], web["mem_mb"], web["mem_pct"]) == ("web", "web", 40.0, 2.0, 25.0)
-    assert web["labels"] == {"com.docker.compose.project": "demo", "at.project": "demo"}
+    assert web["labels"] == {"com.docker.compose.oneoff": "False", "at.project": "demo"}
     assert (gone["status"], gone["mem_mb"], old["mem_mb"], old["started_at"]) == ("running", 0.0, 0.0, "")
     assert "/containers/old/stats" not in asked

@@ -15,10 +15,11 @@ SLICE = "agent-tasks.slice"
 OWNER = Owner("demo", "demo-research", None)
 
 
-def _box(cid, chat, state="running", cgroup=SLICE, project="demo"):
+def _box(cid, chat, state="running", cgroup=SLICE, project="demo", compose=()):
     return {"Id": cid, "Name": f"/{cid}",
             "State": {"Status": state},
-            "Config": {"Labels": {"at.project": project, "at.chat": chat}},
+            "Config": {"Labels": {"at.project": project, "at.chat": chat,
+                                  **{f"com.docker.compose.{k}": v for k, v in dict(compose).items()}}},
             "HostConfig": {"CgroupParent": cgroup}}
 
 
@@ -72,6 +73,15 @@ def test_pause_only_owned_in_slice():
     for e in fake.envs:
         assert e["DOCKER_HOST"] == "unix:///run/at-docker/demo/docker.sock"
         assert "AT_DOCKER_LABELS" not in e
+
+
+def test_pause_takes_a_run_from_a_services_image_but_no_service():
+    of_image = {"project": "demo-stack", "service": "web"}
+    fake = FakeDocker([_box("run", "demo-research", compose=of_image),
+                       _box("web", "demo-research", compose={**of_image, "oneoff": "False"}),
+                       _box("bot-1", "demo-research", compose={**of_image, "oneoff": "True"})])
+    assert containers.pause(OWNER, True, run=fake) == {"done": ["run"], "skipped": []}
+    assert _acted(fake, "pause") == ["run"]
 
 
 def test_foreign_project_labels_not_touched():

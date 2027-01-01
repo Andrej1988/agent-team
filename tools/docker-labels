@@ -3,8 +3,11 @@
 
 When ``AT_DOCKER_LABELS`` is set (``at.project=p,at.task=12,at.stage=dev``,
 set by the worker for every stage), it adds those labels to the commands that
-create something: ``run``, ``create``, ``build`` (also as ``container …``,
-``image build``, ``buildx build``), ``volume create`` and ``network create``.
+create something: ``run``, ``create``, ``build``, ``commit`` (also as
+``container …``, ``image build``, ``buildx build``), ``volume create`` and
+``network create``; on an image as ``at.image.task`` etc. (``at.project``
+stays), because it hands its labels down to every container that runs from it,
+whoever starts that.
 Everything else, and every call without the variable, goes to the real
 docker unchanged. The worker's cleanup (agent_team/worker/docker_gc.py)
 finds a task's objects by these labels. Standalone on purpose (``-IS``): it
@@ -17,8 +20,8 @@ REAL = os.environ.get("AT_DOCKER_REAL") or "/usr/bin/docker"
 # global options that take a value as the next argument
 _VALUE_OPTS = {"-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
                "--tlscacert", "--tlscert", "--tlskey"}
-_DIRECT = {"run", "create", "build"}
-_GROUPED = {"container": {"run", "create"}, "image": {"build"}, "buildx": {"build"},
+_DIRECT = {"run", "create", "build", "commit"}
+_GROUPED = {"container": {"run", "create", "commit"}, "image": {"build"}, "buildx": {"build"},
             "builder": {"build"}, "volume": {"create"}, "network": {"create"}}
 
 
@@ -52,12 +55,16 @@ def insert_at(args):
 
 def rewrite(args, spec):
     at = insert_at(args) if labels(spec) else None
-    if at is not None and args[at - 1] == "build":
-        # Containers inherit an image's labels; a later run of it by someone
-        # else must not count as the scout's leftover (docker_gc.scout_plan).
-        spec = ",".join(p for p in spec.split(",") if not p.strip().startswith("at.scout="))
+    if at is None:
+        return list(args)
+    if args[at - 1] in ("build", "commit"):
+        spec = ",".join(p if p.startswith("at.project=") else p.replace("at.", "at.image.", 1) for p in spec.split(","))
     extra = labels(spec)
-    return list(args) if at is None else [*args[:at], *extra, *args[at:]]
+    if args[at - 1] == "commit":        # has no --label, and takes over the container's: empty what is not said here
+        said = {pre + who: "" for pre in ("at.", "at.image.") for who in ("task", "stage", "chat", "scout", "suite")}
+        said.update(kv.split("=", 1) for kv in extra[1::2])
+        extra = ["--change", "LABEL " + " ".join(f'{k}="{v}"' for k, v in said.items())]
+    return [*args[:at], *extra, *args[at:]]
 
 
 def main():
