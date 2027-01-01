@@ -115,6 +115,27 @@ def test_an_unreadable_compose_file_means_the_whole_folder(d):
 def test_what_does_not_run_is_left_out(d):
     d.up("scrape", "data", status="exited")
     assert old(look(d, "data/x.py")) == ["fetch"]
+    assert set(affected.look({"data/x.py": LIVE}, [ROOT], None, d, down=True)) == {"fetch", "scrape"}
+
+
+def test_a_service_on_an_image_that_another_one_builds(d):
+    """A collector that only says ``image:`` kept its old code while the service that builds the image got the new."""
+    d.cfg["data"]["fetch"]["image"] = "data:latest"
+    d.cfg["data"]["gauge"], d.cfg["app"]["helper"], d.cfg["app"]["other"] = {"image": "data:latest"}, {"image": "data"}, {"image": "data-scrape"}
+    for name, repo, ref in (("gauge", "data", "data:latest"), ("helper", "app", "data"), ("other", "app", "data-scrape"), ("db2", "app", "postgres:16")):
+        d.up(name, repo, image="sha256:fetch")
+        d.c[name]["Config"]["Image"] = ref
+    d.cfg["app"]["db2"] = {"image": "postgres:16"}
+    assert old(look(d, "data/x.py")) == ["fetch", "gauge", "helper", "other", "scrape"]
+    d.build("fetch")
+    seen = look(d, "data/x.py")
+    assert old(seen) == ["gauge", "helper", "other", "scrape"] and seen["gauge"]["why"] == "built from data"
+    assert old(look(d, "app/x.py")) == ["web"]
+
+
+def test_a_service_its_compose_file_no_longer_knows(d):
+    del d.cfg["data"]["scrape"]
+    assert old(look(d, "data/x.py")) == ["fetch", "scrape"]
 
 
 def test_containers_a_service_starts_itself(d):
@@ -174,11 +195,29 @@ def test_everything_that_came_in_since_the_last_build(d, tmp_path):
     got = affected.along(["demo-live-x"], [ROOT], str(tmp_path), run)
     assert [(c["repo"], c["subject"]) for c in got["commits"]] == [("bots", "Kleineres Image"), ("bots", "Task #2 Stufe 1")]
     assert got["since"] == "2026-03-01T08:00:00+00:00" and got["unknown"] == []
+    # What came in after the user was asked, whatever the containers look like by then.
+    asked = got["heads"]
+    assert set(asked) == {"bots", "bots/docker-compose.yml"} and affected.came(asked, str(tmp_path), run) == []
+    commit("Task #3 Stufe 1", "2026-03-01T11:00:00+0000")
+    assert [c["subject"] for c in affected.came(asked, str(tmp_path), run)] == ["Task #3 Stufe 1"]
+    git(bots, "reset", "-q", "--hard", "HEAD~2")
+    assert [c["subject"] for c in affected.came(asked, str(tmp_path), run)] == [affected.TAKEN_BACK]
+    git(bots, "reset", "-q", "--hard", "HEAD@{1}")
+    git(bots, "reset", "-q", "--hard", "HEAD~1")
     # Not built, but it reads the folder; and the compose file it is started from.
     assert [c["subject"] for c in affected.along(["demo-live-y"], [ROOT], str(tmp_path), run)["commits"]] == ["Task #2 Stufe 1"]
     # Older than the reflog, or no such container: said, not guessed.
     d.images["sha256:demo-live-x"] = "2026-02-01T08:00:00Z"
     got = affected.along(["demo-live-x", "demo-live-z", "demo-live-y"], [ROOT], str(tmp_path), run)
     assert got["unknown"] == ["demo-live-x", "demo-live-z"] and [c["subject"] for c in got["commits"]] == ["Task #2 Stufe 1"]
+    assert "bots" in got["heads"]       # what comes in from now on is noticed all the same
     d.build("demo-live-x")
     assert affected.along(["demo-live-x"], [ROOT], str(tmp_path), run)["commits"] == []
+    # An image that another service builds; and a service that is no longer in the compose file.
+    d.cfg["bots"]["demo-live-x"]["image"] = "bots:1"
+    d.cfg["bots"]["demo-live-y"] = {"image": "bots:1"}
+    d.c["demo-live-y"]["Config"]["Image"] = "bots:1"
+    assert len(affected.along(["demo-live-y"], [ROOT], str(tmp_path), run)["commits"]) == 2
+    d.cfg["bots"].pop("demo-live-x")
+    d.cfg["bots"]["demo-live-y"] = {"image": "python:3"}
+    assert affected.along(["demo-live-x"], [ROOT], str(tmp_path), run)["unknown"] == ["demo-live-x"]

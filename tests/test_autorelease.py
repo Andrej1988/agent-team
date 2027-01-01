@@ -10,7 +10,7 @@ import time
 import pytest
 
 from agent_team import projects, triggers
-from agent_team.tasks import agent_roles, autoclose, autorelease, db, mirror, stage_result
+from agent_team.tasks import agent_roles, autoclose, autorelease, click_rules, db, mirror, stage_result
 from agent_team.tasks import sql_reads
 from test_autoclose import chan, env, iso, say, sql, state  # noqa: F401
 
@@ -199,6 +199,37 @@ def test_a_merge_by_an_agent_is_checked_before_it_goes_live(on):
     assert "wartet auf dich" in on.posts[-1]["text"] and autoclose.load_config()["release"]
 
 
+def test_a_postponed_release_does_not_use_up_the_day(on):
+    tid = ready()
+    object.__setattr__(projects.current(), "autopilot_max_per_day", 1)
+    assert autorelease.tick() == tid
+    db.fail_stage(tid, 3, 1, f"{stage_result.MERGED_ANEW} {REPO}: src/export.py")
+    autorelease.tick()
+    assert autoclose.status()["release"]["today"] == 0 and autoclose.status()["release"]["hold"] == ""
+    db.request_next_stage(tid)
+    db.complete_stage(tid, 4, 1, '# Stage result\n```json\n{"verdict": "pass", "summary": "ok"}\n```', {})
+    sql("UPDATE tasks SET updated_at=? WHERE id=?", iso(1), tid)
+    assert autorelease.tick() == tid and "schon 1" in autoclose.status()["release"]["hold"]
+
+
+def test_after_a_merge_the_checker_looks_again_at_what_is_deleted(on):
+    (projects.CONFIG_FILE.parent / "click-rules.yaml").write_text(f"{projects.current().id}: {{checker: data-engineer, rules: []}}")
+    erases = CODE + "diff --git a/src/k.py b/src/k.py\n--- a/src/k.py\n+++ b/src/k.py\n@@ -1 +1 @@\n-a = 1\n+q('DELETE FROM x WHERE id=1')\n"
+    tid = ready(touches=("live_data", "erase"))
+    diff(tid, erases)
+    plan = {**json.loads(db.get_task(tid)["plan_json"]), **dict.fromkeys(("erase_ok", "erase_seen"), click_rules.change_in_task(tid))}
+    sql("UPDATE tasks SET autopilot='full', plan_json=? WHERE id=?", json.dumps(plan), tid)
+    assert why(tid) == "" and autorelease.tick() == tid
+    diff(tid, erases.replace("+a = 2", "+a = 3"))              # an agent put two states together
+    db.fail_stage(tid, 3, 1, f"{stage_result.MERGED_ANEW} {REPO}: src/export.py")
+    assert [(s["role"], s["status"]) for s in db.list_stages(tid)[2:]] == [
+        ("integration-ops", "skipped"), ("data-engineer", "running"), ("reviewer", "pending"), ("integration-ops", "pending")]
+    out = '# Stage result\n```json\n{"verdict": "pass", "summary": "ok"%s}\n```'
+    db.complete_stage(tid, 4, 1, out % ', "deletes_right": true', {})
+    db.complete_stage(tid, 5, 1, out % "", {})
+    assert why(tid) == "" and autoclose.load_config()["release"]
+
+
 def test_a_service_left_on_the_old_code_is_a_finding(on):
     tid = ready()
     autorelease.tick()
@@ -270,7 +301,7 @@ def test_beside_live_repos_it_leaves_those_to_the_user(on, monkeypatch):
 def test_the_roles_and_services_a_project_keeps_for_the_user(on):
     p = projects.current()
     object.__setattr__(p, "autopilot_release_roles", ("somebody-else",))
-    tid = ready()
+    tid = ready(services=["demo-web"])
     assert "startest nur du" in why(tid)
     object.__setattr__(p, "autopilot_release_roles", ("integration-ops",))
     object.__setattr__(p, "autopilot_click_services", ("shop-db", "sync-check"))
@@ -278,9 +309,25 @@ def test_the_roles_and_services_a_project_keeps_for_the_user(on):
     for goal, hit in (("Rebuild and recreate demo-web. After the restart, check that sync-check stays clean.", ""),
                       ("Rebuild demo-web.\nThen recreate demo-shop-db with --no-deps.", "shop-db"),
                       ("Die Dienste sync-check und demo-web neu bauen und starten; danach shop-db prüfen.", "sync-check"),
-                      ("On demo-shop-db run ALTER SYSTEM RESET log_connections.", "shop-db")):
+                      ("On demo-shop-db run ALTER SYSTEM RESET log_connections.", "shop-db"),
+                      ("Rebuild and recreate these services, one after the other:\n- demo-shop-db\n- demo-web", "shop-db"),
+                      ("Affected services: demo-web, sync-check. Rebuild and recreate them.", "sync-check"),
+                      ("Look at demo-shop-db. Change nothing.", "")):
         sql("UPDATE task_stages SET goal=? WHERE task_id=? AND seq=3", goal, tid)
         assert why(tid) == (f"startet Dienste neu, die nur du freigibst: {hit}" if hit else ""), goal
+
+
+def test_a_service_kept_for_the_user_also_counts_when_no_goal_names_it(on, monkeypatch):
+    """The worker has a release renew every service that contains the change; the final review notes which these are."""
+    tid = ready()
+    assert why(tid) == ""                   # this project keeps none
+    object.__setattr__(projects.current(), "autopilot_click_services", ("shop-db", "sync-check"))
+    assert "welche Dienste die Änderung enthalten" in why(tid)
+    seen = dict(repos={REPO: {"ahead": 1, "unsaved": False, "new_hosts": []}}, suites_evidence=OK)
+    for services, said in ((["demo-web"], ""), ([], ""), (None, "welche Dienste die Änderung enthalten"),
+                           (["demo-sync-check", "demo-web"], "startet Dienste neu, die nur du freigibst: sync-check")):
+        state(tid, services=services, **seen)
+        assert (said in why(tid)) if said else why(tid) == "", services
 
 
 def test_on_trial_it_only_notes(env, monkeypatch, tmp_path):  # noqa: F811
@@ -313,6 +360,9 @@ def test_on_trial_it_only_notes(env, monkeypatch, tmp_path):  # noqa: F811
         got = env.client.get("/p/demo/api/tasks/releases").json()
         assert got["trial"] and {r["task"]: r["itself"] for r in got["looked"]} == {yes: False, no: False}
         assert autorelease.looked(time.time() + 60) == []
+        # Planned anew: another stage has the number of the release now, and that it passed says nothing.
+        sql("UPDATE task_stages SET role='implementation-engineer', status='done', verdict='pass' WHERE task_id=? AND seq=3", no)
+        assert [r["task"] for r in autorelease.looked()] == [yes] and autorelease.trial(autoclose.audit())["left"] == 0
 
 
 REASONS = {

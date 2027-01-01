@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -15,6 +16,10 @@ from agent_team.worker import affected, pipeline, release_watch as rw, worker  #
 from stage_kit import Kit, section  # noqa: E402
 
 ROOT = "/srv/demo"
+
+
+def ago(hours):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
 
 
 class Docker:
@@ -33,7 +38,7 @@ class Docker:
         old = self.c.get(name)
         ref = ref or old["Config"]["Image"]
         self.c[name] = {"Id": f"id{self.n}", "Name": "/" + name, "Image": img or self.tags[ref], "RestartCount": 0,
-                        "State": {"Status": "running", **state},
+                        "Created": ago(0 if old else 40), "State": {"Status": "running", **state},
                         "Config": {"Image": ref, "Labels": old["Config"]["Labels"] if old else {
                             rw.LABEL + "project": "p", rw.LABEL + "service": "svc-" + name,
                             rw.LABEL + "project.working_dir": where, rw.LABEL + "project.config_files": where + "/c.yml"}}}
@@ -167,7 +172,7 @@ def test_docker_away_for_a_moment(d):
 
 
 def test_what_restarts_by_design_is_no_failure(d):
-    d.c["web"]["RestartCount"] = 186
+    d.c["web"]["RestartCount"] = 186    # in 40 hours: its job ends and starts anew
     d.path.unlink()
     d.begin()
     d.c["web"].update(RestartCount=189, State={"Status": "restarting"})
@@ -177,11 +182,36 @@ def test_what_restarts_by_design_is_no_failure(d):
     d.up("web")
     d.c["web"]["RestartCount"] = 1      # made anew: its job ended once meanwhile
     assert d.finish()["ok"]
-    d.c["web"]["RestartCount"] = 186
+    d.c["web"].update(RestartCount=186, Created=ago(40))
     d.begin()
     d.up("web")
-    d.c["web"]["RestartCount"] = 5      # five times within the look
+    d.c["web"]["RestartCount"] = 2      # twice within the look
     assert "web startet immer wieder neu" in d.finish()["text"]
+
+
+@pytest.mark.parametrize("before", [0, 3])
+def test_a_new_version_that_keeps_crashing_is_seen_whatever_the_old_one_did(d, before):
+    """Three restarts weeks ago, while the database was away, are no design."""
+    d.c["fetch"]["RestartCount"] = before
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    naps = []
+
+    def sleep(s):       # it falls over every half a minute
+        naps.append(s)
+        d.c["fetch"]["RestartCount"] = int(sum(naps) // 30)
+    out = rw.finish(d.path, [ROOT, ""], "pass", d, sleep, ["fetch"])
+    assert not out["ok"] and "fetch startet immer wieder neu" in out["text"]
+
+
+@pytest.mark.parametrize("restarts", [1, 186])
+def test_after_the_way_back_only_what_was_put_back_must_be_new(d, restarts):
+    d.c["web"]["RestartCount"] = restarts
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    assert stage_result.ALL_BACK in d.finish("fail", ours=["fetch"])["text"]
 
 
 def test_what_somebody_else_rolled_out_meanwhile_stays(d):
@@ -205,6 +235,14 @@ def test_an_unchanged_service_that_fell_over_counts_whoever_owns_it(d):
     d.c["web"]["State"] = {"Status": "exited"}
     out = d.finish(ours=["fetch"])
     assert not out["ok"] and "web läuft nicht" in out["text"] and out["rolled_back"] == ["fetch"]
+    assert sum(d.waits) > 200       # somebody may just be replacing it
+
+
+def test_a_service_of_somebody_else_that_is_gone_is_said_but_not_started(d):
+    d.deploy()
+    del d.c["web"]
+    out = d.finish(ours=["fetch"])
+    assert not out["ok"] and "web fehlt" in out["text"] and out["rolled_back"] == ["fetch"] and "web" not in d.c
 
 
 def test_containers_a_service_started_itself_are_counted(d):
@@ -221,6 +259,22 @@ def test_containers_a_service_started_itself_are_counted(d):
     d.bots = 3
     out = d.finish()
     assert not out["ok"] and "nur noch 3 von 28" in out["text"] and out["rolled_back"] == ["fetch"]
+    assert stage_result.ALL_BACK not in out["text"] and out["text"].count("nur noch 3 von 28") == 2      # nobody started them again
+
+
+def test_docker_away_while_the_started_containers_are_counted(d):
+    d.bots = 28
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    away = []
+
+    def run(cmd):
+        if cmd[1] == "ps" and "-a" not in cmd and not away:
+            away.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "refused")
+        return d(cmd)
+    assert rw.finish(d.path, [ROOT, ""], "pass", run, d.waits.append, ["fetch"])["ok"] and away
 
 
 def test_another_projects_container_is_not_looked_at(d, monkeypatch):
@@ -253,7 +307,7 @@ def kit(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "services", lambda roots, run=kit.docker: services(roots, run))
     kit.task["repos"] = ["data"]
     kit.seen = {}       # what affected.look says
-    monkeypatch.setattr(affected, "look", lambda files, roots, images=None: kit.seen)
+    monkeypatch.setattr(affected, "look", lambda files, roots, images=None, down=False: kit.seen)
     return kit
 
 
@@ -305,6 +359,18 @@ def test_only_the_services_of_the_release_are_its_own(kit):
     assert worker._our_services(kit.task, {}) == {"fetch", "web"}
     kit.docker.refuse = "ps"
     assert worker._our_services(kit.task, {}) is None
+
+
+def test_a_service_the_release_broke_is_its_own(kit, monkeypatch):
+    """It contains the change but runs from another repo, and is down now: still not somebody else's."""
+    asked = []
+    monkeypatch.setattr(affected, "look", lambda files, roots, images=None, down=False: asked.append(down) or {"web": {}})
+    assert worker._our_services(kit.task, {}) == {"fetch", "web"} and asked == [True]
+
+    def away(*a, **k):
+        raise rw.Unreadable("docker ps")
+    monkeypatch.setattr(affected, "look", away)
+    assert worker._our_services(kit.task, {}) is None       # not known: then all are judged
 
 
 def test_the_users_release_stays_as_it_was(kit):

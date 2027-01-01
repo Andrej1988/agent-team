@@ -1418,7 +1418,10 @@ MOST_AGAIN = 2      # a live branch that keeps moving: then the user decides
 def _check_again(cx: sqlite3.Connection, task: dict, stage: dict, why: str, now: str) -> bool:
     """A release of the autopilot stopped before anything was live because the
     branch is another by now: the final review comes again, then the release,
-    which is then checked and started like any other (tasks/autorelease.py)."""
+    which is then checked and started like any other (tasks/autorelease.py).
+    Before the review the adviser and the checker, if the merge changed what
+    they had let through."""
+    from . import click_rules  # late: reads the project's config
     final = agent_roles.FINAL
     stages = _stage_rows(cx, task["id"])
     before = sum((s["summary"] or "").startswith(stage_result.MERGED_ANEW) for s in stages if s["status"] == "skipped")
@@ -1430,8 +1433,12 @@ def _check_again(cx: sqlite3.Connection, task: dict, stage: dict, why: str, now:
     goal = AGAIN_GOAL.format(files=why.removeprefix(stage_result.MERGED_ANEW).strip())
     _insert_stages(cx, task["id"], [{"role": review.id, "kind": review.kind, "goal": goal, "model": None},
                                     {k: stage[k] for k in ("role", "kind", "goal", "model")}], stage["seq"] + 1, now)
-    raw = {**json.loads(task["plan_json"] or "{}"), "max_stages": task["plan"]["max_stages"] + 2}       # not the planner's
+    found = click_rules.in_task(task["id"])
+    raw = {**json.loads(task["plan_json"] or "{}"), "wording": click_rules.wording_in_task(task["id"]),
+           "found": task["plan"]["found"] if found is None else found, "max_stages": task["plan"]["max_stages"] + 2}   # not the planner's
     _set_task(cx, task["id"], now, status="plan_ready", error=None, stop_reason=None, last_busy_kind=None, plan_json=json.dumps(raw))
+    _ask_advisor(cx, task["id"], now)
+    _checkup(cx, task["id"], now, click_rules.change_in_task(task["id"]))
     nxt = next(s for s in _stage_rows(cx, task["id"]) if s["status"] == "pending")
     _autopilot_next(cx, _task_row(cx, task["id"]), nxt, now)
     return True
@@ -2009,14 +2016,14 @@ def release_open(repos: Optional[Iterable[str]] = None) -> Optional[dict]:
 
 
 def _release_open(cx: sqlite3.Connection, repos: Optional[Iterable[str]] = None) -> Optional[dict]:
-    """The release that another one has to wait for, {task, until, asks}. One
-    that runs holds up all others. One that stopped (with a question, or until
+    """The release that another one has to wait for, {task, until, asks, since}.
+    One that runs (``since``) holds up all others. One that stopped (with a question, or until
     a time) holds up only those in its repos, whose live checkout has its code
     already: a question that waits all night must not stop everything else.
     ``repos`` None = only those that run, [] = not known, so any."""
     roles = sorted(agent_roles.CONFIRM_ROLES)
     rows = [dict(r) for r in cx.execute(
-        "SELECT s.task_id AS task, s.wait_until AS until, s.status AS status FROM task_stages s JOIN tasks t ON t.id=s.task_id "
+        "SELECT s.task_id AS task, s.wait_until AS until, s.status AS status, s.started_at AS since FROM task_stages s JOIN tasks t ON t.id=s.task_id "
         "WHERE s.status IN ('running','awaiting_input') AND t.status NOT IN ('done','closed','backlog') "
         f"AND s.role IN ({','.join('?' * len(roles))}) ORDER BY s.status='running' DESC, s.task_id", roles)]
 
@@ -2025,6 +2032,7 @@ def _release_open(cx: sqlite3.Connection, repos: Optional[Iterable[str]] = None)
     for r in rows:
         if r.pop("status") == "running":
             return {**r, "asks": False}
+        r["since"] = None
         if repos is None:
             continue
         mine, theirs = names(repos), names(_task_row(cx, r["task"])["repos"] or [])

@@ -59,6 +59,8 @@ LOCKED_LINES = (
                          r"|SCHEMA_VERSION|\buser_version\b"),
     (ERASES, r"\bDELETE\s+FROM\b|\bTRUNCATE\b|\brmtree\b"),
 )
+# On a page or in a style sheet `truncate` is a class that cuts a text short.
+_PAGE = re.compile(r"\.(css|scss|html?|j2|jinja2?|tsx|jsx|vue|svelte)$", re.I)
 
 # A skill is a guide that agents read. What it may do by itself is a setting.
 _SKILL = re.compile(r"^\.claude/skills/[^/]+/.", re.I)
@@ -83,16 +85,31 @@ _DOES = re.compile(r"\bre-?(build|creat|start|deploy)|\bdeploy|\broll(ing|ed)? ?
                    r"|\bneu ?(bau|erstell|erzeug|gebaut|gestartet)|\bALTER SYSTEM\b", re.I)
 _WHEN = re.compile(r"\b(after|before|since|until|nach|vor|seit|bis|beim)\s+((the|a|dem|den|einem|jedem)\s+)?"
                    r"(re-?start|deploy(ment)?|roll-?out|neustart)\b", re.I)
+_LOOKS = re.compile(r"\b(check|verif|confirm|make sure|ensure|watch|compare|look (at|for|into)|query|prove|report|logs?\b|prüf|kontrollier"
+                    r"|vergleich|beleg|bestätig|zeig)", re.I)
 
 
 def available() -> bool:
     return projects.current().autopilot_release
 
 
-def _click_services(goal: str) -> list[str]:
-    """The services this release restarts that the project leaves to the user (``autopilot.click_services``)."""
-    parts = [s for s in re.split(r"[.;]\s+|\n", goal or "") if _DOES.search(_WHEN.sub(" ", s))]
-    return [n for n in projects.current().autopilot_click_services if any(n.lower() in s.lower() for s in parts)]
+def _click_services(task_id: int, goal: str) -> str:
+    """What keeps this release with the user because of the services that the
+    project leaves to them (``autopilot.click_services``), "" = nothing. The
+    goal may name them in a list or a sentence of its own, so in a goal that
+    restarts something only the parts that look at a service do not count. And
+    the worker has a release renew every service that contains the change,
+    named or not: which these are the final review notes in the task's state."""
+    mine = projects.current().autopilot_click_services
+    if not mine:
+        return ""
+    names, parts = re.compile("|".join(map(re.escape, mine)), re.I), re.split(r"[.;]\s+|\n", goal or "")
+    does = [bool(_DOES.search(_WHEN.sub(" ", s))) for s in parts]
+    text = [s for s, d in zip(parts, does) if any(does) and (d or not _LOOKS.search(names.sub(" ", s)))]
+    seen = (mirror.worktree_state(task_id) or {}).get("services")
+    if hit := [n for n in mine if n.lower() in "\n".join([*text, *map(str, seen or [])]).lower()]:
+        return f"startet Dienste neu, die nur du freigibst: {', '.join(hit)}"
+    return "" if isinstance(seen, list) else "unbekannt, welche Dienste die Änderung enthalten"
 
 
 def load() -> bool:
@@ -214,6 +231,7 @@ def _diff_refusals(task_id: int, repos: set[str], confirmed: set[str]) -> list[s
         elif name and not head and line[:1] in "+-" and line and not _TEST.search(name) and not _DOC.search(name):
             if name in sql:
                 sql[name].append(line[1:])
+            line = line.replace("truncate", "") if _PAGE.search(name) else line
             for what, rx in LOCKED_LINES:
                 if re.search(rx, line, re.I) and not (what == ERASES and "erase" in confirmed and not re.search(r"\bTRUNCATE\b", line, re.I)):
                     hits.setdefault(what, name)
@@ -288,8 +306,8 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     before = [s for s in stages if s["seq"] < stage["seq"]]
     if (own := projects.current().autopilot_release_roles) and stage["role"] not in own:
         out.append(f"die Rolle {mirror._role_label(stage['role'])} startest nur du")
-    if hit := _click_services(stage.get("goal") or ""):
-        out.append(f"startet Dienste neu, die nur du freigibst: {', '.join(hit)}")
+    if kept := _click_services(task["id"], stage.get("goal") or ""):
+        out.append(kept)
     if stage["attempt"]:
         out.append("der Rollout wurde schon einmal versucht")
     again = _second_try(before)
@@ -322,9 +340,14 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     return out
 
 
+def _today(rows: list[dict], now: float) -> int:
+    """The releases of the last 24 hours. One that was put off has changed nothing."""
+    recent = [r.get("event") for r in rows if now - float(r.get("ts") or 0) < DAY_S]
+    return max(0, recent.count("releasing") - recent.count("release_held"))
+
+
 def _day_full(rows: list[dict], now: float) -> bool:
-    return (sum(r.get("event") == "releasing" and now - float(r.get("ts") or 0) < DAY_S for r in rows)
-            >= projects.current().autopilot_max_per_day)
+    return _today(rows, now) >= projects.current().autopilot_max_per_day
 
 
 def pending(task: dict, stages: list[dict], now: Optional[float] = None) -> bool:
@@ -436,12 +459,13 @@ def looked(since: float = 0.0, rows: Optional[list[dict]] = None) -> list[dict]:
     last = {(r["task"], r["seq"]): r for r in (autoclose.audit() if rows is None else rows) if r.get("event") == "looked"}
     out = []
     for (tid, seq), r in sorted(last.items(), key=lambda x: -x[1]["ts"])[:200]:
-        stages = {s["seq"]: s for s in tasks_db.list_stages(tid)}
-        s = stages.get(seq) or {}
-        done = s.get("status") in ("done", "failed")
+        s = next((s for s in tasks_db.list_stages(tid) if s["seq"] == seq), None)
+        if s is None or s["role"] not in agent_roles.CONFIRM_ROLES:     # planned anew: another stage has its number
+            continue
+        done = s["status"] in ("done", "failed")
         if max(float(r["ts"]), (autoclose._when(s.get("finished_at")) or 0.0) if done else 0.0) >= since:
             out.append({"ts": r["ts"], "task": tid, "title": r["title"], "reasons": r["reasons"],
-                        "itself": s.get("released_by") == stage_result.BY_AUTOPILOT,
+                        "itself": s["released_by"] == stage_result.BY_AUTOPILOT,
                         "ok": (s["status"] == "done" and s["verdict"] == "pass") if done else None})
     return sorted(out, key=lambda r: -r["ts"])
 
@@ -538,6 +562,5 @@ def status(cfg: dict, rows: list[dict]) -> Optional[dict]:
         task, stages = tasks_db.get_task(row["id"]), tasks_db.list_stages(row["id"])
         if task and _waiting(task, stages):
             waiting.append({"task": row["id"], "title": row["title"], "reasons": refusals(task, stages, now), "hold": held(task)})
-    recent = sum(r.get("event") == "releasing" and now - float(r.get("ts") or 0) < DAY_S for r in rows)
-    return {"on": cfg["on"] and cfg["release"], "note": cfg["release_note"], "today": recent,
+    return {"on": cfg["on"] and cfg["release"], "note": cfg["release_note"], "today": _today(rows, now),
             "per_day": projects.current().autopilot_max_per_day, "hold": _limit(rows, now), "waiting": waiting}

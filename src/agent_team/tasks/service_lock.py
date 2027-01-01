@@ -47,10 +47,11 @@ def names(raw: Any) -> list[str]:
     return list(dict.fromkeys(raw))
 
 
-def _coming(along: Any, task_id: int) -> str:
+def _coming(along: Any, task_id: int, room: int = 2400) -> str:
     """For the card: everything that a new build brings into these services
     (worker/affected.along), by task. Changes that nobody had approved for real
-    money got there with the rollout of a later task (#571)."""
+    money got there with the rollout of a later task (#571). What does not fit
+    into ``room`` characters is counted, never cut off."""
     from . import db as tasks_db  # late: it imports this module
     unclear = "Was mit dem Neubau sonst noch mitkommt, ließ sich nicht feststellen"
     if not isinstance(along, dict) or not isinstance(along.get("commits"), list) or not (along.get("since") or along.get("unknown")):
@@ -66,14 +67,21 @@ def _coming(along: Any, task_id: int) -> str:
         t = tasks_db.get_task(tid)
         rows.append(f"- #{tid} {t['title'][:120] if t else ''}" + (" (dieser Task)" if tid == task_id else ""))
     rows += other
-    out = []
+    out = [f"{unclear} für: {', '.join(map(str, along['unknown']))}."] if along.get("unknown") else []
     if along.get("since"):
         when = f"{datetime.fromisoformat(along['since']).astimezone():%d.%m. um %H:%M}"
-        out.append(f"Was mitkommt: Ein Neubau nimmt alles auf, was seit dem letzten Bau am {when} in den Code dieser Dienste kam, "
-                   "nicht nur diesen Task:\n" + "\n".join(rows[:20]) + (f"\n- … und {len(rows) - 20} weitere" if len(rows) > 20 else "")
-                   if rows else f"Was mitkommt: Seit dem letzten Bau am {when} hat sich am Code dieser Dienste nichts geändert.")
-    if along.get("unknown"):
-        out.append(f"{unclear} für: {', '.join(map(str, along['unknown']))}.")
+        if not rows:
+            out.append(f"Was mitkommt: Seit dem letzten Bau am {when} hat sich am Code dieser Dienste nichts geändert.")
+        else:
+            out.append(f"Was mitkommt: Ein Neubau nimmt alles auf, was seit dem letzten Bau am {when} in den Code dieser Dienste kam, "
+                       "nicht nur diesen Task:")
+            room -= len("\n\n".join(out)) + len("\n- … und 999 weitere")
+            shown = 0
+            for row in rows[:20]:
+                if (room := room - len(row) - 1) < 0:
+                    break
+                shown += 1
+            out[-1] = "\n".join([out[-1], *rows[:shown], *([f"- … und {len(rows) - shown} weitere"] if shown < len(rows) else [])])
     return "\n\n".join(out)
 
 
@@ -89,7 +97,7 @@ def ask(res, release: bool, task_id: int = 0, along: Any = None) -> None:
         return
     who = ", ".join(res.unlock)
     said = res.background if len(res.background) <= 2500 else res.background[:2500].rstrip() + " …"
-    res.background = "\n\n".join(x for x in (said, _coming(along, task_id)[:2400]) if x)
+    res.background = "\n\n".join(x for x in (said, _coming(along, task_id)) if x)
     res.options = [f"Freigeben: {who}", NO]
     res.option_details = [f"Öffnet die Sperre ({label}), und nur für diese Stufe: Sie darf dann genau das neu bauen, ersetzen und "
                           f"starten: {who}. Sobald sie fertig ist, ist wieder gesperrt.", _NO_DETAIL]

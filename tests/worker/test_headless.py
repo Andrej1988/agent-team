@@ -108,6 +108,27 @@ def test_a_result_can_be_asked_about_once(monkeypatch):
     assert len(client.queries) == 2 and "fertig" in done[0]
 
 
+@pytest.mark.parametrize("how", ["raise", "result", "limit"])
+def test_a_finished_result_survives_the_question_about_it(monkeypatch, how):
+    """The first answer was complete: a second turn that breaks must not turn a good release into a crashed one."""
+    class Breaks(_Client):
+        async def receive_response(self):
+            if len(self.queries) == 1:
+                async for m in super().receive_response():
+                    yield m
+                return
+            if how == "raise":
+                raise RuntimeError("API Error: 529 overloaded")
+            if how == "limit":
+                raise RuntimeError("Claude usage limit reached")
+            yield sdk.AssistantMessage(content=[sdk.TextBlock(text="# Stage result\nhalb")], model="m")
+            yield sdk.ResultMessage(subtype="error_during_execution", duration_ms=1, duration_api_ms=1, is_error=True, num_turns=1, session_id="s")
+    limits = []
+    monkeypatch.setattr(worker.tasks_api, "mark_limit_reached", lambda *a: limits.append(a))
+    client, done, failed = _run(monkeypatch, [], Breaks([RESULT]), ask_again=lambda section: "was ist mit web?")
+    assert len(client.queries) == 2 and len(done) == 1 and '"fertig"' in done[0] and "halb" not in done[0] and not failed and not limits
+
+
 def test_empty_resumed_turn_resends_the_same_message_once(monkeypatch):
     # A resumed session that answers with zero turns dropped the user's answer:
     # the same message goes again, not the generic nudge.

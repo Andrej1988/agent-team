@@ -77,16 +77,62 @@ def test_a_release_that_does_not_start(lead):
     assert standstill._releases(time.time() + 2 * DAY) is None
 
 
+def test_a_release_behind_one_that_runs_is_in_the_queue(lead):
+    first, second = ready(), ready("Suche leer")
+    sql("UPDATE tasks SET updated_at=? WHERE id IN (?, ?)", iso(4), first, second)
+    now = autorelease.tick()
+    assert now in (first, second) and standstill.tick() == []
+    sql("UPDATE task_stages SET started_at=? WHERE task_id=? AND status='running'", iso(4), now)
+    assert standstill.tick() == ["release"] and f"#{now} ist noch nicht fertig" in lead.posts[-1]["text"]
+
+
 def test_ideas_that_a_limit_holds_back(lead, monkeypatch):
     autoclose.set_start(True)
     tid = db.create_task("Preise fehlen", "d", 2, ["demo-monitoring"])["id"]
     sql("UPDATE tasks SET proposed_at=? WHERE id=?", iso(30), tid)
     assert [c["id"] for c in autostart.open_cards()["cards"]] == [tid]
-    assert standstill.tick() == []        # the lead looked at it and left it: its judgement
+    now, budget = time.time(), {"no": ""}
+    lead.ran(-100)                        # its own run is another matter
+    monkeypatch.setattr(db, "budget_gate", lambda: (not budget["no"], budget["no"]))
+
+    def looks(hours, start=now):
+        """What was said in that time; the app looks every half hour."""
+        return [(kind, i / 2) for i in range(int(hours * 2) + 1) for kind in standstill.tick(start + i * 1800)]
+    assert looks(1) == []                 # no limit: the lead left it, that is its judgement
+    budget["no"] = "Woche zu 95 % verbraucht"
+    assert looks(23) == []                # the pacer pauses now and then
+    budget["no"] = ""
+    assert looks(0, now + 23.5 * 3600) == []
+    budget["no"] = "Woche zu 95 % verbraucht"
+    assert looks(20, now + 24 * 3600) == []                   # counted anew
+    assert looks(0, now + 60 * 3600) == []                    # nobody looked for hours: what was in between is not known
+    assert looks(23.5, now + 60.5 * 3600) == [("start", 23.5)]
+    assert "95 %" in lead.posts[-1]["text"] and f"#{tid}" in lead.posts[-1]["text"]
+
+
+def test_an_idea_that_the_lead_turned_down_is_none_of_it(lead, monkeypatch):
+    autoclose.set_start(True)
     monkeypatch.setattr(db, "budget_gate", lambda: (False, "Woche zu 95 % verbraucht"))
-    assert standstill.tick() == ["start"] and "95 %" in lead.posts[-1]["text"] and f"#{tid}" in lead.posts[-1]["text"]
+    monkeypatch.setattr(standstill, "_held_since", lambda held, now: now - 2 * DAY)
+    tid = db.create_task("Preise fehlen", "d", 2, ["demo-monitoring"])["id"]
+    sql("UPDATE tasks SET proposed_at=? WHERE id=?", iso(30), tid)
+    at = db.get_task(tid)["updated_at"]
+    for look, said in (([at, 1, True], []), ([at, 1, False], ["start"]), (["2026-01-01T00:00:00", 1, True], ["start"])):
+        lead.ran(1, card_looks={str(tid): look})
+        (autoclose.root() / "audit.jsonl").unlink(missing_ok=True)
+        assert standstill.tick() == said, look
     autoclose.record("started", task=99)
-    assert standstill.tick(time.time() + DAY - 60) == []
+    assert standstill._starts(time.time()) is None
+
+
+def test_after_the_switch_the_releases_get_their_time(lead):
+    tid = ready()
+    sql("UPDATE tasks SET updated_at=? WHERE id=?", iso(10), tid)
+    autoclose.set_release(False)
+    autoclose.set_release(True)
+    assert standstill.tick() == []        # it waited ten hours for the user, and a minute for the autopilot
+    lead.ran(-24)
+    assert standstill.tick(time.time() + 4 * 3600) == ["release"] and f"#{tid}" in lead.posts[-1]["title"]
 
 
 def test_a_switch_that_the_user_turned_off_by_stopping_a_task(lead):

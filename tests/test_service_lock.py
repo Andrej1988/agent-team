@@ -149,6 +149,17 @@ def test_a_long_background_does_not_push_the_list_out(locked):
     assert "Commit 19 (r)" in card and "und 40 weitere" in card and "Mögliche Antworten" in card
 
 
+def test_a_card_that_is_full_says_what_it_leaves_out(locked):
+    tid, seq = _before_release()
+    ids = [db.create_task(f"{i} Die Bots" + " sollen bei leerem Orderbuch warten und warnen." * 2, "", 2, [])["id"] for i in range(26)]
+    db.request_next_stage(tid)
+    s = _asked(tid, seq, {"commits": [{"repo": "r", "id": str(t), "subject": f"Task #{t} Stufe 1"} for t in ids],
+                          "since": "2026-12-29T20:46:58+00:00", "unknown": ["demo-live-b"]})
+    rows = [x for x in s["background"].splitlines() if x.startswith("- #")]
+    assert 10 < len(rows) < 26 and all(x.endswith("warnen.") for x in rows) and s["background"].endswith(f"- … und {26 - len(rows)} weitere")
+    assert "nicht feststellen für: demo-live-b" in s["background"]
+
+
 def test_asked_once_more_it_is_closed_until_the_new_answer(locked):
     user, _ = locked
     tid, seq, s = asks()

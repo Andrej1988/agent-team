@@ -17,12 +17,14 @@ to projects.yaml, where agents cannot write, read anew each time:
 ``line`` is one of red_lines.TOUCHES. ``files`` / ``new_files`` match
 "<repo>/<path>"; without them a rule sees all code, but no tests and no docs.
 Of the patterns ``added``, ``removed`` (fewer such lines than before),
-``changed`` (one line each) and ``smaller``, ``larger`` (a setting's name; a
-limit that is gone counts too, and one that is new for ``larger``) one is
-enough; without any, the change of the file is. ``wording: true`` (only with
+``changed`` (one line each), ``near`` (a line right beside the change that itself
+stays as it is: the condition below a ``delete(``) and ``smaller``, ``larger``
+(a setting's name; a limit that is gone counts too, and one that is new for
+``larger``) one is enough; without any, the change of the file is. ``wording: true`` (only with
 ``legal``) marks a text that may change without the user as long as the
 adviser confirms that it is the wording alone, or a change that only helps the
-users (``wording``).
+users (``wording``); ``wording: strict`` allows only the first: in terms of use
+a shorter period can take a right away.
 
 A project whose autopilot rolls out by itself needs its entry, if only
 ``{rules: []}``: a lost file or a typo must not pass for "nothing to ask".
@@ -46,7 +48,7 @@ log = logging.getLogger("agent_team.click_rules")
 
 CUT = "…(gekürzt)…"    # workspace.diff ends so when it left something out
 UNREADABLE = "die Klick-Regeln des Projekts sind nicht lesbar"
-_PATTERNS = ("files", "new_files", "added", "removed", "changed", "smaller", "larger")
+_PATTERNS = ("files", "new_files", "added", "removed", "changed", "near", "smaller", "larger")
 PLANNED = "plan"    # ``wording`` and ``change`` of a task that has changed nothing yet
 LESS = "less:"      # before ``wording``: also says something else, which can only help the users
 
@@ -68,6 +70,7 @@ class Change:
     new: bool = False
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    hunks: list[tuple[list[str], list[str]]] = field(default_factory=list)    # lines that changed, lines around them that did not
 
     @property
     def path(self) -> str:
@@ -83,9 +86,10 @@ class Rule:
     added: Optional[re.Pattern] = None
     removed: Optional[re.Pattern] = None
     changed: Optional[re.Pattern] = None
+    near: Optional[re.Pattern] = None
     smaller: Optional[re.Pattern] = None
     larger: Optional[re.Pattern] = None
-    wording: bool = False
+    wording: str = ""       # "" = no text of that kind, "favour" (true in the file), "strict"
 
 
 @dataclass(frozen=True)
@@ -106,12 +110,13 @@ def parse(cfg: object) -> Rules:
         texts = {k: v for k, v in r.items() if k != "wording"} if isinstance(r, dict) else {}
         if set(texts) - {"line", "what", *_PATTERNS} or not texts or any(not isinstance(v, str) or not v for v in texts.values()):
             raise ValueError(f"click rule not understood: {r!r}")
-        if r.get("wording", False) not in (True, False) or r.get("wording") and r.get("line") != "legal":
-            raise ValueError(f"wording: true goes only with line: legal: {r!r}")
+        wording = {False: "", True: "favour", "strict": "strict"}.get(r.get("wording", False))
+        if wording is None or wording and r.get("line") != "legal":
+            raise ValueError(f"wording is true or strict and goes only with line: legal: {r!r}")
         if r.get("line") not in red_lines.TOUCHES or not r.get("what") or not set(r) & set(_PATTERNS):
             raise ValueError(f"a click rule needs line ({', '.join(red_lines.TOUCHES)}), what and a pattern: {r!r}")
         try:
-            out.append(Rule(r["line"], r["what"], wording=bool(r.get("wording")), **{k: re.compile(r[k], re.I) for k in _PATTERNS if k in r}))
+            out.append(Rule(r["line"], r["what"], wording=wording, **{k: re.compile(r[k], re.I) for k in _PATTERNS if k in r}))
         except re.error as e:
             raise ValueError(f"click rule {r['what']!r}: {e}") from None
     return Rules(tuple(out), str(cfg.get("advisor") or ""), str(cfg.get("checker") or ""))
@@ -165,12 +170,17 @@ def read(diff: str) -> list[Change]:
             continue
         elif line.startswith("@@"):
             head = False
+            cur.hunks.append(([], []))
         elif head:
             cur.new = cur.new or line.startswith("new file mode ")
         elif line[:1] == "+":
             cur.added.append(line[1:])
+            cur.hunks[-1][0].append(line[1:])
         elif line[:1] == "-":
             cur.removed.append(line[1:])
+            cur.hunks[-1][0].append(line[1:])
+        elif line[:1] == " ":
+            cur.hunks[-1][1].append(line[1:])
     return out
 
 
@@ -196,7 +206,7 @@ def _moved_by(rx: re.Pattern, gone: list[str], come: list[str], up: bool) -> boo
     return False
 
 
-def _matches(rule: Rule, c: Change, gone: list[str], come: list[str]) -> bool:
+def _matches(rule: Rule, c: Change, gone: list[str], come: list[str], beside: list[str]) -> bool:
     names = [f"{c.repo}/{p}" for p in c.paths]
     if rule.new_files and not (c.new and any(rule.new_files.search(n) for n in names)):
         return False
@@ -204,12 +214,13 @@ def _matches(rule: Rule, c: Change, gone: list[str], come: list[str]) -> bool:
         return False
     if not rule.files and not rule.new_files and not hosts.code(c.path):
         return False
-    lines = (rule.added, rule.removed, rule.changed, rule.smaller, rule.larger)
+    lines = (rule.added, rule.removed, rule.changed, rule.near, rule.smaller, rule.larger)
     if not any(lines):
         return True
     return bool(rule.added and any(rule.added.search(x) for x in come)
                 or rule.removed and sum(bool(rule.removed.search(x)) for x in gone) > sum(bool(rule.removed.search(x)) for x in come)
                 or rule.changed and any(rule.changed.search(x) for x in (*come, *gone))
+                or rule.near and any(rule.near.search(x) for x in beside)
                 or rule.smaller and _moved_by(rule.smaller, gone, come, up=False)
                 or rule.larger and _moved_by(rule.larger, gone, come, up=True))
 
@@ -230,8 +241,12 @@ def in_changes(changes: list[Change], rules: Iterable[Rule]) -> list[Hit]:
         def left(lines: list[str], moved: set[str]) -> list[str]:
             rest = [x for x in lines if " ".join(x.split()) not in moved]
             return [hosts.without_comment(x) for x in rest] if hosts.code(c.path) else rest
-        far, near = in_repo[c.repo], _moved([c])
-        wide, strict = (left(c.removed, far), left(c.added, far)), (left(c.removed, near), left(c.added, near))
+
+        def look(moved: set[str]) -> tuple[list[str], list[str], list[str]]:
+            """What is gone, what came, and what stands beside a real change."""
+            return left(c.removed, moved), left(c.added, moved), [
+                x for changed, around in c.hunks if any(y.strip() for y in left(changed, moved)) for x in left(around, set())]
+        wide, strict = look(in_repo[c.repo]), look(_moved([c]))
         for rule in rules:
             if (rule.line, rule.what) not in out and _matches(rule, c, *(strict if rule.line == "legal" else wide)):
                 out[rule.line, rule.what] = Hit(rule.line, rule.what, c.path)
@@ -254,12 +269,12 @@ def found(diff: str, state: dict) -> list[Hit]:
 
 def _says(c: Change, rule: Rule) -> Optional[str]:
     """"" = the text states the same facts as before, LESS = periods in it are
-    new or shorter, None = something else is different (legal_facts.compare). Of
-    a rule that names lines, only those count."""
+    new or shorter, None = something else is different (legal_facts.compare), or
+    shorter is no favour here. Of a rule that names lines, only those count."""
     rx = [r for r in (rule.added, rule.removed, rule.changed) if r]
     old, new = ([x if not rx or any(r.search(x) for r in rx) else "." for x in lines] for lines in (c.removed, c.added))
     less = legal_facts.compare(old, new)
-    return None if less is None else LESS if less else ""
+    return None if less is None or less and rule.wording == "strict" else LESS if less else ""
 
 
 def legal_texts(diff: str) -> set[str]:

@@ -19,17 +19,11 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .docker_gc import Runner, Unreadable, _call, _inspect, _run
-from .release_watch import LABEL, services
+from .release_watch import LABEL, _time, services
 
 SHOWN = 60      # rows in the prompt
 SETTINGS_RE = re.compile(r"(^|/)(\.git\w+|\.dockerignore|\.env[\w.-]*|(docker-)?compose[\w.-]*\.ya?ml)$")
-
-
-def _time(raw: str) -> float:
-    try:
-        return datetime.fromisoformat(raw).timestamp()
-    except (TypeError, ValueError):
-        return 0.0
+TAKEN_BACK = "der Live-Ordner steht nicht mehr auf dem Stand von damals (zurückgesetzt oder umgeschrieben)"
 
 
 def rel(path: str, roots: Iterable[str]) -> Optional[str]:
@@ -42,8 +36,14 @@ def rel(path: str, roots: Iterable[str]) -> Optional[str]:
     return None
 
 
-def _built_from(key: tuple[str, str, str], run: Runner) -> dict[str, list[str]]:
-    """service -> its build folders. Nothing is filled in: the output would hold
+def _image(ref: str) -> str:
+    """An image's name as docker compares it."""
+    return ref if "@" in ref or ":" in ref.rsplit("/", 1)[-1] else f"{ref}:latest"
+
+
+def _built_from(key: tuple[str, str, str], run: Runner) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """(every service -> its build folders, every image name that is built here
+    -> the folders it is built from). Nothing is filled in: the output would hold
     the passwords of the ``.env`` file, and a missing variable would be an error."""
     project, folder, files = key
     out = _call(run, ["docker", "compose", "-p", project, "--project-directory", folder,
@@ -52,10 +52,44 @@ def _built_from(key: tuple[str, str, str], run: Runner) -> dict[str, list[str]]:
     try:
         cfg = json.loads(out)["services"]
         builds = {name: s.get("build") or {} for name, s in cfg.items()}
-        return {name: [p for p in (b.get("context"), *(b.get("additional_contexts") or {}).values()) if p]
-                for name, b in builds.items() if b}
+        folders = {name: [p for p in (b.get("context"), *(b.get("additional_contexts") or {}).values()) if p] for name, b in builds.items()}
+        images: dict[str, list[str]] = {}
+        for name in builds:
+            if folders[name]:
+                images.setdefault(_image(cfg[name].get("image") or f"{project}-{name}"), []).extend(folders[name])
+        return folders, images
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise Unreadable(f"compose {project}: {type(e).__name__}") from e
+
+
+class _Builds:
+    """What the images of the running services are built from; every compose file is read once."""
+
+    def __init__(self, running: Iterable[dict], run: Runner):
+        self.running, self.run = list(running), run
+        self.files: dict[tuple, Optional[dict[str, list[str]]]] = {}
+        self.images: dict[str, list[str]] = {}
+
+    def _read(self, s: dict) -> Optional[dict[str, list[str]]]:
+        key = (s["project"], s["dir"], s["files"])
+        if key not in self.files:
+            try:
+                self.files[key], images = _built_from(key, self.run)
+            except Unreadable:
+                self.files[key], images = None, {}
+            for name, folders in images.items():
+                self.images.setdefault(name, []).extend(folders)
+        return self.files[key]
+
+    def of(self, s: dict) -> Optional[list[str]]:
+        """[] = nothing of this project; None = its compose file is not
+        readable or no longer knows the service."""
+        own = self._read(s)
+        if own and own.get(s["service"]):
+            return own[s["service"]]
+        for other in self.running:      # it only says ``image:``, and another service builds that
+            self._read(other)
+        return self.images.get(_image(s["ref"])) or (None if own is None or s["service"] not in own else [])
 
 
 def locked(name: str) -> bool:
@@ -66,32 +100,27 @@ def locked(name: str) -> bool:
     return hit[0] and not hit[1]
 
 
-def look(files: dict[str, str], roots: Iterable[str], images: Optional[dict] = None, run: Runner = _run) -> dict[str, dict]:
+def look(files: dict[str, str], roots: Iterable[str], images: Optional[dict] = None, run: Runner = _run,
+         down: bool = False) -> dict[str, dict]:
     """container name -> {why, old, locked} of every running service that
     contains one of ``files`` (path below the project's folder -> since when it
     is live). ``old`` = it still runs without it. ``images``: what the services
-    ran on before the change came; a cached build is as old as its layers."""
+    ran on before the change came; a cached build is as old as its layers.
+    ``down``: also those that do not run."""
     roots, images = [r for r in roots if r], images or {}
-    running = {n: s for n, s in services(roots, run).items() if s["status"] in ("running", "restarting")}
+    running = {n: s for n, s in services(roots, run).items() if down or s["status"] in ("running", "restarting")}
     # A compose file says how services run, not what: which of them it changes is the goal's business.
     settings = {rel(f, roots) for s in running.values() for f in s["files"].split(",")}
     files = {f: t for f, t in files.items() if f not in settings and not SETTINGS_RE.search(f)}
     if not files:
         return {}
-    built: dict[tuple, Optional[dict]] = {}
-    for s in running.values():
-        key = (s["project"], s["dir"], s["files"])
-        if key not in built:
-            try:
-                built[key] = _built_from(key, run)
-            except Unreadable:
-                built[key] = None       # then the whole folder counts
+    builds = _Builds(running.values(), run)
     made = {i["Id"]: _time(i["Created"]) for i in _inspect(run, ["image"], sorted({s["image"] for s in running.values()}))} if running else {}
     out: dict[str, dict] = {}
     new: dict[str, set[str]] = {}
     for name, s in running.items():
-        known = built[(s["project"], s["dir"], s["files"])]
-        folders = [s["dir"]] if known is None else known.get(s["service"], [])
+        folders = builds.of(s)
+        folders = [s["dir"]] if folders is None else folders      # not known: then the whole folder counts
         why, old = "", False
 
         def since(places: Iterable[str]) -> float:
@@ -133,37 +162,64 @@ def along(names: Iterable[str], roots: Iterable[str], here: str, run: Runner = _
     """What a new build of these containers brings with it: every commit that
     came into their build folders and mounts since the image they run on was
     made, whichever task it is from. ``commits``: {repo, id, subject};
-    ``since``: their oldest image; ``unknown``: the ones that cannot be told.
-    ``here``: the project's folder as this process sees it."""
+    ``since``: their oldest image; ``unknown``: the ones that cannot be told;
+    ``heads``: where these places stand now, for ``came``. ``here``: the
+    project's folder as this process sees it."""
     roots = [r for r in roots if r]
-    running, commits, since, unknown = services(roots, run), {}, [], []
+    running, commits, heads, since, unknown = services(roots, run), {}, {}, [], []
+    builds = _Builds(running.values(), run)
     for name in names:
         try:
             s = running[name]
+            built = builds.of(s)
+            folders = [s["dir"]] if built is None else built
+            places = {p for x in (*folders, *s["binds"], *s["files"].split(",")) if x and (p := rel(x, roots)) is not None}
+            found = {p: at for p in sorted(places) if (at := _repo(Path(here) / p))}
+            for p, (git, _) in found.items():
+                heads[p] = _call(run, [*git, "rev-parse", "HEAD"]).strip()
+            if built is None:
+                raise Unreadable(f"compose file of {name}")
             made = _time(_inspect(run, ["image"], [s["image"]])[0]["Created"])
-            built = _built_from((s["project"], s["dir"], s["files"]), run).get(s["service"], [])
-            places = {p for x in (*built, *s["binds"], *s["files"].split(",")) if x and (p := rel(x, roots)) is not None}
-            for p in sorted(places):
-                commits.update(_commits(Path(here) / p, made, run))
+            for git, what in found.values():
+                commits.update(_log(git, what, _then(git, made, run), run))
             since.append(made)
         except (Unreadable, LookupError):
             unknown.append(name)
-    return {"commits": list(commits.values()), "unknown": unknown,
+    return {"commits": list(commits.values()), "unknown": unknown, "heads": heads,
             "since": datetime.fromtimestamp(min(since), timezone.utc).isoformat(timespec="seconds") if since else ""}
 
 
-def _commits(place: Path, made: float, run: Runner) -> dict[str, dict]:
-    """The reflog knows what the live checkout held at that time."""
+def came(heads: dict[str, str], here: str, run: Runner = _run) -> list[dict]:
+    """The commits that came into these places of the live checkout since
+    ``along`` noted where they stood, whatever became of the containers."""
+    out: dict[str, dict] = {}
+    for p, head in heads.items():
+        if at := _repo(Path(here) / p):
+            out.update(_log(*at, head, run))
+    return list(out.values())
+
+
+def _repo(place: Path) -> Optional[tuple[list[str], str]]:
+    """(git in the folder of ``place``, its name there)."""
     folder, what = (place, ".") if place.is_dir() else (place.parent, place.name)
-    if not folder.is_dir():
-        return {}
-    git = ["git", "-C", str(folder)]
-    top = _call(run, [*git, "rev-parse", "--show-toplevel"]).strip()
-    r = run([*git, "rev-parse", f"HEAD@{{{datetime.fromtimestamp(made, timezone.utc):%Y-%m-%d %H:%M:%S} +0000}}"])
+    return (["git", "-C", str(folder)], what) if folder.is_dir() else None
+
+
+def _then(git: list[str], when: float, run: Runner) -> str:
+    """What the live checkout held at that time: its reflog knows."""
+    r = run([*git, "rev-parse", f"HEAD@{{{datetime.fromtimestamp(when, timezone.utc):%Y-%m-%d %H:%M:%S} +0000}}"])
     if r.returncode or "only goes back to" in (r.stderr or ""):
-        raise Unreadable(f"reflog of {top}")
-    rows = _call(run, [*git, "log", "--no-merges", "--format=%H%x09%s", f"{r.stdout.strip()}..HEAD", "--", what]).splitlines()
-    return {sha: {"repo": Path(top).name, "id": sha[:12], "subject": subject[:200]} for sha, _, subject in (x.partition("\t") for x in rows)}
+        raise Unreadable(f"reflog in {git[2]}")
+    return r.stdout.strip()
+
+
+def _log(git: list[str], what: str, old: str, run: Runner) -> dict[str, dict]:
+    top = Path(_call(run, [*git, "rev-parse", "--show-toplevel"]).strip()).name
+    rows = _call(run, [*git, "log", "--no-merges", "--format=%H%x09%s", f"{old}..HEAD", "--", what]).splitlines()
+    out = {sha: {"repo": top, "id": sha[:12], "subject": subject[:200]} for sha, _, subject in (x.partition("\t") for x in rows)}
+    if run([*git, "merge-base", "--is-ancestor", old, "HEAD"]).returncode:
+        out[old] = {"repo": top, "id": old[:12], "subject": TAKEN_BACK}
+    return out
 
 
 def left(seen: dict[str, dict], reasons: dict[str, str]) -> dict[str, dict]:

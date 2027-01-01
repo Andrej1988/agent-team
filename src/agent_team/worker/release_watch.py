@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -26,7 +27,15 @@ SETTLE_S = 60.0      # a service that falls over does so in the first minute
 HEALTH_S = 240.0     # and one with a health check gets this long
 STEP_S = 10.0
 STARTING = "wird nicht gesund"
-BY_DESIGN = 3        # a container that has started anew this often before the release does so by itself
+BY_DESIGN = 3        # a container that has started anew this often before the release,
+PER_HOUR = 1.0       # and at least so often an hour, does so by itself
+
+
+def _time(raw: str) -> float:
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _under(path: str, roots: Iterable[str]) -> bool:
@@ -49,7 +58,7 @@ def services(roots: Iterable[str], run: Runner = _run) -> dict[str, dict]:
         out[c["Name"].lstrip("/")] = {
             "id": c["Id"], "image": c["Image"], "ref": c["Config"]["Image"], "status": st.get("Status"),
             "health": (st.get("Health") or {}).get("Status"), "restarts": int(c.get("RestartCount") or 0),
-            "started": st.get("StartedAt"),
+            "started": st.get("StartedAt"), "age": max(0.0, time.time() - made) if (made := _time(c.get("Created"))) else 0.0,
             # An init folder is read once, when the database is made.
             "binds": [m["Source"] for m in c.get("Mounts") or [] if m.get("Type") == "bind"
                       and not str(m.get("Destination")).startswith("/docker-entrypoint-initdb.d")],
@@ -111,6 +120,13 @@ def _save(path: Path, snap: dict) -> None:
     tmp.replace(path)
 
 
+def _by_itself(b: dict) -> float:
+    """Restarts a second of a container whose job ends and starts anew; 0 = it
+    should run through, however often it fell over in its long life."""
+    rate = b["restarts"] / b["age"] if b.get("age") else 0.0
+    return rate if b["restarts"] >= BY_DESIGN and rate * 3600 >= PER_HOUR else 0.0
+
+
 def problems(before: dict[str, dict], now: dict[str, dict]) -> dict[str, str]:
     """Services that ran before and do not run properly now. "starting" is one
     until its time is up (``settled``)."""
@@ -119,34 +135,48 @@ def problems(before: dict[str, dict], now: dict[str, dict]) -> dict[str, str]:
         if b["status"] != "running":
             continue
         n, same = now.get(name), name in now and now[name]["id"] == b["id"]
-        by_design = b["restarts"] >= BY_DESIGN      # its job ends and starts anew
+        rate = _by_itself(b)
+        most = float("inf") if rate and same else 1 + 2 * rate * n["age"] if rate and n else b["restarts"] if same else 0
         if n is None:
             out[name] = "fehlt"
-        elif n["status"] != "running" and not (by_design and n["status"] == "restarting"):
+        elif n["status"] != "running" and not (rate and n["status"] == "restarting"):
             out[name] = f"läuft nicht ({n['status']})"
-        elif n["restarts"] > (float("inf") if by_design and same else BY_DESIGN - 1 if by_design else b["restarts"] if same else 0):
+        elif n["restarts"] > most:
             out[name] = "startet immer wieder neu"
         elif n["health"] in ("unhealthy", "starting") and b["health"] != n["health"]:
             out[name] = "meldet sich krank" if n["health"] == "unhealthy" else STARTING
     return out
 
 
-def settled(before: dict[str, dict], roots: Iterable[str], run: Runner = _run,
-            sleep: Callable[[float], None] = time.sleep) -> tuple[dict[str, dict], dict[str, str]]:
-    """(services, problems) once every new container had time to fall over."""
-    waited, tries = 0.0, 3
-    while True:
+def _patient(ask: Callable, sleep: Callable[[float], None]):
+    """Docker (or its proxy) may be away for a moment."""
+    for _ in range(2):
         try:
-            now = services(roots, run)
-        except Unreadable:      # docker (or its proxy) may be away for a moment
-            tries -= 1
-            if not tries:
-                raise
+            return ask()
+        except Unreadable:
             sleep(STEP_S)
-            continue
+    return ask()
+
+
+def _too_few(own: dict[str, int], run: Runner, sleep: Callable[[float], None]) -> dict[str, str]:
+    """Services that run less than half the containers again that they had started themselves."""
+    if not any(n > 1 for n in own.values()):
+        return {}
+    now = _patient(lambda: self_started(run), sleep)
+    return {f"{project} (von selbst gestartet)": f"nur noch {now.get(project, 0)} von {n} Containern"
+            for project, n in own.items() if n > 1 and now.get(project, 0) < n / 2}
+
+
+def settled(before: dict[str, dict], roots: Iterable[str], run: Runner = _run, sleep: Callable[[float], None] = time.sleep,
+            ours: Optional[set] = None) -> tuple[dict[str, dict], dict[str, str]]:
+    """(services, problems) once every new container had time to fall over. A
+    service outside ``ours`` gets the long wait: somebody may be replacing it."""
+    waited = 0.0
+    while True:
+        now = _patient(lambda: services(roots, run), sleep)
         bad = problems(before, now)
         fresh = any(n in now and now[n]["id"] != b["id"] for n, b in before.items())
-        booting = bool(bad) and set(bad.values()) == {STARTING}
+        booting = bool(bad) and all(why == STARTING or ours is not None and n not in ours for n, why in bad.items())
         if (waited >= SETTLE_S and not booting) or waited >= HEALTH_S or (not fresh and not bad):
             return now, bad
         sleep(STEP_S)
@@ -164,11 +194,12 @@ def _put_back(name: str, b: dict, run: Runner) -> None:
                 "up", "-d", "--no-deps", "--no-build", "--force-recreate", b["service"]])
 
 
-def rollback(snap: dict, now: dict[str, dict], bad: dict[str, str], run: Runner = _run) -> tuple[list[str], list[str]]:
+def rollback(snap: dict, now: dict[str, dict], bad: dict[str, str], run: Runner = _run,
+             ours: Optional[set] = None) -> tuple[list[str], list[str]]:
     """(put back, errors). A service whose image is the old one is left alone,
-    unless it is gone."""
+    unless it is gone and one of ``ours``: another one somebody took away."""
     before, done, errors = snap["before"], [], []
-    todo = [*changed(before, now), *(n for n in bad if n in before and n not in now)]
+    todo = [*changed(before, now), *(n for n in bad if n in before and n not in now and (ours is None or n in ours))]
     for name in todo:
         try:
             _put_back(name, before[name], run)
@@ -189,19 +220,18 @@ def finish(path: Path, roots: Iterable[str], outcome: str, run: Runner = _run,
            sleep: Callable[[float], None] = time.sleep, ours: Optional[Iterable[str]] = None) -> dict:
     """After the agent's turn. ``outcome``: its verdict, or "crashed". ``ours``:
     the services this release may have changed (None = unknown, then all); what
-    somebody else rolled out meanwhile is neither judged nor put back.
+    somebody else rolled out meanwhile is neither judged nor put back. One that
+    nobody rolled out but that fell over counts whoever owns it: this release may
+    have done that.
     {ok, text, rolled_back}; ``ok`` False = the release counts as failed."""
-    roots = list(roots)
+    roots, ours = list(roots), None if ours is None else set(ours)
     try:
         snap = json.loads(path.read_text(encoding="utf-8"))
-        before = snap["before"]
-        now, bad = settled(before, roots, run, sleep)
-        theirs = [] if ours is None else [n for n in changed(before, now) if n not in set(ours)]
+        before, own = snap["before"], snap.get("own") or {}
+        now, bad = settled(before, roots, run, sleep, ours)
+        theirs = [] if ours is None else [n for n in changed(before, now) if n not in ours]
         before = snap["before"] = {n: b for n, b in before.items() if n not in theirs}
-        bad = {n: why for n, why in bad.items() if n not in theirs}
-        for project, n in (snap.get("own") or {}).items():
-            if n > 1 and (left := self_started(run).get(project, 0)) < n / 2:
-                bad[f"{project} (von selbst gestartet)"] = f"nur noch {left} von {n} Containern"
+        bad = {**{n: why for n, why in bad.items() if n not in theirs}, **_too_few(own, run, sleep)}
     except (OSError, ValueError, KeyError, Unreadable) as e:
         return {"ok": False, "rolled_back": [], "text": f"Ob alle Dienste laufen, ließ sich nicht prüfen: {e}. "
                                                         "Es wurde nichts zurückgesetzt."}
@@ -212,11 +242,11 @@ def finish(path: Path, roots: Iterable[str], outcome: str, run: Runner = _run,
         else:
             _save(path, {**snap, "left": {n: s["image"] for n, s in now.items()}})
         return {"ok": True, "rolled_back": [], "text": "Alle Dienste laufen."}
-    done, errors = rollback(snap, now, bad, run)
+    done, errors = rollback(snap, now, bad, run, ours)
     text = [f"Nach dem Rollout: {said}." if said else "Der Rollout ist nicht bestanden, die Dienste liefen aber."]
     if done:
         try:
-            left = settled({n: {**before[n], "id": ""} for n in before}, roots, run, sleep)[1]
+            left = settled({n: {**b, "id": ""} if n in done else b for n, b in before.items()}, roots, run, sleep)[1] | _too_few(own, run, sleep)
         except Unreadable as e:
             left = {"Prüfung": str(e)}
         text.append(f"Zurück auf dem alten Stand: {', '.join(done)}.")

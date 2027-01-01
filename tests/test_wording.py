@@ -21,6 +21,7 @@ demo:
   advisor: legal
   rules:
     - {line: legal, wording: true, what: Rechtstext, files: 'web/(privacy|imprint)\.html$'}
+    - {line: legal, wording: strict, what: Bedingungen, files: 'web/contract\.html$'}
     - {line: legal, wording: true, what: Hinweis, files: 'web/.*\.(html|js)$', changed: 'no guarantee|we store'}
     - {line: legal, what: Werbung, files: 'web/.*\.html$', added: 'sponsored'}
     - {line: source, what: neue Quelle, new_files: 'src/sources/[^/]+\.py$'}
@@ -112,6 +113,46 @@ P = "web/privacy.html"
 def test_what_a_text_states(on, texts, change, may):  # noqa: F811
     name = click_rules.wording(change)
     assert ("less" if name.startswith(click_rules.LESS) else bool(name)) == may
+
+
+@pytest.mark.parametrize("old,new,may", [
+    # Every number in words, with something between it and its unit, in any spelling.
+    ("nach vierzig Tagen", "nach fünfzig Tagen", False), ("nach vierzig Tagen", "nach neunzig Tagen", False),
+    ("nach fünfundvierzig Tagen", "nach neunundneunzig Tagen", False), ("nach neunzehn Monaten", "nach dreizehn Monaten", "less"),
+    ("nach hundertachtzig Tagen", "nach hundertneunzig Tagen", False), ("nach dreissig Tagen", "nach 30 Tagen", True),
+    ("after forty-five days", "after ninety-five days", False), ("nach sechs vollen Monaten", "nach sechs vollen Jahren", False),
+    ("nach sechs Monaten", "nach sechs vollen Monaten", True), ("nach 30 Kalendertagen", "nach 30 Kalendermonaten", False),
+    ("nach 30 Kalendertagen", "nach 30 Werktagen", False), ("nach 6 (sechs) Monaten", "nach 6 (sechs) Jahren", False),
+    ("nach 30 Tagen", "nach 1.000 Tagen", False), ("nach 1.000 Tagen", "nach 1000 Tagen", True), ("nach 6 Std.", "nach 6 Wo.", False),
+    ("sechs Mo&shy;nate", "zwölf Mo&shy;nate", False), ("eine dreimonatige Frist", "eine viermonatige Frist", False),
+    ("wöchentlich gelöscht", "monatlich gelöscht", False), ("monatlich gelöscht", "täglich gelöscht", "less"),
+    # Turned round.
+    ("höchstens 7 Tage", "länger als 7 Tage", False), ("höchstens 7 Tage", "nicht länger als 7 Tage", True),
+    ("bis zu 30 Tage", "über 30 Tage", False), ("bis zu 30 Tage", "ab 30 Tagen", False), ("Listen über 30 Tage", "Über 30 Tage reichen Listen", True),
+    ("Sicherungen &le; 3 Monate", "Sicherungen &ge; 3 Monate", False), ("spätestens nach 12 Monaten", "nicht vor 12 Monaten", False),
+    ("ab 16 Jahren", "ab 13 Jahren", False), ("mindestens 30 Tage", "mindestens 7 Tage", False), ("frühestens nach 30 Tagen", "nach frühestens 30 Tagen", True),
+    ("30 Tage", "30 Tage, danach zeitlich unbeschränkt", False), ("30 Tage", "30 Tage und danach, solange dein Konto besteht", False), ("solange du ein Konto hast", "bis du dein Konto löschst", True),
+    ("Fotos speichern wir nicht.", "Fotos speichern wir 7 Tage.", False), ("Wir speichern keine Fotos.", "Fotos speichern wir nicht.", True),
+    # A unit without a number.
+    ("bis zum Ende des Tages", "bis zum Ende des Jahres", False), ("bis Monatsende", "bis Jahresende", False),
+    ("nach drei Jahren", "nach drei Jahren zum Jahresende", False), ("am selben Tag", "noch am selben Tag", True),
+    # At once is a period of no hours, where something is stored or deleted.
+    ("Fotos löschen wir sofort.", "Fotos löschen wir nach 30 Tagen.", False), ("Fotos löschen wir unverzüglich.", "Fotos löschen wir.", False),
+    ("Fotos löschen wir direkt nach dem Auslesen.", "Fotos löschen wir 14 Tage nach dem Auslesen.", False),
+    ("Fotos löschen wir nach 30 Tagen.", "Fotos löschen wir sofort.", "less"), ("Du kannst loslegen.", "Du kannst sofort loslegen.", True),
+    # Addresses without an @ or a scheme.
+    ("post(at)a-shop.test", "post(at)b-shop.test", False), ("siehe a-shop.de", "siehe b-shop.de", False),
+])
+def test_periods_in_every_form(on, texts, old, new, may):  # noqa: F811
+    name = click_rules.wording(patch(P, "-" + old, "+" + new))
+    assert ("less" if name.startswith(click_rules.LESS) else bool(name)) == may
+
+
+def test_in_the_terms_a_shorter_period_is_no_favour(on, texts):  # noqa: F811
+    for path, less in ((P, True), ("web/contract.html", False)):
+        assert click_rules.wording(patch(path, "-Es gilt eine Frist von vier Wochen.", "+Eine Frist von 4 Wochen gilt."))
+        shorter = click_rules.wording(patch(path, "-Es gilt eine Frist von vier Wochen.", "+Es gilt eine Frist von einer Woche."))
+        assert shorter.startswith(click_rules.LESS) if less else shorter == ""
 
 
 def test_the_name_of_a_change(on, texts):  # noqa: F811

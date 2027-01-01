@@ -65,6 +65,23 @@ def test_a_shorter_period_is_found_in_the_change(checked):
     assert roles_of(tid)[1][1:] == ("security", "running")
 
 
+NEAR = click_rules.parse({"rules": [{"line": "erase", "what": "x", "files": r"\.py$", "near": r"\bdelete\("}]}).rules
+
+
+@pytest.mark.parametrize("lines,hit", [
+    # The condition of a deletion, whose own line stays as it is.
+    ((" db.execute(delete(Feedback).where(", "-    Feedback.done_at < now - KEEP))", "+    Feedback.done_at > now - KEEP))"), True),
+    # A comment, an empty line, a line that only moved.
+    ((" db.execute(delete(Feedback).where(", "-    # old", "+    # new", "+", "+   "), False),
+    (("-    rows = session.scalars(select(Feedback).where(MINE))", " x = 1", "@@ -9 +9 @@", " delete(Feedback)",
+      "+    rows = session.scalars(select(Feedback).where(MINE))"), False),
+    # In another place of the file.
+    ((" db.execute(delete(Feedback))", " y = 2", "@@ -90 +90 @@", " x = 1", "-a = 1", "+a = 2"), False),
+])
+def test_what_stands_beside_a_deletion(lines, hit):
+    assert bool(click_rules.in_changes(click_rules.read(patch("src/feedback.py", *lines)), NEAR)) == hit
+
+
 def test_only_when_all_is_built_and_again_after_another_change(checked):
     tid = started()
     plan(tid, ["erase"], stages=[WORK[0], WORK[0], *WORK[1:]])
@@ -145,6 +162,17 @@ def test_goes_live_by_itself_and_says_so(on, rules, monkeypatch):  # noqa: F811
 def test_what_stays_the_users_click(on, rules, over, reason):  # noqa: F811
     rules(RULES)
     assert reason in why(confirmed(**over))
+
+
+@pytest.mark.parametrize("path,line,hit", [
+    ("web/list.html", '+  <span class="block truncate">{{ r.title }}</span>', False), ("web/app.css", "+.truncate{overflow:hidden}", False),
+    ("web/List.tsx", '+  <p className="truncate">', False), ("web/list.html", "+  TRUNCATE receipts", True), ("web/list.html", "+  delete from receipts", True),
+    ("src/x.py", "+  handle.truncate()", True), ("src/x.py", '+  cx.execute("truncate receipts")', True), ("tools/x.sh", "+  psql -c 'truncate receipts'", True)])
+def test_a_text_cut_short_on_a_page_is_no_deletion(on, path, line, hit):  # noqa: F811
+    """`truncate` is a style class there: every rebuilt style sheet was the user's click."""
+    tid = ready()
+    diff(tid, patch(path, line))
+    assert ("Löschen von Daten" in why(tid)) is hit
 
 
 def test_a_change_after_the_word_stays_the_users(on, rules):  # noqa: F811

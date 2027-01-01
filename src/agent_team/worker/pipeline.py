@@ -839,6 +839,11 @@ def build_cut_prompt(tid: int, stage: dict, answer: str, *, release: bool, fresh
     return "\n".join(lines)
 
 
+# Behind the user's answer when the worker had to ask something itself first (worker._more_than_agreed).
+ASKED_BETWEEN = """[Before you could go on, the app asked the user on its own: since their go-ahead more had come into the code of
+the services they had opened. Their answer to that: {answer}]"""
+
+
 def build_resume_prompt(stage: dict, answer: str, *, fresh: bool) -> str:
     """Continuation after the user answered a needs_input. `fresh=False`
     resumes the same agent session (Claude only): the answer is enough.

@@ -647,6 +647,24 @@ async def _run_agent_session(
     # than sniffing assistant text, which is why it is checked first below.
     result_meta: dict[str, object] = {}
     saved_sid, spoke = None, False
+    first: str | None = None        # the result as it was before ``ask_again`` asked about it
+
+    async def hand_in(section: str, full: str) -> tuple[str | None, str]:
+        try:
+            await asyncio.to_thread(complete_fn, tid, section)
+            await _safe_append(tid, kind, _event(complete_label, **{complete_field: len(section)}))
+            log.info("%sd task #%s (%d chars)", kind, tid, len(section))
+            return section, full
+        except Exception as e:
+            log.exception("[task %s] %s complete POST failed", tid, kind)
+            await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {e}"))
+            if _stays_running(kind, e):
+                return section, full
+            try:
+                await asyncio.to_thread(fail_fn, tid, str(e))
+            except Exception:
+                pass
+            return None, full
     client = ClaudeSDKClient(options=options)
     try:
         await client.connect()
@@ -748,8 +766,10 @@ async def _run_agent_session(
             cut_off = result_meta.get("is_error") or _limit_phrase_in_text(so_far, final_text_parts[-1] if final_text_parts else "")
             if ask_again and not asked and not cut_off and require_marker and require_marker in so_far:
                 asked = True
-                pending = await asyncio.to_thread(ask_again, extract(so_far) or "")
+                section = extract(so_far) or ""
+                pending = await asyncio.to_thread(ask_again, section)
                 if pending:
+                    first = section
                     log.info("[task %s] %s: asked about its result once", tid, kind)
                     await _safe_append(tid, kind, _event("user_reply", text=pending))
             elif require_marker and not nudged and not cut_off and require_marker not in so_far:
@@ -759,6 +779,9 @@ async def _run_agent_session(
                 log.info("[task %s] %s ended without %r — nudging once", tid, kind, require_marker)
                 await _safe_append(tid, kind, _event("user_reply", text=pending))
     except Exception as e:
+        if first:
+            log.warning("[task %s] %s: broke off when asked about its result, the first one counts: %s", tid, kind, e)
+            return await hand_in(first, "\n\n".join(final_text_parts))
         if raise_dead_resume and not spoke and not _is_limit_error(e) and not claude_login.is_auth_error(str(e)):
             raise DeadResume(str(e)) from e
         if _is_limit_error(e):
@@ -825,6 +848,9 @@ async def _run_agent_session(
         or _is_limit_error(str(result_meta.get("terminal_reason") or ""))
     )
     limit_from_text = _limit_phrase_in_text(full, last_block)
+    if first and (result_is_error or limit_from_result or limit_from_text):
+        log.warning("[task %s] %s: broke off when asked about its result, the first one counts (%s)", tid, kind, result_meta)
+        return await hand_in(first, full)
 
     if limit_from_result or limit_from_text:
         why = "result status" if limit_from_result else "assistant text"
@@ -877,21 +903,7 @@ async def _run_agent_session(
         except Exception:
             log.exception("[task %s] failed to mark %s failed", tid, kind)
         return None, full
-    try:
-        await asyncio.to_thread(complete_fn, tid, section)
-        await _safe_append(tid, kind, _event(complete_label, **{complete_field: len(section)}))
-        log.info("%sd task #%s (%d chars)", kind, tid, len(section))
-        return section, full
-    except Exception as e:
-        log.exception("[task %s] %s complete POST failed", tid, kind)
-        await _safe_append(tid, kind, _event("error", message=f"complete POST failed: {e}"))
-        if _stays_running(kind, e):
-            return section, full
-        try:
-            await asyncio.to_thread(fail_fn, tid, str(e))
-        except Exception:
-            pass
-        return None, full
+    return await hand_in(section, full)
 
 
 async def _run_codex_agent_session(
@@ -1277,21 +1289,27 @@ async def stage_one(task: dict, stage: dict) -> None:
     attempt = int(stage.get("attempt") or 1)
     kind = f"stage_{seq}"
 
-    def _complete(t: int, section: str):
+    def _complete(t: int, section: str, held: dict | None = None):
         # Gate numbers from the raw backtest files, computed here by code
         # (the backend only uses them for roles with metric_files).
         ev = {**evidence.collect(Path(cwd), tid), **_gate_evidence(task, stage, kind, role, env, isolated, section)}
         if release and (gap := _left_behind(tid, section)):
             ev["services"] = gap
+        heads = None
         if release and (names := stage_result.parse_stage_result(section).unlock):
-            ev["along"] = _coming_along(tid, seq, names)
+            ev["along"], heads = _coming_along(tid, names)
         if watched:
             res = stage_result.parse_stage_result(section)
             # The backend fails such a pass (db._release_gate): then the old images belong back, too.
             left = stage_result.not_corrected(stage_result.release_owes(stages, seq), res.findings)
             ev["release"] = _look_after("fail" if res.verdict == "pass" and left else res.verdict)
         _save_work(section)
-        return _post_complete(t, seq, attempt, section, ev)
+        if role.id == FINAL_ROLE and isolated and not _waits(section):
+            _note_reviewed(tid, stage_result.parse_stage_result(section).verdict == "pass")
+        done = _post_complete(t, seq, attempt, section, ev)
+        if release:     # only now: what an undelivered question had named, the user has not seen
+            _note_agreed(tid, seq, heads, bool(stage.get("unlocked")), held)
+        return done
 
     def _save_work(section: str | None) -> list[str]:
         """Commit on the task branch and write down what it contains, before
@@ -1364,6 +1382,10 @@ async def stage_one(task: dict, stage: dict) -> None:
         )
     backend = _backend_for(model)
     answer = (stage.get("pending_answer") or "").strip()
+    held = _agreed(tid, seq).get("held") if release else None
+    if held:        # the app had asked the user on its own (below); this agent knows only its own question
+        stage = {**stage, "questions": held["questions"], "output": held["output"]}
+        answer = f"{held['answer']}\n\n{pipeline.ASKED_BETWEEN.format(answer=answer)}" if answer else held["answer"]
     sid = (stage.get("session_id") or "").strip()
     session_backend = (stage.get("session_backend") or "").strip().lower()
     # Resume the same agent session only on Claude with a Claude-minted id;
@@ -1405,11 +1427,11 @@ async def stage_one(task: dict, stage: dict) -> None:
             if role.id in CONFIRM_ROLES and workspace.APPLY_MODE != "pr":
                 if WS.ws(tid).exists():
                     await asyncio.to_thread(_refuse_unreviewed, tid, stages, seq)
-                    merged: list[dict] = []
                     err = await _sync_live(task, stages, kind, identity,
-                                           "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.", merged)
+                                           "Vor dem Übernehmen: der Live-Branch hat sich seit dem Task-Start geändert.", reviewed=False)
                     if err:
                         raise workspace.GitError(err)
+                    merged = workspace.read_state(WS, tid).get("merge_unseen")
                     if merged and stage.get("released_by") == stage_result.BY_AUTOPILOT:
                         # The web app let another change go live: it looks at this one anew.
                         await asyncio.to_thread(workspace.write_state, WS, tid)
@@ -1522,15 +1544,20 @@ async def stage_one(task: dict, stage: dict) -> None:
                 await _safe_append(tid, kind, _event("text", text=notice[:3000]))
             if text:
                 prompt += "\n\n" + text
-    if release and stage.get("unlocked"):      # the user opened real money for what the card named, nothing more
+    # The user opened real money for what the card named, nothing more.
+    if release and stage.get("unlocked") and (ask := await asyncio.to_thread(_more_than_agreed, tid, seq, stage["unlocked"])):
+        await _safe_append(tid, kind, _event("text", text="🔒 Vor dem Weitermachen gibt es eine neue Rückfrage an dich."))
         try:
-            ask = await asyncio.to_thread(_more_than_agreed, tid, seq, stage["unlocked"])
-            if ask:
-                await _safe_append(tid, kind, _event("text", text="🔒 Seit der Freigabe ist etwas dazugekommen — neue Rückfrage an dich."))
-                await asyncio.to_thread(_complete, tid, ask)
-                return
-        except Exception:  # noqa: BLE001 — the stage goes on, its card had named what was known
-            log.exception("[task %s] %s: what came in since the go-ahead is unknown", tid, kind)
+            await asyncio.to_thread(_complete, tid, ask, held or {
+                "answer": answer, "questions": stage.get("questions") or [], "output": stage.get("output") or ""})
+        except Exception as e:  # noqa: BLE001 — not asked, so nothing starts either
+            log.exception("[task %s] %s: question about what came in since the go-ahead not delivered", tid, kind)
+            if not _stays_running(kind, e):
+                try:
+                    await asyncio.to_thread(_fail, tid, f"Die Rückfrage zur Freigabe ließ sich nicht stellen: {e}")
+                except Exception:  # noqa: BLE001
+                    log.exception("[task %s] failed to mark %s failed", tid, kind)
+        return
     if applied is not None:
         prompt += "\n\n" + pipeline.RELEASE_APPLIED_NOTE.format(branch=workspace.branch(tid))
         if waiting := {n: s for n, s in (await asyncio.to_thread(_containing, tid)).items() if s["old"]}:
@@ -1641,14 +1668,15 @@ def _resolver_role(stages: list[dict]):
     return None
 
 
-async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, why: str,
-                     merged: list[dict] | None = None) -> str | None:
+async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, why: str, reviewed: bool = True) -> str | None:
     """Bring the task branch up to date with the live branch (workspace.sync_live).
     Conflicts are resolved by one agent session of the task's implementing role
     in the worktree — no extra stage, so a reviewed task does not run into the
     stage limit over a merge (#89). Returns an error text, or None when the
-    branch now contains the live branch everywhere. ``merged`` gets the
-    conflicts that the agent resolved."""
+    branch now contains the live branch everywhere. ``reviewed`` False = no
+    review comes after this: the task's state then remembers the conflicts as
+    ``merge_unseen`` until one has passed (``_note_reviewed``), whatever becomes
+    of this run."""
     tid = task["id"]
     env = {**workspace.stage_env(WS, tid, identity), **docker_gc.label_env(PROJECT_ID, tid, "merge"),
            **guard.stage_docker_env()}
@@ -1664,6 +1692,13 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
     role = _resolver_role(stages)
     if role is None:
         return f"Konflikt mit dem Live-Branch, keine Umsetzungs-Rolle zum Auflösen:\n{short}"
+    if not reviewed:
+        def note(st: dict) -> None:
+            files = {c["repo"]: {*c["files"]} for c in st.get("merge_unseen") or []}
+            for c in conflicts:
+                files.setdefault(c["repo"], set()).update(c["files"])
+            st["merge_unseen"] = [{"repo": r, "files": sorted(f)} for r, f in files.items()]
+        await asyncio.to_thread(workspace.update_state, WS, tid, note)
     await asyncio.to_thread(_notify_task, tid, "⚠️ Konflikt mit dem Live-Branch",
                             f"{why}\n{short}\n\n{role.label} führt die Stände zusammen (beide Seiten bleiben "
                             f"erhalten); danach laufen die Test-Suiten auf dem zusammengeführten Stand.")
@@ -1704,8 +1739,6 @@ async def _sync_live(task: dict, stages: list[dict], kind: str, identity: dict, 
         why_not = f" ({str(result['err'])[:300]})" if result.get("err") else ""
         return ("Konflikt mit dem Live-Branch nicht aufgelöst" + why_not + ":\n"
                 + "\n".join(f"· {c['repo']}: {', '.join(c['files'][:6]) or '?'}" for c in left))
-    if merged is not None:
-        merged.extend(conflicts)
     await asyncio.to_thread(_notify_task, tid, "✓ Konflikt mit dem Live-Branch aufgelöst",
                             (str(result.get("ok") or "").strip() or short)[:2500])
     return None
@@ -1926,8 +1959,7 @@ def _apply_branch(tid: int, identity: dict) -> list[str]:
     if extra and deploy is not None:
         extra["deploy_repos"] = list(deploy)
     if extra and deploy:      # since when each file is live, and what the services ran on before (affected.py)
-        extra["deploy_files"] = {**(workspace.read_state(WS, tid).get("deploy_files") or {}),
-                                 **{f if repo == "." else f"{repo}/{f}": extra["applied_at"] for repo, fs in deploy.items() for f in fs}}
+        extra["deploy_files"] = _live_since(tid, deploy, extra["applied_at"])
         extra["deploy_images"] = images
     try:
         workspace.write_state(WS, tid, extra)
@@ -1973,6 +2005,32 @@ def _apply_resolving(tid: int, identity: dict) -> list[str]:
     return _apply_branch(tid, identity)
 
 
+def _live_since(tid: int, changed: dict[str, list[str]], now: str) -> dict[str, str]:
+    """Path below the project's folder -> since when the task's change of it is
+    live: what the state knows, and ``changed`` (test_gate.deploy_files) as of ``now``."""
+    return {**(workspace.read_state(WS, tid).get("deploy_files") or {}),
+            **{f if repo == "." else f"{repo}/{f}": now for repo, files in changed.items() for f in files}}
+
+
+def _note_reviewed(tid: int, passed: bool) -> None:
+    """At the end of the final review, for the web app: it decides from the
+    task's state whether the release may start by itself (tasks/autorelease.py).
+    The branch as the review saw it, which may have taken in the live branch
+    first; and the ``services`` that contain the change, None = could not tell."""
+    try:
+        try:
+            files = _live_since(tid, test_gate.deploy_files(WS, tid), _now_iso())
+            seen = sorted(affected.look(files, _service_roots(), down=True))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[task %s] services that will contain the change unknown: %s", tid, e)
+            seen = None
+        workspace.write_state(WS, tid, {"services": seen})
+        if passed:
+            workspace.update_state(WS, tid, lambda st: st.pop("merge_unseen", None))
+    except Exception:  # noqa: BLE001 — never lose the review's result over this
+        log.exception("[task %s] state after the final review not written", tid)
+
+
 def _containing(tid: int) -> dict[str, dict]:
     """The running services that contain what the task brought into the live
     checkout (affected.py). A help, no gate: {} when it cannot be told."""
@@ -1990,41 +2048,68 @@ def _left_behind(tid: int, section: str) -> dict:
     return affected.left(_containing(tid), res.not_rolled_out) if res.verdict == "pass" else {}
 
 
-def _along_file(tid: int, seq: int) -> Path:
-    return Path(_control_dir()) / "releases" / f"{tid}-{seq}.along.json"
-
-
-def _coming_along(tid: int, seq: int, names: list[str]) -> dict:
-    """For the card that asks to open locked services: what a new build brings
-    in, also of other tasks. Kept, to notice what comes in after the answer."""
+def _coming_along(tid: int, names: list[str]) -> tuple[dict, dict]:
+    """For the card that asks to open locked services: (what a new build brings
+    in, also of other tasks; where the live checkout stands now)."""
     try:
         got = affected.along(names, _service_roots(), CWD)
     except Exception as e:  # noqa: BLE001 — the card then says so
         log.warning("[task %s] what a build of %s brings in is unknown: %s", tid, names, e)
         got = {"commits": [], "since": "", "unknown": names}
-    path = _along_file(tid, seq)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(got), encoding="utf-8")
-    return {**got, "commits": got["commits"][:200]}
+    heads = got.pop("heads", {})
+    return {**got, "commits": got["commits"][:200]}, heads
+
+
+def _agreed_file(tid: int, seq: int) -> Path:
+    return Path(_control_dir()) / "releases" / f"{tid}-{seq}.agreed.json"
+
+
+def _agreed(tid: int, seq: int) -> dict:
+    """``heads``: where the live checkout stood when the user was asked to open
+    locked services; ``held``: their answer to the agent that the app's own
+    question came in front of."""
+    try:
+        got = json.loads(_agreed_file(tid, seq).read_text(encoding="utf-8"))
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _note_agreed(tid: int, seq: int, heads: dict | None, open_: bool, held: dict | None) -> None:
+    """After a result went out. ``heads`` None = it asked for no locked service.
+    A question for another one (``open_`` = some are open already) leaves the
+    older mark: what came in between, they were not asked about for the first."""
+    old = _agreed(tid, seq)
+    if heads is None:
+        heads = old.get("heads")
+    elif open_ and held is None:
+        heads = {**heads, **(old.get("heads") or {})}
+    if (new := {k: v for k, v in (("heads", heads), ("held", held)) if v is not None}) != old:
+        path = _agreed_file(tid, seq)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new), encoding="utf-8")
+        tmp.replace(path)
 
 
 def _more_than_agreed(tid: int, seq: int, names: list[str]) -> str:
     """The question for the user when more would come into the services they
-    opened than the card had named; "" = it is still the same."""
+    opened than the card had named; "" = it is still the same. What this task
+    itself committed since then is no news."""
+    new: list[dict] | None = None
     try:
-        said = json.loads(_along_file(tid, seq).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return ""
-    known = {c["id"] for c in said["commits"]}
-    new = [c for c in affected.along(names, _service_roots(), CWD)["commits"] if c["id"] not in known]
-    if not new or said["unknown"]:
-        return ""
+        new = [c for c in affected.came(_agreed(tid, seq)["heads"], CWD) if not re.match(rf"Task #{tid}\b", c["subject"])]
+        if not new:
+            return ""
+    except Exception as e:  # noqa: BLE001 — in doubt the user is asked
+        log.warning("[task %s] what came in since the go-ahead is unknown: %s", tid, e)
     return test_gate.stage_output(
-        "needs_input", "Seit der Freigabe ist etwas dazugekommen.",
-        questions=["Seit deiner Freigabe ist noch etwas in den Live-Ordner gekommen, das mit eingebaut würde. Trotzdem freigeben?"],
-        background="Neu dazugekommen: " + "; ".join(f"{c['repo']}: {c['subject']}" for c in new[:10])
-                   + (f" und {len(new) - 10} weitere" if len(new) > 10 else "")
-                   + ". Bis du antwortest, ist an diesen Diensten nichts geändert, was du nicht schon freigegeben hattest.",
+        "needs_input", "Seit der Freigabe ist etwas dazugekommen." if new else "Was seit der Freigabe dazukam, ist unklar.",
+        questions=["Seit deiner Freigabe ist noch etwas in den Live-Ordner gekommen, das mit eingebaut würde. Trotzdem freigeben?" if new else
+                   "Ob seit deiner Freigabe noch etwas in den Live-Ordner gekommen ist, ließ sich nicht feststellen. Trotzdem freigeben?"],
+        background=("Neu dazugekommen: " + "; ".join(f"{c['repo']}: {c['subject']}" for c in new[:10])
+                    + (f" und {len(new) - 10} weitere" if len(new) > 10 else "") + ". " if new else "")
+                   + "Bis du antwortest, ist an diesen Diensten nichts geändert, was du nicht schon freigegeben hattest.",
         unlock=names)
 
 
@@ -2037,15 +2122,16 @@ def _ask_about_services(tid: int, section: str) -> str | None:
 
 def _our_services(task: dict, stage: dict) -> set[str] | None:
     """The services this release may have changed: those its goal names, those
-    started from the task's repos, those that contain its change. None =
-    unknown, then all."""
-    roots, files = _service_roots(), workspace.read_state(WS, task["id"]).get("deploy_files") or {}
+    started from the task's repos, those that contain its change, running or
+    not. None = unknown, then all."""
+    roots, st = _service_roots(), workspace.read_state(WS, task["id"])
+    files = st.get("deploy_files") or {}
     repos = {*(task.get("repos") or []), *(f.split("/")[0] for f in files)}
     named = set(re.findall(r"[\w.-]*\w", stage.get("goal") or ""))
     try:
         return {*(n for n, s in release_watch.services(roots).items()
                   if (affected.rel(s["dir"], roots) or "").split("/")[0] in repos or named & {n, s["service"]}),
-                *_containing(task["id"])}
+                *affected.look(files, roots, st.get("deploy_images"), down=True)}
     except Exception as e:  # noqa: BLE001
         log.warning("[task %s] services of its repos unknown: %s", task["id"], e)
         return None
