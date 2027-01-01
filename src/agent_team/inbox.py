@@ -267,10 +267,11 @@ def all_items() -> list[dict[str, Any]]:
             items.extend(chat_items(p))
         except Exception as e:  # one broken project must not hide the others
             log.warning("inbox: project %s unreadable: %s", p.id, e)
-    # Questions first, then by priority, newest first.
-    order = {"question": 0, "approval": 1, "alert": 2, "problem": 3, "reply": 4, "review": 5}
+    # What is broken first, then what holds up work, then what is only to be
+    # read; within a kind by priority, newest first.
+    order = ("problem", "question", "takeover", "approval", "alert", "review", "reply")
     items.sort(key=lambda i: i["updated_at"], reverse=True)
-    items.sort(key=lambda i: (order.get(i["kind"], 9), i["prio"]))  # stable
+    items.sort(key=lambda i: (order.index(i["kind"]) if i["kind"] in order else len(order), i["prio"]))  # stable
     return items
 
 

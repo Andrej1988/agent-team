@@ -120,6 +120,20 @@ def test_inbox_lists_tasks_waiting_for_me(monkeypatch, demo_project):
     assert inbox.check_and_notify() == []                       # announced once
 
 
+def test_inbox_shows_what_is_broken_first(monkeypatch, demo_project):
+    from agent_team import inbox, projects
+
+    # As shown: the kind first, then priority, then the newest. The newest of all comes last.
+    shown = [("problem", 1, "01"), ("problem", 2, "03"), ("problem", 2, "02"), ("question", 1, "04"),
+             ("takeover", 2, "05"), ("approval", 1, "06"), ("alert", 2, "07"), ("review", 1, "08"), ("reply", 2, "09")]
+    monkeypatch.setattr(projects, "all_projects", lambda: [demo_project])
+    monkeypatch.setattr(inbox, "auth_items", lambda: [])
+    monkeypatch.setattr(inbox, "chat_items", lambda p: [])
+    monkeypatch.setattr(inbox, "items_for", lambda p: [
+        {"kind": k, "prio": prio, "updated_at": at} for k, prio, at in sorted(shown, key=lambda i: i[2])])
+    assert [(i["kind"], i["prio"], i["updated_at"]) for i in inbox.all_items()] == shown
+
+
 def test_me_offers_logout_only_behind_access(monkeypatch):
     import agent_team.app as mod
     monkeypatch.setattr(mod, "access_identity", lambda r: "me")
