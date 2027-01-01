@@ -78,14 +78,17 @@ def _tag_ids(refs: Iterable[str], run: Runner) -> dict[str, str]:
     return out
 
 
-def self_started(run: Runner = _run) -> dict[str, int]:
-    """compose project -> how many containers its services run that they started themselves."""
-    out: dict[str, int] = {}
-    for ln in _call(run, ["docker", "ps", "--filter", f"label={LABEL}project", "--format",
-                          f'{{{{.Names}}}}|{{{{.Label "{LABEL}project"}}}}|{{{{.Label "{LABEL}project.working_dir"}}}}|{{{{.Label "{L_PROJECT}"}}}}']).splitlines():
-        name, project, folder, owner, *_ = f"{ln.strip()}||||".split("|")
+def self_started(run: Runner = _run) -> dict[str, list[str]]:
+    """compose project -> the running containers that services of it started themselves.
+    Such a service marks them as ``oneoff`` (or compose takes them for leftovers), and
+    compose itself always adds the folder. Nothing else tells them apart: an image keeps
+    the labels it was built with, so what anybody runs from it by hand has those as well."""
+    row = "|".join(["{{.Names}}", *(f'{{{{.Label "{label}"}}}}' for label in (f"{LABEL}project", f"{LABEL}project.working_dir", L_PROJECT))])
+    out: dict[str, list[str]] = {}
+    for ln in _call(run, ["docker", "ps", "--filter", f"label={LABEL}oneoff=True", "--format", row]).splitlines():
+        name, project, folder, owner, *_ = f"{ln.strip()}|||".split("|")
         if project and not folder and owner in ("", OWN) and not name.startswith("task-"):
-            out[project] = out.get(project, 0) + 1
+            out.setdefault(project, []).append(name)
     return out
 
 
@@ -108,7 +111,7 @@ def begin(path: Path, roots: Iterable[str], run: Runner = _run) -> dict:
         snap = {"before": now, "tags": _tag_ids([s["ref"] for s in now.values()], run), "left": None}
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Unreadable(f"Stand vor dem Rollout nicht lesbar: {e}") from e
-    snap["own"] = self_started(run)
+    snap["own"] = {project: len(names) for project, names in self_started(run).items()}
     _save(path, snap)
     return snap
 
@@ -162,7 +165,7 @@ def _too_few(own: dict[str, int], run: Runner, sleep: Callable[[float], None]) -
     """Services that run less than half the containers again that they had started themselves."""
     if not any(n > 1 for n in own.values()):
         return {}
-    now = _patient(lambda: self_started(run), sleep)
+    now = {project: len(names) for project, names in _patient(lambda: self_started(run), sleep).items()}
     return {f"{project} (von selbst gestartet)": f"nur noch {now.get(project, 0)} von {n} Containern"
             for project, n in own.items() if n > 1 and now.get(project, 0) < n / 2}
 

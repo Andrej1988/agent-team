@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .docker_gc import Runner, Unreadable, _call, _inspect, _run
-from .release_watch import LABEL, _time, services
+from .release_watch import _time, self_started, services
 
 SHOWN = 60      # rows in the prompt
 SETTINGS_RE = re.compile(r"(^|/)(\.git\w+|\.dockerignore|\.env[\w.-]*|(docker-)?compose[\w.-]*\.ya?ml)$")
@@ -144,10 +144,7 @@ def look(files: dict[str, str], roots: Iterable[str], images: Optional[dict] = N
 def _own(project: str, since: float, new: set[str], run: Runner) -> dict[str, dict]:
     """Containers that a service of the project starts itself: compose does not
     know them, and a new image reaches them only when they are started anew."""
-    rows = [ln.split("|") for ln in _call(run, [
-        "docker", "ps", "--no-trunc", "--filter", f"label={LABEL}project={project}",
-        "--format", f'{{{{.Names}}}}|{{{{.Label "{LABEL}project.working_dir"}}}}']).splitlines()]
-    names = sorted(r[0] for r in rows if len(r) == 2 and not r[1] and not r[0].startswith("task-"))
+    names = sorted(self_started(run).get(project, []))
     if not names:
         return {}
     ran = [c["Image"] for c in _inspect(run, ["container"], names)]

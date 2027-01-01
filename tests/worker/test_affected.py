@@ -7,8 +7,10 @@ import subprocess
 
 import pytest
 
-from agent_team.worker import affected
-from agent_team.worker.docker_gc import Unreadable
+from agent_team.worker import affected, release_watch
+from agent_team.worker.docker_gc import L_CHAT, L_PROJECT, Unreadable
+
+from docker_kit import ps
 
 ROOT, OLD, NEW, LIVE = "/srv/demo", "2026-03-01T08:00:00Z", "2026-03-01T10:30:00.123456789Z", "2026-03-01T10:00:00+01:00"
 LB = "com.docker.compose."
@@ -26,11 +28,14 @@ class Docker:
         self.c["db"]["Mounts"].append({"Type": "bind", "Source": f"{ROOT}/infra/sql/init.sql", "Destination": "/docker-entrypoint-initdb.d/a.sql"})
         self.cfg["infra"] = {"db": {"image": "postgres:16"}}
 
-    def up(self, name, repo=None, image=None, created=OLD, started=OLD, binds=(), own=False, status="running"):
+    def up(self, name, repo=None, image=None, created=OLD, started=OLD, binds=(), own=None, status="running"):
+        """``own``: the labels of one that compose does not know."""
         image = image or f"sha256:{name}"
         self.images.setdefault(image, OLD)
         labels = {LB + "project": repo, LB + "service": name}
-        if not own:
+        if own is not None:
+            labels |= own
+        else:
             labels |= {LB + "project.working_dir": f"{ROOT}/{repo}", LB + "project.config_files": f"{ROOT}/{repo}/docker-compose.yml"}
         self.c[name] = {"Id": f"id-{name}", "Name": "/" + name, "Image": image, "Created": created, "RestartCount": 0,
                         "State": {"Status": status, "StartedAt": started}, "Config": {"Image": f"{name}:latest", "Labels": labels},
@@ -46,13 +51,7 @@ class Docker:
         self.calls.append(cmd)
         out = ""
         if cmd[1] == "ps":
-            own = next((a.partition("project=")[2] for a in cmd if a.startswith(f"label={LB}project=")), None)
-            for c in self.c.values():
-                lb = c["Config"]["Labels"]
-                if own is None:
-                    out += f"{c['Id']}|{lb.get(LB + 'project.working_dir', '')}\n"
-                elif lb[LB + "project"] == own:
-                    out += f"{c['Name'][1:]}|{lb.get(LB + 'project.working_dir', '')}\n"
+            out = ps(cmd, [(c["Id"], c["Name"][1:], c["Config"]["Labels"], c["State"]["Status"]) for c in self.c.values()])
         elif cmd[1:3] == ["container", "inspect"]:
             out = json.dumps([c for c in self.c.values() if c["Id"] in cmd or c["Name"][1:] in cmd])
         elif cmd[1:3] == ["image", "inspect"]:
@@ -138,17 +137,23 @@ def test_a_service_its_compose_file_no_longer_knows(d):
     assert old(look(d, "data/x.py")) == ["fetch", "scrape"]
 
 
-def test_containers_a_service_starts_itself(d):
+def test_containers_a_service_starts_itself(d, monkeypatch):
+    monkeypatch.setattr(release_watch, "OWN", "demo")
+    ours = {L_PROJECT: "demo", LB + "oneoff": "True"}
     for n in ("bot-01", "bot-02", "bot-13"):
-        d.up(n, "data", image="sha256:fetch", own=True)
-    d.up("task-7-suite", "data", image="sha256:fetch", own=True)
+        d.up(n, "data", image="sha256:fetch", own=ours)
+    d.up("task-7-suite", "data", image="sha256:fetch", own=ours)
+    d.up("eval-1", "data", image="sha256:fetch", own={L_PROJECT: "demo", L_CHAT: "research"})
+    d.up("calc-1", "data", image="sha256:fetch", own={})      # by hand, from an image of ours
+    d.c["scrape"]["Config"]["Labels"] |= {L_PROJECT: "demo", LB + "oneoff": "False"}       # started anew by a release stage
+    d.up("job-1", "app", image="sha256:web", own=ours)
     seen = look(d, "data/x.py")
     assert seen["bot-*"]["old"] and seen["bot-*"]["why"].startswith("3 containers")
     d.build("fetch")
     for n in ("bot-01", "bot-02"):
-        d.up(n, "data", image="sha256:fetch-new", own=True)
+        d.up(n, "data", image="sha256:fetch-new", own=ours)
     assert "1 of them from an older image" in look(d, "data/x.py")["bot-*"]["why"]
-    d.up("bot-13", "data", image="sha256:fetch-new", own=True)
+    d.up("bot-13", "data", image="sha256:fetch-new", own=ours)
     assert not look(d, "data/x.py")["bot-*"]["old"]
 
 

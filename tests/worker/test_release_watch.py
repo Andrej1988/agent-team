@@ -12,10 +12,14 @@ import pytest
 pytest.importorskip("claude_agent_sdk")  # chat/worker image only
 from agent_team.tasks import stage_result  # noqa: E402
 from agent_team.worker import affected, pipeline, release_watch as rw, worker  # noqa: E402
+from agent_team.worker.docker_gc import L_CHAT, L_PROJECT, L_TASK  # noqa: E402
 
+from docker_kit import ps  # noqa: E402
 from stage_kit import Kit, section  # noqa: E402
 
 ROOT = "/srv/demo"
+IMAGE = {rw.LABEL + "project": "p", rw.LABEL + "service": "svc-fetch"}      # what compose writes into an image it builds
+OWN_RUN = {**IMAGE, rw.LABEL + "oneoff": "True"}                            # and a service on what it starts itself
 
 
 def ago(hours):
@@ -28,6 +32,8 @@ class Docker:
     def __init__(self):
         self.tags = {"data:latest": "sha256:old", "web:1": "sha256:web"}
         self.n, self.calls, self.refuse, self.after, self.bots = 0, [], "", {}, 0
+        self.bot = {L_PROJECT: "demo"}              # what the proxy adds to those a service starts
+        self.others: list[tuple[str, dict]] = []    # (name, labels) of what runs besides
         self.c = {}
         for name, ref, img, where in (("fetch", "data:latest", "sha256:old", ROOT + "/data"), ("web", "web:1", "sha256:web", ROOT),
                                       ("other", "x:1", "sha256:x", "/srv/demolition")):
@@ -52,10 +58,11 @@ class Docker:
         out, code = "", 0
         if self.refuse and self.refuse in " ".join(cmd):
             return subprocess.CompletedProcess(cmd, 1, "", "refused")
-        if cmd[1] == "ps" and "-a" not in cmd:
-            out = "\n".join(f"bot-{i}|p||" for i in range(self.bots))
-        elif cmd[1] == "ps":
-            out = "\n".join(f"{c['Id']}|{c['Config']['Labels'][rw.LABEL + 'project.working_dir']}" for c in self.c.values())
+        if cmd[1] == "ps":
+            out = ps(cmd, [*((c["Id"], c["Name"][1:], c["Config"]["Labels"], c["State"]["Status"]) for c in self.c.values()),
+                           *((f"bot{i}", f"bot-{i}", {**OWN_RUN, **self.bot}, "running" if i < self.bots else "exited")
+                             for i in range(28 if self.bots else 0)),
+                           *((name, name, labels, "running") for name, labels in self.others)])
         elif cmd[1:3] == ["container", "inspect"]:
             out = json.dumps([c for c in self.c.values() if c["Id"] in cmd])
         elif cmd[1:3] == ["image", "inspect"]:
@@ -68,7 +75,8 @@ class Docker:
 
 
 @pytest.fixture()
-def d(tmp_path):
+def d(tmp_path, monkeypatch):
+    monkeypatch.setattr(rw, "OWN", "demo")
     d = Docker()
     d.path = tmp_path / "releases" / "7-4.json"
     d.waits = []
@@ -245,21 +253,38 @@ def test_a_service_of_somebody_else_that_is_gone_is_said_but_not_started(d):
     assert not out["ok"] and "web fehlt" in out["text"] and out["rolled_back"] == ["fetch"] and "web" not in d.c
 
 
-def test_containers_a_service_started_itself_are_counted(d):
-    d.bots = 28
+@pytest.mark.parametrize("more", [
+    {L_PROJECT: "demo"}, {},                                        # with the Docker proxy, without one
+    {L_PROJECT: "demo", L_TASK: "8"}, {L_PROJECT: "demo", L_CHAT: "research"}])     # an agent built the image
+def test_containers_a_service_started_itself_are_counted(d, more):
+    d.bots, d.bot = 28, more
     d.path.unlink()
     d.begin()
     d.deploy()
-    d.bots = 20
+    d.bots = 14
     assert d.finish()["ok"]
     d.bots = 28
     d.begin()
     d.tags["data:latest"] = "sha256:newer"
     d.up("fetch")
-    d.bots = 3
+    d.bots = 13
     out = d.finish()
-    assert not out["ok"] and "nur noch 3 von 28" in out["text"] and out["rolled_back"] == ["fetch"]
-    assert stage_result.ALL_BACK not in out["text"] and out["text"].count("nur noch 3 von 28") == 2      # nobody started them again
+    assert not out["ok"] and "nur noch 13 von 28" in out["text"] and out["rolled_back"] == ["fetch"]
+    assert stage_result.ALL_BACK not in out["text"] and out["text"].count("nur noch 13 von 28") == 2      # nobody started them again
+
+
+@pytest.mark.parametrize("name,labels", [
+    ("calc", IMAGE),                                                # by hand, from an image of ours or of another project
+    ("calc", {**IMAGE, L_PROJECT: "demo"}), ("calc", {**IMAGE, L_PROJECT: "demo", L_TASK: "8"}),        # by an agent
+    ("compose-run", {**OWN_RUN, rw.LABEL + "project.working_dir": "/srv/demo/data"}),
+    ("bot", {**OWN_RUN, L_PROJECT: "other"}), ("task-8-bot", {**OWN_RUN, L_PROJECT: "demo"}), ("x", {rw.LABEL + "oneoff": "True"})])
+def test_what_somebody_runs_from_an_image_is_no_service_that_went_missing(d, name, labels):
+    d.others = [(f"{name}-{i}", labels) for i in range(7)]
+    d.path.unlink()
+    d.begin()
+    d.deploy()
+    d.others = d.others[:2]
+    assert d.finish() == {"ok": True, "rolled_back": [], "text": "Alle Dienste laufen."}
 
 
 def test_docker_away_while_the_started_containers_are_counted(d):
@@ -277,15 +302,13 @@ def test_docker_away_while_the_started_containers_are_counted(d):
     assert rw.finish(d.path, [ROOT, ""], "pass", run, d.waits.append, ["fetch"])["ok"] and away
 
 
-def test_another_projects_container_is_not_looked_at(d, monkeypatch):
-    monkeypatch.setattr(rw, "OWN", "demo")
+def test_the_worker_says_whose_containers_are_ours():
+    assert rw.OWN == worker.PROJECT_ID != ""
 
-    def ps(cmd):
-        r = d(cmd)
-        if cmd[1] == "ps":
-            r.stdout = "\n".join(ln + ("|other" if "id2" in ln else "|demo") for ln in r.stdout.splitlines())
-        return r
-    assert list(rw.services([ROOT], ps)) == ["fetch"]
+
+def test_another_projects_container_is_not_looked_at(d):
+    d.c["fetch"]["Config"]["Labels"][L_PROJECT], d.c["web"]["Config"]["Labels"][L_PROJECT] = "demo", "other"
+    assert list(rw.services([ROOT], d)) == ["fetch"]
 
 
 def test_no_services_no_release(tmp_path):

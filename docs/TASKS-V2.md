@@ -348,7 +348,11 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   vorher regelmäßig neu startete (mindestens dreimal und einmal je Stunde: seine Arbeit
   endet und beginnt von vorn), gilt deshalb nicht als kaputt. Startet ein Dienst
   eigene Container und läuft danach nicht einmal mehr die Hälfte davon, zählt das als
-  Fehler. **Grenzen:** Zurück gehen nur Images, der Code bleibt im
+  Fehler. Erkannt werden sie an dem, was der
+  Dienst ihnen mitgibt: `com.docker.compose.project` und `com.docker.compose.oneoff=True`
+  (ohne das hält Compose sie für Überreste), aber kein Ordner, den schreibt nur Compose
+  selbst. Die übrigen Kennzeichen beweisen nichts: Ein Image behält die, mit denen es
+  gebaut wurde, und was jemand von Hand daraus startet, trägt sie auch. **Grenzen:** Zurück gehen nur Images, der Code bleibt im
   Live-Ordner und Datenänderungen bleiben bestehen (die Stufe sichert sie vorher).
 - **Kein Dienst bleibt zurück** (`worker/affected.py`, jeder Rollout, auch nach einem
   Klick): Das Ziel einer Release-Stufe entstand vor der Arbeit und nennt manchmal nicht
@@ -357,7 +361,7 @@ archiviert. Nichts wird gestartet, gemergt, deployt, beantwortet oder gelöscht.
   und noch alt sind. Lässt sie einen weg, ohne in `not_rolled_out` einen Grund zu nennen,
   fragt er in derselben Sitzung einmal nach. Was dann weder neu noch begründet ist, wird
   ein offener Befund (`DIENSTE`), und der Task schließt sich nicht von selbst. Container,
-  die ein Dienst selbst startet, zählen mit, ebenso Dienste, die ein Image nur nutzen, das
+  die ein Dienst selbst startet (erkannt wie oben beim Zurücksetzen), zählen mit, ebenso Dienste, die ein Image nur nutzen, das
   ein anderer baut. Bricht die Nachfrage ab, gilt das Ergebnis davor.
   **Grenzen:** Geänderte Compose-Dateien
   zählen nicht (welche Dienste sie betreffen, steht im Ziel), und ein Dienst, der Code
