@@ -593,6 +593,9 @@ class DeadResume(Exception):
     """The stored agent session could not be continued; nothing was said yet."""
 
 
+ASK_AGAIN_MAX = 2
+
+
 async def _run_agent_session(
     task: dict,
     *,
@@ -627,7 +630,8 @@ async def _run_agent_session(
     anything raises DeadResume instead of failing the task.
 
     `ask_again(section)` may return a message about the finished result; it
-    goes into the same session once, and the agent answers with a new result."""
+    goes into the same session, and the agent answers with a new result, about
+    which it is asked once more (ASK_AGAIN_MAX, and never the same twice)."""
     # Backend comes from the caller, which resolved it from the task's own
     # model override (_backend_for). Falls back to the env default only when
     # the caller didn't resolve one.
@@ -669,7 +673,7 @@ async def _run_agent_session(
     try:
         await client.connect()
         pending: str | None = prompt
-        nudged = asked = False
+        nudged, asked = False, []
         resent = False
         while pending is not None:
             sent = pending
@@ -764,11 +768,13 @@ async def _run_agent_session(
             # gets one nudge in the same session instead of a question to the user.
             so_far = "\n\n".join(final_text_parts)
             cut_off = result_meta.get("is_error") or _limit_phrase_in_text(so_far, final_text_parts[-1] if final_text_parts else "")
-            if ask_again and not asked and not cut_off and require_marker and require_marker in so_far:
-                asked = True
+            if ask_again and len(asked) < ASK_AGAIN_MAX and not cut_off and require_marker and require_marker in so_far:
                 section = extract(so_far) or ""
                 pending = await asyncio.to_thread(ask_again, section)
+                if pending in asked:
+                    pending = None
                 if pending:
+                    asked.append(pending)
                     first = section
                     log.info("[task %s] %s: asked about its result once", tid, kind)
                     await _safe_append(tid, kind, _event("user_reply", text=pending))
@@ -1603,7 +1609,7 @@ async def stage_one(task: dict, stage: dict) -> None:
         complete_field="result_chars",
         backend=backend,
         on_session=_on_session,
-        ask_again=(lambda section: _ask_about_services(tid, section)) if release else None,
+        ask_again=_questions_back(tid, release=release),
     )
     try:
         section, _ = await _run_agent_session(task, prompt=prompt, options=opts, raise_dead_resume=can_resume, **run)
@@ -2118,6 +2124,23 @@ def _ask_about_services(tid: int, section: str) -> str | None:
         return None
     return pipeline.SERVICES_AGAIN.format(rows="\n".join(f"- `{n}`: {why}" for n, why in sorted(old.items())),
                                           marker=pipeline.STAGE_RESULT_MARKER)
+
+
+def _questions_back(tid: int, *, release: bool) -> "callable[[str], str | None]":
+    """What the worker asks about a finished result, each once: what a rollout
+    left out, and answers for the user that promise more than a tap does. Both
+    can come up in one run: a stage whose answers went back may pass instead."""
+    looks = {"answers": lambda section: pipeline.ask_about_answers(section, release=release)}
+    if release:
+        looks["services"] = lambda section: _ask_about_services(tid, section)
+
+    def ask(section: str) -> str | None:
+        for name, look in list(looks.items()):
+            if text := look(section):
+                del looks[name]
+                return text
+        return None
+    return ask
 
 
 def _our_services(task: dict, stage: dict) -> set[str] | None:

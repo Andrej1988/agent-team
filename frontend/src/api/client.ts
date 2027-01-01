@@ -703,6 +703,8 @@ export interface StageFinding {
   severity: 'high' | 'med' | 'low' | string
   text: string
   resolved: boolean
+  // The text is a step that only the user can do.
+  by_user?: boolean
 }
 
 export interface TaskStage {
@@ -727,6 +729,8 @@ export interface TaskStage {
   // (same order) what happens then; empty when the stage did not say.
   background?: string
   option_details?: string[]
+  // What only the user can do before an option is true (same order, "" = nothing).
+  option_steps?: string[]
   pending_answer: string | null
   cost_usd: number
   // true when the run carried a $ figure (Claude always; Codex only with a
@@ -749,6 +753,8 @@ export interface TaskPlan {
   rationale: string
   // Orchestrator's proposal for a brand-new sub-repo (when nothing fits).
   new_repo?: { name: string; based_on?: string; reason?: string } | null
+  // Steps no stage can do: the user does them.
+  user_steps?: string[]
 }
 
 export interface AgentRole {

@@ -567,6 +567,27 @@ die Antworten mit ihren Folgen. Fehlt der Hintergrund, stehen dort das Ergebnis
 der Stufe und ihre offenen Befunde. Fehlt er oder die Folge einer Antwort,
 erklärt der Lead die Frage direkt danach im Task-Chat; er beantwortet sie nicht. Fragen, die die App selbst stellt
 (Warten, Tests ohne Ergebnis), erklären sich auf der Karte.
+**Was ein Tipp bewirkt** (`tasks/answers.py`): Er schickt der Stufe den Text der
+Antwort, mehr nicht. Er öffnet keinen Zugriff, ändert keine Einstellung und gibt
+niemandem sonst Bescheid (einzige Ausnahme: „Gesperrte Dienste“ oben). Deshalb darf
+eine Stufe nur anbieten, was sie danach selbst tun kann. Was nur der User tun kann,
+steht in `option_steps`: eine Liste so lang wie `options`, je Antwort leer oder die
+genauen Schritte (wo, welche Befehle, was herauskommen soll). Die Karte zeigt sie
+unter „Das musst du machen“, der Knopf heißt „Erledigt, weiter“, und die Stufe
+erfährt, was der User gemacht hat, und prüft es zuerst. Liest sich eine Antwort so,
+als öffne der Tipp etwas oder als handle jemand anderes, fragt der Worker die Stufe
+einmal zurück, bevor die Frage zum User geht (`pipeline.ask_about_answers`, nicht bei
+Codex). Bleibt es dabei, schreibt die App auf die Karte, dass der Tipp das nicht tut. Nach dem Tipp
+steht dasselbe im Auftrag der Stufe, damit sie nicht noch einmal um dasselbe bittet.
+**Schritte, die keine Stufe kann** (Container, Daten und Einstellungen anderer
+Projekte oder des agent-team selbst, Befehle direkt auf dem Host, Anmeldungen des
+Users): Der Planer gibt sie keiner Stufe, sondern nennt sie in `user_steps`. Stößt
+erst eine Stufe darauf, macht sie alles andere fertig und meldet den Schritt als
+Befund mit `"by_user": true`. Er hält nichts auf, außer er muss vor dem Rollout
+erledigt sein (`"severity": "high"`): Dann startet der Autopilot den Rollout nicht.
+Plant der Planer nach einer gescheiterten Prüfung neu, bleiben die Schritte stehen. Die Karten zum Plan, vor dem
+Rollout und am Ende zeigen diese Schritte, und ein Task mit einem solchen Schritt
+wird nicht automatisch abgeschlossen.
 Fragen, die beim Update von einer Version ohne diese Erklärungen offen sind,
 kommen einmal neu als Karte; eine Frage an der Wartegrenze wird dabei mit
 Erklärung und „Weiter warten“ neu gestellt.

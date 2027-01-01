@@ -21,6 +21,7 @@ import {
   type WorkerDefaults,
 } from '../../api/client'
 import { ModelPicker, backendFor, modelLabel } from './shared'
+import { YOUR_JOB, userSteps } from './taskHelp'
 
 interface DraftStage {
   key: number
@@ -265,6 +266,7 @@ export default function PipelinePanel({
   const pending = stages.filter((s) => s.status === 'pending')
   const history = stages.filter((s) => s.status !== 'pending')
   const awaiting = stages.find((s) => s.status === 'awaiting_input') ?? null
+  const ownSteps = userSteps(task, stages)
   const failed = stages.filter((s) => s.status === 'failed')
   const planEditable = PLAN_EDITABLE.has(status)
 
@@ -510,6 +512,12 @@ export default function PipelinePanel({
       {plan.rationale && (
         <div className="text-[11px] text-slate-500"><span className="uppercase tracking-wider">orchestrator:</span> {plan.rationale}</div>
       )}
+      {ownSteps.length > 0 && (
+        <div className="rounded border border-amber-900/60 bg-slate-950 p-2 text-[12px] text-slate-200">
+          <div className="font-medium text-amber-300">Das kann keine Stufe, das machst nur du (falls noch nicht geschehen)</div>
+          {ownSteps.map((s, i) => <div key={i} className="mt-1 whitespace-pre-wrap break-words">{s}</div>)}
+        </div>
+      )}
 
       <ol className="flex flex-col gap-1">
         {history.map((s) => (
@@ -595,6 +603,12 @@ export default function PipelinePanel({
                   <li key={i} className="break-words">
                     {i + 1}. {o}
                     {awaiting.option_details?.[i] && <div className="whitespace-pre-wrap pl-4 text-slate-400">{awaiting.option_details[i]}</div>}
+                    {awaiting.option_steps?.[i] && (
+                      <div className="mt-1 pl-4">
+                        <div className="font-medium text-amber-300">{YOUR_JOB}</div>
+                        <div className="whitespace-pre-wrap">{awaiting.option_steps[i]}</div>
+                      </div>
+                    )}
                   </li>
                 ))}
               </ol>

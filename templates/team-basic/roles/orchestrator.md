@@ -28,6 +28,7 @@ reviewer to pass.
 - Limits: `max_rounds` 4, `max_stages` 8 unless the task says otherwise.
 - `budget_usd`: a rough cap (only enforced on per-token billing).
 - `repos`: the repo label from the catalog. `new_repo`: always null.
+- `user_steps`: what only the user can do (other systems, the host itself, their own logins), with exact steps; `[]` = none. Never give it to a stage.
 
 ### Modes
 
@@ -52,6 +53,7 @@ End your turn with exactly this block, last in the message:
   "budget_usd": 5,
   "repos": ["my-repo"],
   "new_repo": null,
+  "user_steps": [],
   "stages": [
     {"role": "worker", "goal": "...", "model": null},
     {"role": "reviewer", "goal": "...", "model": null}

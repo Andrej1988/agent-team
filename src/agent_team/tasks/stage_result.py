@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -71,6 +72,8 @@ UNPARSEABLE_BACKGROUND = (
 NO_QUESTION = ("Die Stufe braucht eine Entscheidung von dir, hat aber keine Frage dazu aufgeschrieben. "
                "Was soll sie tun?")
 
+STEPS_UNPLACED = "Die Stufe nennt dir dazu Schritte, aber nicht, zu welcher Antwort sie gehören:"
+
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)```", re.S)
 
 
@@ -86,6 +89,11 @@ class StageResult:
     # (parallel to ``options``, "" = nothing said; [] = nothing said at all).
     background: str = ""
     option_details: list[str] = field(default_factory=list)
+    # needs_input, parallel to ``options``: what only the user can do before
+    # that answer is true, as exact steps ("" = nothing; answers.py).
+    option_steps: list[str] = field(default_factory=list)
+    # There were steps, but not one entry per option: they stand in the background.
+    steps_lost: bool = False
     # needs_input: the card explains itself; else the task chat's lead does.
     explained: bool = False
     # Set by db._check_wait: the first option keeps the stage waiting until then.
@@ -216,17 +224,36 @@ def _str_list(v: Any) -> list[str]:
     return [str(v)]
 
 
-def _options(raw: Any, details: Any) -> tuple[list[str], list[str]]:
-    """The answers and what each one does. Details count only as a list exactly
-    as long as the raw options: otherwise nobody knows which belongs to which."""
+def _step(v: Any) -> str:
+    """One step of the user, also where a model wrote its lines as a list or its parts as fields."""
+    if isinstance(v, dict):
+        v = list(v.values())
+    if isinstance(v, (list, tuple)):
+        return "\n".join(x for x in map(_step, v) if x)
+    return v.strip() if isinstance(v, str) and not _NO_STEPS.fullmatch(v.strip()) else ""
+
+
+def _steps(v: Any) -> list[str]:
+    return [x for x in map(_step, v if isinstance(v, (list, tuple)) else [v]) if x]
+
+
+def _options(raw: Any, *beside: Any) -> tuple[list[str], ...]:
+    """The answers, and each list ``beside`` them (what an answer does, the
+    user's own steps). Such a list counts only if it is exactly as long as the
+    raw options: otherwise nobody knows which entry belongs to which."""
     if not isinstance(raw, (list, tuple)):
         raw = [raw]
-        details = [details] if isinstance(details, str) else details
-    known = isinstance(details, (list, tuple)) and len(details) == len(raw)
-    pairs = [(texts[0], " ".join(_str_list([details[i]])) if known else "")
-             for i, item in enumerate(raw) if (texts := _str_list([item] if isinstance(item, (str, dict)) else item))]
-    pairs = pairs[:4]
-    return [o for o, _ in pairs], [d for _, d in pairs] if any(d for _, d in pairs) else []
+        beside = tuple([b] if isinstance(b, str) else b for b in beside)
+    fits = [isinstance(b, (list, tuple)) and len(b) == len(raw) for b in beside]
+    rows = [(texts[0], *(" ".join(_str_list([b[i]])) if ok else "" for b, ok in zip(beside, fits)))
+            for i, item in enumerate(raw) if (texts := _str_list([item] if isinstance(item, (str, dict)) else item))][:4]
+    lists = [[row[n] for row in rows] for n in range(1 + len(beside))]
+    return (lists[0], *(x if any(x) else [] for x in lists[1:]))
+
+
+# "Nothing to do for this one", written out instead of left empty.
+_NO_STEPS = re.compile(r"[-–—. ]*|\(?(?:keine?s?|nichts|nicht|none|n/?a|entfällt|du musst nichts)"
+                       r"(?: (?:schritte?|aktion|nötig|notwendig|erforderlich|zu|tun|machen|weiter))*[.!]?\)?", re.I)
 
 
 def with_summary(text: str, summary: str) -> str:
@@ -264,8 +291,10 @@ def _normalise_findings(v: Any, role_prefix: str = "F") -> list[dict]:
             continue
         if not isinstance(item, dict):
             continue
-        fid = str(item.get("id") or f"{role_prefix}-{i}").strip()
         text = item.get("text") or item.get("finding") or item.get("summary") or ""
+        # "F-1" of one stage and "F-1" of the next are not the same step of the user.
+        own = f"USER-{zlib.crc32(str(text).encode()):08x}" if item.get("by_user") is True else f"{role_prefix}-{i}"
+        fid = str(item.get("id") or own).strip()
         sev = str(item.get("severity") or "med").strip().lower()
         if sev not in ("high", "med", "low"):
             sev = "med"
@@ -276,6 +305,8 @@ def _normalise_findings(v: Any, role_prefix: str = "F") -> list[dict]:
             "resolved": bool(item.get("resolved", False)),
             # Still true, but no more work: the release stage itself corrects it.
             **({"by_release": True} if item.get("by_release") is True else {}),
+            # A step no stage can do: the text is what the user has to do (``user_steps``).
+            **({"by_user": True} if item.get("by_user") is True else {}),
             # The release is live, what shows it only comes later.
             **({"proof_from": when} if (when := _proof_time(item)) else {}),
         })
@@ -294,6 +325,27 @@ def release_owes(stages: list[dict], seq: int) -> dict[str, str]:
             if f.get("by_release") and not f.get("resolved"):
                 out[f["id"]] = str(f.get("text") or "")
     return out
+
+
+def user_findings(stages: list[dict]) -> list[dict]:
+    """The open ``by_user`` findings, each as it was last worded."""
+    found: dict[str, dict] = {}
+    for s in sorted(stages, key=lambda s: s["seq"]):
+        for f in s.get("findings") or []:
+            if not isinstance(f, dict):
+                continue
+            if f.get("resolved"):
+                found.pop(f.get("id"), None)
+            elif f.get("by_user") and str(f.get("text") or "").strip():
+                found[f.get("id")] = f
+    return list(found.values())
+
+
+def user_steps(task: dict, stages: list[dict]) -> list[str]:
+    """What no stage of this task can do and the user does (answers.py): named
+    by the plan, and by the stages as a finding."""
+    return list(dict.fromkeys([*((task.get("plan") or {}).get("user_steps") or []),
+                               *(str(f["text"]).strip() for f in user_findings(stages))]))
 
 
 # What worker/release_watch.py says when the services are as they were before a failed release.
@@ -358,14 +410,18 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         )
     summary = str(obj.get("summary") or "").strip()
     questions = _str_list(obj.get("questions"))
-    options, details, background, explained = [], [], "", False
+    options, details, steps, background, explained, lost = [], [], [], "", False, ""
     wait_until = _datetime(obj.get("wait_until")) if verdict == "wait" else None
     if verdict == "needs_input":
-        options, details = _options(obj.get("options"), obj.get("option_details"))
+        told = obj.get("option_steps")
+        told = [_step(x) for x in told] if isinstance(told, (list, tuple)) else _step(told)
+        options, details, steps = _options(obj.get("options"), obj.get("option_details"), told)
         raw = obj.get("background")
         background = "\n".join(_str_list(raw)) if isinstance(raw, (str, list)) else ""
         # Bare answers explain nothing: then the lead does.
         explained = bool(background and questions and len(details) == len(options) and all(details))
+        if lost := "" if steps else "\n\n".join(_steps(told)):
+            background = f"{background}\n\n{STEPS_UNPLACED}\n{lost}".strip()
         questions = questions or [NO_QUESTION]
     res = StageResult(
         verdict=verdict,
@@ -374,6 +430,8 @@ def parse_stage_result(text: str, role_prefix: str = "F") -> StageResult:
         questions=questions,
         options=options,
         option_details=details,
+        option_steps=steps,
+        steps_lost=bool(lost),
         background=background,
         explained=explained,
         artifacts=_str_list(obj.get("artifacts")),
@@ -501,6 +559,8 @@ def parse_plan(text: str) -> Optional[dict]:
         "rationale": str(obj.get("rationale") or obj.get("reason") or "").strip(),
         "conclusion": conclusion,
         "touches": red_lines.from_plan(obj.get("touches")),
+        # What only the user can do; None = not said (the last word stands).
+        "user_steps": _steps(obj["user_steps"]) if obj.get("user_steps") is not None else None,
         # Optional estimate (low/medium/high + reason) -> task complexity.
         "complexity": str(obj.get("complexity") or "").strip(),
         "complexity_reason": str(obj.get("complexity_reason") or "").strip(),

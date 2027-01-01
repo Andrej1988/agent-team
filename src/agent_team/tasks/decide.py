@@ -104,17 +104,20 @@ def always_yours(task: dict, stages: list[dict]) -> str:
 
 def choices(task: dict, stages: list[dict]) -> list[dict]:
     """The buttons the lead may name: {data, label} with the options uncut, and
-    what an option does (``detail``) where the question says so."""
+    what an option does (``detail``) where the question says so. Not an answer
+    that says the user has done something: only the user knows."""
     if always_yours(task, stages):
         return []
     asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
     opts = [str(o) for o in (asking or {}).get("options") or []]
-    details = (asking or {}).get("option_details") or []
+    details, steps = ((asking or {}).get(k) or [] for k in ("option_details", "option_steps"))
     out = []
     for a in mirror.available_actions(task, stages):
         kind = _kind(a["data"])
         if kind in KINDS and not _release(_stage_of(a["data"], stages)):
             i = int(a["data"].rsplit(":", 1)[1]) if kind == "opt" else -1
+            if 0 <= i < len(steps) and steps[i]:
+                continue
             c = {"data": a["data"], "label": opts[i] if kind == "opt" else a["label"]}
             out.append({**c, "detail": details[i]} if kind == "opt" and i < len(details) and details[i] else c)
     return out

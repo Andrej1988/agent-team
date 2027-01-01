@@ -314,6 +314,18 @@ def test_a_release_hears_of_services_it_leaves_behind(kit, monkeypatch):
     assert list(asked[-1][0]) == ["app/new.cfg"] and kit.done[-1].ev["services"]["old"] == {}
 
 
+def test_every_stage_hears_of_answers_that_promise_too_much(kit, monkeypatch):
+    heard, session = [], kit._session
+
+    async def listen(task, *, ask_again, **kw):
+        heard.append(ask_again('# Stage result\n```json\n{"verdict": "needs_input", "questions": ["?"], '
+                               '"options": ["Der Betreiber des Proxys öffnet docker exec"]}\n```'))
+        return await session(task, **kw)
+    monkeypatch.setattr(worker, "_run_agent_session", listen)
+    run(kit, kit.plan(IMPL, REVIEW))
+    assert "1. Der Betreiber des Proxys" in heard[0]
+
+
 class Opened:
     """A release whose user opened a locked service; ``came`` is what other tasks merged since the card."""
 

@@ -291,6 +291,9 @@ def _chat_refusals(task_id: int, since: Optional[float], now: float) -> list[str
     return out
 
 
+STEP_FIRST = "einen Schritt musst du vor dem Rollout selbst machen"
+
+
 def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> list[str]:
     """Why this release stays the user's click ([] = may start)."""
     now = time.time() if now is None else now
@@ -324,6 +327,9 @@ def refusals(task: dict, stages: list[dict], now: Optional[float] = None) -> lis
     if any(isinstance(f, dict) and not f.get("resolved") and not f.get("by_release") and str(f.get("severity") or "").lower() in ("high", "critical")
            for s in ran if s["seq"] >= last for f in s.get("findings") or []):
         out.append("offene schwere Befunde")
+    # Of any stage: a later check that does not repeat it has not done the user's step.
+    elif any(f.get("severity") == "high" for f in stage_result.user_findings(before)):
+        out.append(STEP_FIRST)
     touches = (task.get("plan") or {}).get("touches")
     if not isinstance(touches, list) or any(t not in red_lines.TOUCHES for t in touches):
         out.append("der Plan sagt nicht klar, was er berührt")

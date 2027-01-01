@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from .. import projects
 from .. import complexity as cx_mod
-from . import agent_roles, red_lines, service_lock, stage_result
+from . import agent_roles, answers, red_lines, service_lock, stage_result
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -344,6 +344,8 @@ def _plan_from_json(raw: Optional[str]) -> dict:
         # Orchestrator's proposal for a brand-new sub-repo (name/based_on/
         # reason) when nothing existing fits; the implement stages scaffold it.
         "new_repo": new_repo,
+        # Steps no stage can do and the user does (stage_result.user_steps).
+        "user_steps": [str(x) for x in plan["user_steps"]] if isinstance(plan.get("user_steps"), list) else [],
         # red_lines.py: what the plan touches (None = planned before it was
         # asked) and what of it the user has let through with a click.
         "touches": plan["touches"] if isinstance(plan.get("touches"), list) else None,
@@ -1075,23 +1077,25 @@ def _load_list(raw: Optional[str]) -> list:
 
 
 def _ask_json(questions: list, options: list, background: str = "", details: Iterable[str] = (),
-              explained: bool = True, keep_until: Optional[datetime] = None, unlock: Iterable[str] = ()) -> str:
+              explained: bool = True, keep_until: Optional[datetime] = None, unlock: Iterable[str] = (),
+              steps: Iterable[str] = ()) -> str:
     """Beside questions and options: the matter in simple words, what each
-    option does, whether that explains the question (else the task chat's lead
+    option does and what the user has to do for it first (answers.py), whether that explains the question (else the task chat's lead
     does), which option keeps the stage waiting until when, and what the first
     one opens (service_lock.py). ``for``: the
     question it belongs to; an app version without this column (a rollback)
     asks the next one without replacing it."""
     return json.dumps({
         "for": [questions, options],
-        "background": background, "option_details": list(details), "explained": explained,
+        "background": background, "option_details": list(details), "option_steps": list(steps), "explained": explained,
         "keep_waiting": {"index": 0, "until": keep_until.isoformat(timespec="seconds")} if keep_until else None,
         "unlock": list(unlock),
     })
 
 
 def _res_ask(res) -> str:
-    return _ask_json(res.questions, res.options, res.background, res.option_details, res.explained, res.keep_until, res.unlock)
+    return _ask_json(res.questions, res.options, res.background, res.option_details, res.explained, res.keep_until, res.unlock,
+                     res.option_steps)
 
 
 def _set_question(cx: sqlite3.Connection, stage_id: int, now: str, question: str, options: list[str],
@@ -1113,9 +1117,10 @@ def _load_ask(raw: Optional[str], questions: list, options: list) -> dict:
     except ValueError:
         ask = {}
     ask = ask if isinstance(ask, dict) and ask.get("for") == [questions, options] else {}
-    details = ask.get("option_details") or []
+    details, steps = ask.get("option_details") or [], ask.get("option_steps") or []
     return {"background": ask.get("background") or "", "explained": bool(ask.get("explained")),
             "option_details": details if len(details) == len(options) else [],
+            "option_steps": steps if len(steps) == len(options) else [],
             "keep_waiting": ask.get("keep_waiting") or None, "unlock": ask.get("unlock") or []}
 
 
@@ -1785,7 +1790,7 @@ def update_plan(
             "max_stages": stage_cap,
             "rationale": plan["rationale"],
             "new_repo": plan.get("new_repo"),
-            **{k: plan[k] for k in ("touches", "touches_ok", "found", "advised", *_CONFIRMED)},
+            **{k: plan[k] for k in ("user_steps", "touches", "touches_ok", "found", "advised", *_CONFIRMED)},
         })
         _set_task(cx, task_id, now, plan_json=plan_json, budget_usd=budget_usd)
     return get_task(task_id)
@@ -2307,6 +2312,9 @@ def complete_plan(task_id: int, plan_text: str) -> Optional[dict]:
             **({"max_stages_by_user": True} if by_user else {}),
             "rationale": parsed["rationale"] or plan["rationale"],
             "new_repo": parsed.get("new_repo") or plan.get("new_repo"),
+            # A planner that only repairs says "[]" for "nothing new".
+            "user_steps": plan["user_steps"] if parsed["user_steps"] is None or gate and not parsed["user_steps"]
+            else parsed["user_steps"],
             "touches": touches,
             # "Not said" was let through for that one plan only.
             "touches_ok": [t for t in plan["touches_ok"] if t != red_lines.UNKNOWN],
@@ -2439,7 +2447,7 @@ def _stuck_findings(stage: dict, findings: list[dict], stages: list[dict]) -> li
     stuck = set()
     for f in findings:
         fid, severity = f.get("id"), f.get("severity")
-        if not fid or f.get("resolved") or fid.startswith(_NOTE_FINDINGS) or severity == "low":
+        if not fid or f.get("resolved") or f.get("by_user") or fid.startswith(_NOTE_FINDINGS) or severity == "low":
             continue
         need = 1 if severity == "high" else 2
         if len(before) >= need and all(fid in ids for ids in before[:need]):
@@ -2816,6 +2824,7 @@ def complete_stage(task_id: int, seq: int, attempt: int, output: str,
                        (json.dumps([n for n in stage["unlocked"] if n not in res.unlock]), stage["id"]))
         if res.verdict == "wait":
             _check_wait(stage, res)
+        answers.note(res)
         if res.metrics:
             src = (f" (aus {evidence['file']} gerechnet; Auditor: "
                    + ", ".join(f"{k}={v:g}" for k, v in agent_metrics.items()) + ")"

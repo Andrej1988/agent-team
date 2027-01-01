@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { taskHelp, errorHelp } from './taskHelp.ts'
+import { taskHelp, errorHelp, userSteps } from './taskHelp.ts'
 
 const task = (patch = {}) => ({
   id: 101, status: 'blocked', mode: 'pipeline', round_count: 0,
@@ -56,6 +56,23 @@ test('a question shows its background in full and what each answer does', () => 
   assert.equal(result.problem, background.trim())
   assert.match(result.input, /1\. Demo\nOhne Risiko\.\n2\. Live$/)
   assert.match(result.next, /Task-Chat/)
+})
+
+test('what only the user can do stands below its option', () => {
+  const result = taskHelp(task({ status: 'awaiting_input' }), [stage({
+    status: 'awaiting_input', questions: ['Q?'], options: ['Du räumst auf', 'Lassen'], option_steps: ['python3 clean.py', ''],
+  })])
+  assert.match(result.input, /1\. Du räumst auf\nDas musst du machen[^\n]*\npython3 clean\.py\n2\. Lassen$/)
+})
+
+test('the steps of the user come from the plan and from open findings, each once', () => {
+  const f = (id, text, more = {}) => ({ id, severity: 'low', text, resolved: false, by_user: true, ...more })
+  const stages = [
+    stage({ seq: 2, findings: [f('B', 'neu'), f('C', 'weg', { resolved: true })] }),
+    stage({ seq: 1, findings: [f('A', 'plan'), f('B', 'alt'), f('C', 'weg'), f('D', 'kein Schritt', { by_user: undefined })] }),
+  ]
+  assert.deepEqual(userSteps({ plan: { user_steps: ['plan'] } }, stages), ['plan', 'neu'])
+  assert.deepEqual(userSteps({ plan: null }, []), [])
 })
 
 test('a stage from before the explanations still gets its options listed', () => {

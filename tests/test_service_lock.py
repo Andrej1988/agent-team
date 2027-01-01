@@ -10,7 +10,7 @@ import time
 import pytest
 
 from agent_team import projects
-from agent_team.tasks import db, mirror, service_lock, stage_result
+from agent_team.tasks import answers, db, mirror, service_lock, stage_result
 from agent_team.worker import pipeline
 from test_tasks_user_only import _asking, _before_release, _finish_running, _pipeline, _result, _url, api  # noqa: F401
 
@@ -66,6 +66,9 @@ def test_no_other_answer_sounds_like_a_yes(locked):
     s = asks(options=said, option_details=["Ich baue sie neu.", "Ich warte."])[2]
     assert s["options"] == ["Freigeben: demo-live-a, demo-live-b", service_lock.NO] and len(s["option_details"]) == 2
     assert "eigene Antwort" in s["option_details"][1]        # "later" can still be said
+    # Nor do its steps for the user, or the note that a tap opens nothing, land on the app's answers.
+    s = asks(options=said, option_steps=["make unlock", ""])[2]
+    assert s["option_steps"] == [] and not any(answers.NOTHING_OPENS in d for d in s["option_details"])
     # Without the lock the stage's own answers stay as they are.
     assert asks([], options=said, option_details=["a", "b"])[2]["options"] == said
 

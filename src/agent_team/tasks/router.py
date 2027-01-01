@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from .. import complexity as cx_mod
 from .. import decisions, projects, triggers
 from ..log_redaction import redact
-from . import agent_roles
+from . import agent_roles, answers
 from . import db as tasks_db
 from . import autoclose, autorelease, autostart, decide, mirror, retests, service_lock, similar, stage_result
 
@@ -1910,7 +1910,8 @@ def stage_answer_option(task_id: int, seq: int, body: OptionBody, request: Reque
         # "Weiter warten": the stage stays parked, no agent starts.
         t = _transition(task_id, tasks_db.keep_waiting, seq, what="answer", expect_attempt=body.attempt)
     else:
-        t = _transition(task_id, tasks_db.answer_stage, seq, f"Entscheidung des Users: {opts[body.index]}",
+        steps = stage.get("option_steps") or [""] * len(opts)
+        t = _transition(task_id, tasks_db.answer_stage, seq, answers.tapped(opts[body.index], steps[body.index]),
                         what="answer", expect_attempt=body.attempt, unlock=body.index == 0)
         service_lock.tick()     # open before the stage goes on
     decisions.record(projects.current().control_dir, f"#{task_id} Stufe {seq} — gewählt: {opts[body.index]}",

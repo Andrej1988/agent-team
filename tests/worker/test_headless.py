@@ -100,12 +100,20 @@ def test_a_result_can_be_asked_about_once(monkeypatch):
         return fn
     other = RESULT.replace("fertig", "jetzt alle")
     client, done, _ = _run(monkeypatch, [RESULT, other], ask_again=ask("was ist mit web?"))
-    assert client.queries[1:] == ["was ist mit web?"] and "jetzt alle" in done[0] and '"fertig"' in seen[0] and len(seen) == 1
+    assert client.queries[1:] == ["was ist mit web?"] and "jetzt alle" in done[0] and '"fertig"' in seen[0]
+    assert "jetzt alle" in seen[1] and len(seen) == 2       # the new result is looked at, the same is not asked twice
     client, done, _ = _run(monkeypatch, [RESULT], ask_again=ask(None))
     assert len(client.queries) == 1 and "fertig" in done[0]
     # An answer without a new block: the first result stands.
     client, done, _ = _run(monkeypatch, [RESULT, "web nutzt das nicht"], ask_again=ask("was ist mit web?"))
     assert len(client.queries) == 2 and "fertig" in done[0]
+
+
+def test_a_second_question_about_the_new_result(monkeypatch):
+    asks = iter(["erste?", "zweite?", None])
+    client, done, _ = _run(monkeypatch, [RESULT, RESULT.replace("fertig", "zwei"), RESULT.replace("fertig", "drei")],
+                           ask_again=lambda section: next(asks))
+    assert client.queries[1:] == ["erste?", "zweite?"] and len(done) == 1 and "drei" in done[0]
 
 
 @pytest.mark.parametrize("how", ["raise", "result", "limit"])

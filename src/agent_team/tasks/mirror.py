@@ -29,7 +29,7 @@ import httpx
 from .. import complexity as cx_mod
 from .. import projects, triggers, untrusted
 from ..chat import auth as chat_auth
-from . import agent_roles, red_lines
+from . import agent_roles, red_lines, stage_result
 from . import db as tasks_db
 
 log = logging.getLogger("agent_team.mirror")
@@ -185,9 +185,19 @@ def _open_points(stage: dict) -> str:
                       *([f"… und {more} weitere, siehe Task-Details"] if more > 0 else [])])
 
 
+YOUR_JOB = "Das musst du machen (erst machen, dann antippen):"
+NO_STAGE = "Das kann keine Stufe, das machst nur du (falls noch nicht geschehen):"
+
+
+def _no_stage(task: dict, stages: list[dict]) -> list[str]:
+    """For the plan, before a release and at the end: what is left to the user alone."""
+    steps = stage_result.user_steps(task, stages)
+    return [NO_STAGE + "\n" + _clip("\n\n".join(steps), 3000)] if steps else []
+
+
 def question_text(task: dict, stage: dict) -> str:
     """The text of a stage's question card: what it is about, the question,
-    every answer with what it does. The limits add up to less than the chat
+    every answer with what it does and what the user has to do for it. The limits add up to less than the chat
     service takes for one alert (server.Alert, 20 000)."""
     about = [f"Task #{task['id']}: {_short(task['title'], 200)}"] if task.get("title") else []
     if stage.get("background"):
@@ -201,12 +211,13 @@ def question_text(task: dict, stage: dict) -> str:
     qs = [str(q.get("question") if isinstance(q, dict) else q) for q in stage.get("questions") or []]
     if qs:
         parts.append(("Frage\n" if len(qs) == 1 else "Fragen\n")
-                     + _clip(qs[0] if len(qs) == 1 else "\n".join(f"• {q}" for q in qs), 6000))
+                     + _clip(qs[0] if len(qs) == 1 else "\n".join(f"• {q}" for q in qs), 4000))
     opts = [str(o) for o in stage.get("options") or []][:4]
-    details = stage.get("option_details") or []
+    details, steps = (stage.get(k) or [] for k in ("option_details", "option_steps"))
     if opts:
         parts.append("Mögliche Antworten\n" + "\n\n".join(
-            f"{i + 1}. {_clip(o, 600)}" + (f"\n{_clip(details[i], 800)}" if i < len(details) and details[i] else "")
+            f"{i + 1}. {_clip(o, 500)}" + (f"\n{_clip(details[i], 800)}" if i < len(details) and details[i] else "")
+            + (f"\n\n{YOUR_JOB}\n{_clip(steps[i], 900)}" if i < len(steps) and steps[i] else "")
             for i, o in enumerate(opts)))
         parts.append("Tipp unten eine Antwort an. Passt keine: „Eigene Antwort schreiben“, dein Text geht direkt an "
                      "die Stufe.")
@@ -219,10 +230,12 @@ def question_text(task: dict, stage: dict) -> str:
     return "\n\n".join(parts)
 
 
-def _by_itself(held: str) -> str:
-    """What the card of a release says that the autopilot starts."""
+def _by_itself(held: str, own: bool = False) -> str:
+    """What the card of a release says that the autopilot starts. ``own``: the
+    user has something to do all the same, only not for the rollout."""
     first = (f"Gerade geht es noch nicht: {held}. Danach startet er von selbst." if held else
-             "Du musst nichts tun. Er startet, sobald kein anderer Rollout mehr läuft.")
+             f"{'Für den Rollout musst du nichts tun' if own else 'Du musst nichts tun'}. "
+             "Er startet, sobald kein anderer Rollout mehr läuft.")
     return f"{first} Kommt etwas dazwischen, steht der Task wieder in deiner Inbox.\n\n"
 
 
@@ -243,7 +256,8 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
     plan_new = stages and not old_stages
     if plan_new:
         lines = [f"{s['seq']}. {_role_label(s['role'])} — {_short(s.get('goal'), 160)}" for s in stages]
-        out.append({"title": f"Plan für #{tid}: {len(stages)} Stufen", "text": "\n".join(lines)})
+        out.append({"title": f"Plan für #{tid}: {len(stages)} Stufen",
+                    "text": "\n\n".join(["\n".join(lines), *_no_stage(task, stages)])})
     for s in stages:
         seq = str(s["seq"])
         st, verdict = new["stages"][seq]
@@ -288,8 +302,8 @@ def changes(task: dict, stages: list[dict], old: Optional[dict]) -> list[dict]:
             itself = autorelease.pending(task, stages)
             out.append({"title": f"⏳ Stufe {nxt['seq']} · {label}: rollt der Autopilot selbst aus" if itself else
                         f"🔐 Freigabe nötig: Stufe {nxt['seq']} · {label} — ändert das Live-System",
-                        "text": (_by_itself(autorelease.held(task)) if itself else "")
-                        + "".join(f"{x}\n\n" for x in (
+                        "text": (_by_itself(autorelease.held(task), bool(_no_stage(task, stages))) if itself else "")
+                        + "".join(f"{x}\n\n" for x in (*_no_stage(task, stages),
                             red_lines.contains(task), _opinion(stages),
                             red_lines.erases(task.get("plan") or {}) and _opinion(stages, tasks_db.is_checker)) if x)
                         + (_short(nxt.get("goal"), 900) or label)
@@ -367,6 +381,9 @@ followed the task. No unexplained terms, abbreviations or ids. Exactly:
    the user could write, and what then happens. Say what happens without an
    answer.
 3. **Empfehlung:** which answer, and why. Say so if you cannot tell.
+A tap on an answer only sends its text to the stage: it opens no access,
+changes no setting and tells nobody else. If an answer sounds as if it did, say
+so. What the card calls the user's job they do themselves before they tap.
 The user answers on the card. Answer nothing yourself and change nothing (no
 API writes)."""
 
@@ -536,8 +553,13 @@ def available_actions(task: dict, stages: list[dict]) -> list[dict]:
     asking = next((s for s in stages if s["status"] == "awaiting_input"), None)
     if asking is not None and status in ("awaiting_input", "plan_ready"):
         seq, att = asking["seq"], int(asking.get("attempt") or 0)
+        # What the user does first is on the card; the tap says that it is done.
+        steps = asking.get("option_steps") or []
+        done = "Erledigt, weiter" if sum(map(bool, steps)) == 1 else ""
+        opts = [(done or f"Erledigt: {o}") if i < len(steps) and steps[i] else str(o)
+                for i, o in enumerate((asking.get("options") or [])[:4])]
         out = [_action(f"{i + 1}. {o}" if len(o) <= 56 else f"{i + 1}. {o[:54]}…", f"opt:{tid}:{seq}:{att}:{i}", "primary")
-               for i, o in enumerate(str(x) for x in (asking.get("options") or [])[:4])]
+               for i, o in enumerate(opts)]
         # My own answer instead of one of the offered options: straight to the stage.
         out.append(_action("Eigene Antwort schreiben", f"own:{tid}:{seq}:{att}", "primary" if not out else "secondary"))
         if asking["role"] not in agent_roles.GATE_ROLES:
@@ -664,7 +686,7 @@ def done_card(task: dict, stages: list[dict]) -> dict:
     """✅ card: one short paragraph per stage (readable on the phone) and, when
     no release stage committed the work, the question whether to commit."""
     tid = task["id"]
-    parts = []
+    parts = _no_stage(task, stages)
     for s in stages:
         if s["status"] == "skipped":
             continue

@@ -98,7 +98,7 @@ def ask(res, release: bool, task_id: int = 0, along: Any = None) -> None:
     who = ", ".join(res.unlock)
     said = res.background if len(res.background) <= 2500 else res.background[:2500].rstrip() + " …"
     res.background = "\n\n".join(x for x in (said, _coming(along, task_id)) if x)
-    res.options = [f"Freigeben: {who}", NO]
+    res.options, res.option_steps = [f"Freigeben: {who}", NO], []
     res.option_details = [f"Öffnet die Sperre ({label}), und nur für diese Stufe: Sie darf dann genau das neu bauen, ersetzen und "
                           f"starten: {who}. Sobald sie fertig ist, ist wieder gesperrt.", _NO_DETAIL]
     res.explained = bool(said and all(res.option_details))

@@ -36,6 +36,7 @@ reviewer to pass.
 - `budget_usd`: a rough cap in USD (Bedrock bills per token), e.g. 5 for a
   dependency bump, 20 for a feature.
 - `repos`: the repo label from the catalog. `new_repo`: always null.
+- `user_steps`: what only the user can do (other systems, the host itself, their own logins), with exact steps; `[]` = none. Never give it to a stage.
 
 ### Modes
 
@@ -61,6 +62,7 @@ End your turn with exactly this block, last in the message:
   "budget_usd": 5,
   "repos": ["my-webapp"],
   "new_repo": null,
+  "user_steps": [],
   "stages": [
     {"role": "security-engineer", "goal": "...", "model": null},
     {"role": "reviewer", "goal": "...", "model": null}

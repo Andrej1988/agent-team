@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .. import guard
-from ..tasks import red_lines
+from ..tasks import answers, red_lines
 from ..tasks.stage_result import AGENT_ANSWER_MARK, BY_AUTOPILOT, WAIT_OVER_MARK, parse_stage_result, release_owes
 
 CWD = os.environ.get("WORKER_CWD", "/workspace")
@@ -169,7 +169,88 @@ it in German and plain words:
   per answer one or two sentences on what then happens, its risk or cost and
   whether it can be undone. The first option is your recommendation: say why.
 Explain terms, abbreviations and internal ids or leave them out; numbers with
-what they mean. Each question must be understandable from this text alone."""
+what they mean. Each question must be understandable from this text alone.
+
+A tap on an answer sends its text back to you and does nothing else: it opens no access,
+changes no setting and tells nobody. So offer only
+- what you then do yourself with the access you have now. Write "Die Stufe …", never "Ich …": on
+  the user's card that reads as if the user did it;
+- what only the user can do. Then add `"option_steps"`, a list exactly as long as `options`: ""
+  for the others, and for this one the exact steps in German: where (machine, folder), the
+  complete commands to copy, what should come out; first the look that shows whether it is needed
+  at all. The card shows them as the user's job and the button says that it is done. That tap
+  brings no output with it: look yourself afterwards whether it worked, and only if you cannot,
+  write into the steps what the user should send with „Eigene Antwort schreiben“.
+Never offer that somebody allows, opens, enables or runs something ("the operator allows …", "the
+stage may use …") when no tap makes it true. The app shows such an answer with a warning."""
+
+
+# The other half: a plan once gave the release stage a step inside the container
+# of another project, and every stage passed it on until the rollout stood still.
+CLOSED = """No stage of this project can do these, not the release stage either, and the user's consent does not change it: enter
+or change the containers, data folders and settings of other projects or of the system that runs the agents (its web app,
+chats, workers and Docker proxy); use the host's own shell or sudo; use a login that only the user has. A refusal by the
+Docker proxy (`agent-docker-proxy: ...`) that names nothing you can do differently is such a closed door too."""
+
+USER_STEPS = f"""### Steps that only the user can do
+{CLOSED}
+Give such a step to no stage and put it into no exit criterion. Add `"user_steps"` to the JSON instead: a list of texts in
+German, one per step, each with where (machine, folder), the complete commands to copy and what should come out; first the
+look that shows whether it is needed at all. `[]` = none. The app shows them to the user with the plan, before the release
+and at the end. If a stage has to wait for one, say so in its goal: that stage then asks the user. Your list replaces the
+one shown above, if there is one: repeat what still has to be done."""
+
+NO_STAGE_RULE = f"""### What no stage can do (binding)
+{CLOSED} (Only what your assignment calls locked services opens with a tap of the user.)
+Does the work need such a step: look for no way around it and ask for no permission, it would open nothing. Finish
+everything that works without it, and report the step as a finding with `"by_user": true`; its `text` is in German and
+written to the user: where (machine, folder), the complete commands to copy, what should come out; first the look that
+shows whether it is needed at all. The app shows it to the user before the release and at the end. Its severity is `high`
+if nothing may go live before it is done, else `low`. It holds nothing else up: your verdict is about the rest of your
+work. What the release stage can do is no such step: name that in `next_hint`. Steps listed above under "Steps that only the user does" are known, do not
+repeat them. Only if your own work cannot go on before it is done: `needs_input`, with the steps in `option_steps`."""
+
+
+ANSWERS_AGAIN = """[Automatic message from the worker] Before your question goes to the user: a tap on an answer only sends its
+text back to you. It opens no access, changes no setting, and nobody else starts to work because of it.
+{rows}
+Go through your answers:
+- You do it after the tap, with the access you have now: say so ("Die Stufe …", not "Ich …").
+- Only the user can do it: put the exact steps into `option_steps` (a list as long as `options`, "" for the others).
+{locked}- It needs an access that no tap gives: leave it out. If that was all you asked for, there is nothing to decide: finish
+  what works without it, report the step as a finding with `"by_user": true` (what the release stage can do: in
+  `next_hint`) and give the verdict for the rest.
+An answer that is already clear stays as it is. Do not do now what you were asking permission for. Then end your turn with
+a complete, updated `{marker}` block."""
+
+
+# The one tap that does open something: without this line the stage was sent away from it.
+_LOCKED_AGAIN = """- It is about a locked service ({services}): set `unlock` to the exact container names and leave out `options`. The app then
+  asks for the go-ahead itself, and that tap opens them for you.
+"""
+
+
+def ask_about_answers(section: str, release: bool = False) -> Optional[str]:
+    """What the worker asks back, once, about a question whose answers promise
+    more than a tap does (tasks/answers.py); None = it can go to the user."""
+    res = parse_stage_result(section)
+    locked = (os.environ.get("AT_LOCKED_SERVICES") or "").strip() if release else ""
+    if res.verdict != "needs_input" or res.unlock and locked:
+        return None     # for locked services the app writes the answers itself
+    rows = [f"{i + 1}. {res.options[i]}" for i in answers.unclear(res.options, res.option_steps)]
+    if rows:
+        rows.insert(0, "These answers leave open who acts, or read as if the tap opened something:")
+    if res.steps_lost:
+        rows.append("Your `option_steps` are not as long as `options`, so nobody knows which answer they belong to.")
+    return ANSWERS_AGAIN.format(rows="\n".join(rows), locked=_LOCKED_AGAIN.format(services=locked) if locked else "",
+                                marker=STAGE_RESULT_MARKER) if rows else None
+
+
+# Behind a tapped answer, so that the stage does not ask for the same once more.
+TAPPED = """(The user tapped this ready-made answer. It is their decision and nothing more: it opened no access, changed no
+setting and told nobody else to act. If something is still refused, do not ask for it again: offer only what you can do
+from here, and name what only the user can do as their steps in `option_steps`, a list as long as `options` with "" for
+the others.)"""
 
 
 _RELEASE_COMMIT_RULES = """### You are the release stage — commit the task's work
@@ -207,8 +288,10 @@ You can recreate this project's services yourself, with the `docker` /
   checks). First compare the resolved config (`docker compose config
   --no-interpolate`) with `docker inspect` of the running container: same
   volumes and bind sources, otherwise stop.
-- Ask the user only if the proxy refuses the local command itself; then quote
-  its message. Never point `DOCKER_HOST` at another socket."""
+- The proxy refuses the local command itself: the user's answer does not open
+  it (locked services are the exception, if your assignment names any). Finish what works without it and hand the command to the user ("What no
+  stage can do" below), with the proxy's message. Never point `DOCKER_HOST` at
+  another socket."""
 
 # Same point for the stages that write the scripts and the plan.
 DEPLOY_SCRIPT_RULE = (
@@ -481,7 +564,8 @@ def _fmt_findings(findings: Iterable[dict]) -> list[str]:
     for f in findings or []:
         if not isinstance(f, dict):
             continue
-        flag = "resolved" if f.get("resolved") else "open, the release corrects it" if f.get("by_release") else "open"
+        flag = ("resolved" if f.get("resolved") else "open, the release corrects it" if f.get("by_release")
+                else "open, only the user can do it" if f.get("by_user") else "open")
         out.append(f"    - [{f.get('id', '?')} {f.get('severity', 'med')} {flag}] {f.get('text', '')}")
     return out
 
@@ -513,6 +597,9 @@ def _task_header(task: dict) -> list[str]:
     crit = plan.get("exit_criteria") or []
     lines += ["", "### Exit criteria"]
     lines += [f"- {c}" for c in crit] or ["- (none set yet)"]
+    if steps := plan.get("user_steps"):
+        lines += ["", "### Steps that only the user does (no stage can, the app shows them)"]
+        lines += ["- " + str(x).replace("\n", "\n  ") for x in steps]
     lines += [
         "",
         "### Limits",
@@ -608,7 +695,7 @@ def build_plan_prompt(task: dict, stages: list[dict], catalog: list[Role],
                   "and `\"complexity_reason\"` (one German sentence) to the JSON. It picks the models "
                   "per role (low: Sonnet/Haiku, medium: Opus only for heavy roles, high: Opus almost "
                   "everywhere) — estimate from the work; when unsure, the higher one."]
-    lines += ["", PLAN_TOUCHES, "", DEPLOY_SCRIPT_RULE]
+    lines += ["", PLAN_TOUCHES, "", USER_STEPS, "", DEPLOY_SCRIPT_RULE]
     lines += ["", f"End your turn with `{PLAN_MARKER}` followed by the JSON block."]
     return "\n".join(lines)
 
@@ -801,7 +888,7 @@ def build_stage_prompt(task: dict, stage: dict, stages: list[dict], role: Role,
     auto = role.id in confirm_roles and stage.get("released_by") == BY_AUTOPILOT
     if auto:
         lines += [AUTO_RELEASE_RULES, ""]
-    lines += [red_lines_section(task, role.id in confirm_roles, auto), "", WAIT_RULES, "", QUESTION_RULES, ""]
+    lines += [red_lines_section(task, role.id in confirm_roles, auto), "", NO_STAGE_RULE, "", WAIT_RULES, "", QUESTION_RULES, ""]
     lines += [
         "Do the work for this stage now. Then end your turn with "
         f"`{STAGE_RESULT_MARKER}` followed by the JSON block from the output contract.",
@@ -857,6 +944,8 @@ def build_resume_prompt(stage: dict, answer: str, *, fresh: bool) -> str:
     relayed = answer.startswith(AGENT_ANSWER_MARK)
     caution = ("\n\nThis is not the user's own decision: do not take it as approval for "
                "anything destructive or live — ask again if the stage needs that.") if relayed else ""
+    if answers.only_consent(answer, stage.get("unlocked") or ()):
+        caution = f"\n\n{TAPPED}"
     if not fresh:
         return (
             f"[{'Answer' if relayed else 'User answer'} to your questions]\n\n"

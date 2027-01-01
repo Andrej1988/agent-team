@@ -43,10 +43,14 @@ message** (nothing after it):
   "options": ["needs_input only: 2-4 complete answers the user can tap, your recommendation first"],
   "background": "needs_input only, in the user's language: 3-8 short sentences for someone who has not followed the task",
   "option_details": ["needs_input only, one per option, same order: what then happens, risk/cost, can it be undone"],
+  "option_steps": ["needs_input only, one per option, same order: \"\", or the exact steps only the user can do for it (the user's language)"],
   "artifacts": ["repo-relative paths you produced"],
   "next_hint": "one line for the orchestrator / the next stage"
 }
 ```
+
+A step that no stage can do and your work does not wait for is a finding with
+`"by_user": true` and the exact steps as its `text`; it does not change the verdict.
 
 Verdict semantics:
 - `pass` — my part is done and the work so far holds.

@@ -611,6 +611,18 @@ def test_a_finding_the_release_corrects_does_not_hold_it_up(on):
     assert why(tid) == "" and autorelease.tick() == tid
 
 
+def test_a_step_of_the_user_holds_up_the_rollout_only_if_it_has_to_come_first(on):
+    """A later check that does not repeat the finding has not settled it."""
+    tid = ready()
+    step = {"id": "U", "by_user": True, "text": "make key", "severity": "low"}
+    sql("UPDATE task_stages SET findings_json=? WHERE task_id=? AND seq=1", json.dumps([step]), tid)
+    assert why(tid) == ""
+    card = mirror.changes(db.get_task(tid), db.list_stages(tid), {"status": "running", "stages": {}})[-1]["text"]
+    assert card.startswith("Für den Rollout musst du nichts tun") and "make key" in card
+    sql("UPDATE task_stages SET findings_json=? WHERE task_id=? AND seq=1", json.dumps([{**step, "severity": "high"}]), tid)
+    assert why(tid) == autorelease.STEP_FIRST
+
+
 @pytest.mark.parametrize("findings,good", [([], False), ([{"id": "DAT-2", "resolved": False}], False),
                                            ([{"id": "DAT-2", "severity": "high", "text": "0 Zeilen", "resolved": True}], True)])
 def test_the_release_has_to_prove_the_correction(on, findings, good):

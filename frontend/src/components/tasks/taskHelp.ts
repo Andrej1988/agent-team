@@ -21,8 +21,24 @@ function optionList(stage: TaskStage): string {
   if (!options.length) return ''
   return '\n\nMögliche Antworten:\n' + options.map((o, i) => {
     const detail = stage.option_details?.[i]
-    return `${i + 1}. ${o}${detail ? `\n${detail}` : ''}`
+    const steps = stage.option_steps?.[i]
+    return `${i + 1}. ${o}${detail ? `\n${detail}` : ''}${steps ? `\n${YOUR_JOB}\n${steps}` : ''}`
   }).join('\n')
+}
+
+export const YOUR_JOB = 'Das musst du machen (erst machen, dann antippen):'
+
+// What no stage can do and the user does: named by the plan, or by a stage as
+// an open finding, each as it was last worded (like stage_result.user_steps).
+export function userSteps(task: Pick<Task, 'plan'>, stages: TaskStage[]): string[] {
+  const found = new Map<string, string>()
+  for (const s of [...stages].sort((a, b) => a.seq - b.seq)) {
+    for (const f of s.findings ?? []) {
+      if (f.resolved) found.delete(f.id)
+      else if (f.by_user && f.text.trim()) found.set(f.id, f.text.trim())
+    }
+  }
+  return [...new Set([...(task.plan?.user_steps ?? []), ...found.values()])]
 }
 
 // Use concrete recorded evidence. Unknown causes keep their original detail;

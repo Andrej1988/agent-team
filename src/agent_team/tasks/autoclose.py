@@ -393,6 +393,9 @@ def _branch_refusals(task_id: int, stages: list[dict]) -> list[str]:
     return []
 
 
+USER_STEP = "einen Schritt kannst nur du machen"
+
+
 def only_paper(task: dict) -> bool:
     """A project with real money in some repos, and this task touches none of them."""
     cat = agent_roles.current()
@@ -435,6 +438,8 @@ def refusals(task: dict, stages: list[dict], lead: dict, now: Optional[float] = 
     if unfinished or not ok:
         out.append("nicht alle Stufen sind fertig und bestanden")
     out += _finding_refusals(stages, tasks, now)
+    if stage_result.user_steps(task, stages):
+        out.append(USER_STEP)
     out += _repo_refusals(task)
     out += _branch_refusals(tid, stages)
     if (triggers.web_dir(projects.current()) / "worktrees" / f"{tid}.apply").exists():
