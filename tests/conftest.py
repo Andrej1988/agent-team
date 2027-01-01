@@ -5,6 +5,7 @@ the test's tmp_path."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ from agent_team import projects
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 DEMO_TEAM = FIXTURES / "team-trading"
-SHOP_TEAM = FIXTURES / "team-shop"
+# The worker reads its team at import time, and tests outside tests/worker import
+# it too: set here, before the first test file is collected.
+os.environ.setdefault("WORKER_TEAM_DIR", str(DEMO_TEAM))
 
 
 def pytest_configure(config):

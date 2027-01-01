@@ -26,9 +26,7 @@ import pytest
 
 from agent_team.tasks import agent_roles, stage_result
 
-from conftest import DEMO_TEAM
-
-_ROLES_DIR = DEMO_TEAM / "roles"
+_ROLES_DIR = Path(__file__).resolve().parent / "fixtures" / "team-trading" / "roles"
 _TASKS_TSX = Path(__file__).resolve().parents[1] / "frontend" / "src" / "pages" / "Tasks.tsx"
 
 

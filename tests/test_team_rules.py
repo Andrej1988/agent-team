@@ -4,18 +4,18 @@ shop fixture team (tests/fixtures/team-shop)."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from agent_team import projects
 from agent_team.tasks import agent_roles
 
-from conftest import SHOP_TEAM
-
 
 @pytest.fixture()
 def shop(tmp_path):
     p = projects.Project(id="shop", name="shop", data_dir=tmp_path / "shop",
-                         team_dir=SHOP_TEAM)
+                         team_dir=Path(__file__).resolve().parent / "fixtures" / "team-shop")
     with projects.use(p):
         from agent_team.tasks import db
         yield db

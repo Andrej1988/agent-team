@@ -1,13 +1,6 @@
-"""Worker tests: the worker reads its team definition at import time — point
-it at the demo fixture team (WORKER_TEAM_DIR) before any test module imports
-it."""
+"""Worker tests (their team: ``WORKER_TEAM_DIR`` in ``tests/conftest.py``)."""
 
-import os
-from pathlib import Path
-
-os.environ.setdefault("WORKER_TEAM_DIR", str(Path(__file__).resolve().parents[1] / "fixtures" / "team-trading"))
-
-import pytest  # noqa: E402
+import pytest
 
 
 @pytest.fixture(autouse=True)
