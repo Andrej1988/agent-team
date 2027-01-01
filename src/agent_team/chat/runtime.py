@@ -30,6 +30,7 @@ import os
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -190,6 +191,11 @@ _AP_MARK = re.compile(r"^\W*AUTOPILOT_(FOUND|STOP)\b\W*(.*)$", re.M)
 _AP_SLEEP = re.compile(r"^\W*AUTOPILOT_SLEEP\b\W*(\d+)", re.M)
 _ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
+
+def _today() -> date:
+    return datetime.fromtimestamp(time.time(), timezone.utc).date()
+
+
 AUTOPILOT_PROMPT = """[Autopilot round {n} — automatic message; the user is not watching live.]
 
 You are running an autonomous research loop: keep searching for a strategy or \
@@ -198,13 +204,7 @@ end your turn — the next round starts automatically while the usage budget \
 allows. The user stops the loop with a button.
 {brief_line}
 Fixed rules (set by the user; you cannot change or relax them):
-1. Holdout locked: data from {holdout} onward is the final test period. During \
-the search never load, plot, fit, tune, select or evaluate anything on data \
-with timestamps on or after {holdout} — set every backtest's end date before it.
-2. One-shot holdout: only a candidate that passed all search criteria may be \
-run on the holdout — once, unchanged. Before that run write its exact spec and \
-the pass criterion into the journal. The result is final: a failed candidate \
-is not tweaked and run on the holdout again.
+{lock_rules}
 3. Count every trial: append each experiment (failed and aborted ones too) to \
 {trials} as one JSON line (ts, round, hypothesis, data window, variants tried, \
 key metrics, verdict). Report every result together with the number of trials \
@@ -236,13 +236,43 @@ they run. Where you would ask the user to choose between options, choose the \
 most promising one yourself, note the reason in the journal and continue; the \
 user reads the journal and can redirect you any time.
 
-To end the loop yourself, put one of these on its own line in your reply:
+{end_markers}
+"""
+
+# Rules 1 and 2 and the ways to end the loop: with a holdout the chat tests on
+# itself, once per candidate, and for a chat whose candidates a test bench takes
+# over (evidence_chats in projects.yaml).
+AUTOPILOT_LOCK = """1. Holdout locked: data from {holdout} onward is the final test period. During \
+the search never load, plot, fit, tune, select or evaluate anything on data \
+with timestamps on or after {holdout} — set every backtest's end date before it.
+2. One-shot holdout: only a candidate that passed all search criteria may be \
+run on the holdout — once, unchanged. Before that run write its exact spec and \
+the pass criterion into the journal. The result is final: a failed candidate \
+is not tweaked and run on the holdout again."""
+
+AUTOPILOT_LOCK_BENCH = """1. Locked months: data from {holdout} onward is not for the search. Never load, \
+plot, fit, tune, select or evaluate anything on data with timestamps on or \
+after {holdout} — set every backtest's end date before it. The date moves \
+forward by itself at the start of a month. If the test bench described in the \
+brief names an earlier date, the earlier date applies.
+2. No test of your own on the locked months: a candidate that passed all search \
+criteria is handed to the test bench described in the brief, unchanged, once. \
+The test bench judges it alone, on the locked months and on the days to come. \
+Do not ask for, compute or infer how a candidate is doing there, and do not \
+base further work on its status. After handing one over go on with the next idea."""
+
+AUTOPILOT_END = """To end the loop yourself, put one of these on its own line in your reply:
 - AUTOPILOT_FOUND: <one line> — a candidate passed its one-shot holdout test. \
 Write it up in the journal and propose a task (do not start it).
 - AUTOPILOT_STOP: <reason> — only for a hard blocker you cannot work around: \
 missing access or credentials, a broken tool or environment, or a rule above \
-that would have to be broken. Never for "ideas exhausted" or "needs a decision".
-"""
+that would have to be broken. Never for "ideas exhausted" or "needs a decision"."""
+
+AUTOPILOT_END_BENCH = """To end the loop yourself, put this on its own line in your reply:
+- AUTOPILOT_STOP: <reason> — only for a hard blocker you cannot work around: \
+missing access or credentials, a broken tool or environment, or a rule above \
+that would have to be broken. Never for "ideas exhausted", "needs a decision" \
+or "candidate handed over"."""
 
 AUTOPILOT_ROUND_TEST = """This round: read the journal → pick the most promising untested idea (or \
 continue the running one) → pre-register → run → record → report.
@@ -275,11 +305,14 @@ entry (not counted as a trial). Reply in German with 3–5 short lines."""
 
 JOURNAL_HEAD = """# Autopilot-Journal
 
-Testzeitraum (Holdout) ab **{holdout}** gesperrt — fest seit {since}.
+{lock}
 Jede Runde: Hypothese + Kriterium VOR dem Lauf eintragen, danach das Ergebnis.
 Alle Versuche zusätzlich als JSON-Zeile in trials.jsonl.
 
 """
+JOURNAL_LOCK = "Testzeitraum (Holdout) ab **{holdout}** gesperrt — fest seit {since}."
+JOURNAL_LOCK_BENCH = ("Die jüngsten {months} Monate sind gesperrt. Die Grenze rückt am Monatsanfang von selbst "
+                      "weiter, das geltende Datum steht im Auftrag jeder Runde.")
 
 
 def browser_options(ch) -> dict:
@@ -1665,10 +1698,27 @@ class ChannelRuntime:
     def autopilot_dir(self) -> Path:
         return channel_dir(self.ch.id) / "autopilot"
 
+    def evidence_months(self) -> int:
+        """Locked months if a test bench takes over this chat's candidates, else 0."""
+        try:
+            return projects.get(self.ch.project).evidence_months(self.ch.id)
+        except projects.UnknownProject:
+            return 0
+
+    def locked_from(self) -> Optional[str]:
+        """First locked day: fixed since the first start or, with a test bench,
+        the first of the month that many months ago, worked out every time."""
+        months = self.evidence_months()
+        if not months:
+            return self.state.autopilot.get("holdout_from")
+        today = _today()
+        year, month = divmod(today.year * 12 + today.month - 1 - months, 12)
+        return date(year, month + 1, 1).isoformat()
+
     def autopilot_info(self) -> dict:
         ap = self.state.autopilot
         return {"allowed": self.autopilot_allowed, "on": bool(ap.get("on")), "rounds": ap.get("rounds", 0),
-                "since": ap.get("since"), "holdout_from": ap.get("holdout_from"), "wait": ap.get("wait"),
+                "since": ap.get("since"), "holdout_from": self.locked_from(), "wait": ap.get("wait"),
                 "sleep_until": ap.get("sleep_until"),
                 "journal": str(self.autopilot_dir() / "JOURNAL.md")}
 
@@ -1679,9 +1729,11 @@ class ChannelRuntime:
         if on == bool(ap.get("on")):
             return self.autopilot_info()
         if on:
-            from datetime import date, timedelta
             d = self.autopilot_dir()
             d.mkdir(parents=True, exist_ok=True)
+            months = self.evidence_months()
+            if months and not ap.get("holdout_from"):  # counts only once the setting is gone
+                ap["holdout_from"] = self.locked_from()
             if not ap.get("holdout_from"):  # locked for good: never moves again
                 # the user may choose it beforehand in autopilot/HOLDOUT (an ISO date)
                 seed = d / "HOLDOUT"
@@ -1693,14 +1745,17 @@ class ChannelRuntime:
                 ap["holdout_from"] = (chosen or date.today() - timedelta(days=AUTOPILOT_HOLDOUT_DAYS)).isoformat()
             journal = d / "JOURNAL.md"
             if not journal.exists():
-                journal.write_text(JOURNAL_HEAD.format(holdout=ap["holdout_from"],
-                                                       since=time.strftime("%Y-%m-%d")))
+                lock = (JOURNAL_LOCK_BENCH.format(months=months) if months else
+                        JOURNAL_LOCK.format(holdout=ap["holdout_from"], since=time.strftime("%Y-%m-%d")))
+                journal.write_text(JOURNAL_HEAD.format(lock=lock))
             (d / "trials.jsonl").touch()
             ap.update(on=True, since=time.time(), rounds=int(ap.get("rounds", 0)), wait=None, errors=0,
                       sleep_until=None)
+            lock = (f"Die jüngsten {months} Monate sind gesperrt, derzeit ab {self.locked_from()}; die Grenze "
+                    f"rückt jeden Monat weiter." if months else f"Testzeitraum ab {ap['holdout_from']} gesperrt.")
             self.log.append("system", text=(
                 f"🔁 Autopilot an — läuft Runde für Runde, bis du stoppst oder das Nutzungsbudget "
-                f"pausiert. Testzeitraum ab {ap['holdout_from']} gesperrt."))
+                f"pausiert. {lock}"))
         else:
             ap.update(on=False, wait=None)
             self.log.append("system", text=f"⏹ Autopilot aus{f' ({reason})' if reason else ''} — "
@@ -1718,7 +1773,9 @@ class ChannelRuntime:
         scout = AUTOPILOT_SCOUT_EVERY and n % AUTOPILOT_SCOUT_EVERY == 0
         kind = (AUTOPILOT_ROUND_SCOUT.format(every=AUTOPILOT_SCOUT_EVERY, trials=trials) if scout
                 else AUTOPILOT_ROUND_TEST)
-        return AUTOPILOT_PROMPT.format(n=n, holdout=self.state.autopilot.get("holdout_from"),
+        lock, end = ((AUTOPILOT_LOCK_BENCH, AUTOPILOT_END_BENCH) if self.evidence_months()
+                     else (AUTOPILOT_LOCK, AUTOPILOT_END))
+        return AUTOPILOT_PROMPT.format(n=n, lock_rules=lock.format(holdout=self.locked_from()), end_markers=end,
                                        journal=d / "JOURNAL.md", trials=trials, brief_line=brief_line,
                                        round_kind=kind, max_sleep=AUTOPILOT_MAX_SLEEP_MIN)
 
@@ -1783,8 +1840,10 @@ class ChannelRuntime:
                     self.log.append("system", text=f"💤 Autopilot pausiert {mins} min (Lauf läuft noch)")
                 break
         self._save()
+        # With a test bench a found candidate does not end the search.
+        ends = ("STOP",) if self.evidence_months() else ("FOUND", "STOP")
         for text in reversed(texts):
-            m = _AP_MARK.search(text)
+            m = next((m for m in _AP_MARK.finditer(text) if m.group(1) in ends), None)
             if m:
                 kind, why = m.group(1), m.group(2).strip() or "—"
                 self.set_autopilot(False, "Kandidat gefunden" if kind == "FOUND" else "Agent braucht dich")

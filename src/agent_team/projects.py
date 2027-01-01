@@ -100,10 +100,17 @@ class Project:
     autopilot_click_services: tuple[str, ...] = ()   # a release that restarts one of these stays the user's
     push_released: bool = False       # what went live is noted for a push (tasks/push_requests.py)
     locked: str = ""    # what the Docker proxy opens only after a tap, in the user's words (tasks/service_lock.py)
+    # Chats whose candidates a test bench takes over, each with the number of
+    # months locked for its research (docs/AUTOPILOT.md, "Mit Prüfstand").
+    evidence_chats: tuple[tuple[str, int], ...] = ()
 
     @property
     def control_dir(self) -> Path:
         return self.data_dir / "control"
+
+    def evidence_months(self, chat_id: str) -> int:
+        """Locked months of a chat with a test bench, 0 for any other chat."""
+        return dict(self.evidence_chats).get(chat_id, 0)
 
 
 _registry: dict[str, Project] = {}
@@ -133,6 +140,7 @@ def load(config_file: Path = CONFIG_FILE) -> dict[str, Project]:
             mcp_servers=tuple(str(s) for s in cfg.get("mcp_servers") or ()),
             push_released=_flag(pid, cfg, "push_released"),
             locked=str(cfg.get("locked") or "").strip(),
+            evidence_chats=_evidence_chats(pid, cfg.get("evidence_chats")),
             **_autopilot(pid, cfg.get("autopilot")),
         )
     _registry.clear()
@@ -171,6 +179,17 @@ def _autopilot(pid: str, cfg) -> dict:
 
 
 CHANNEL_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")
+
+
+def _evidence_chats(pid: str, cfg) -> tuple[tuple[str, int], ...]:
+    """{chat id: months}. Whether the chat exists is not checked: chats the
+    user opened are not in this file."""
+    if cfg is None:
+        return ()
+    if not isinstance(cfg, dict) or any(not isinstance(c, str) or not CHANNEL_ID_RE.match(c)
+                                        or type(n) is not int or not 1 <= n <= 60 for c, n in cfg.items()):
+        raise ValueError(f"project {pid!r}: evidence_chats names chats and their locked months (1 to 60)")
+    return tuple(cfg.items())
 
 
 def _home(path: Optional[str]) -> Optional[str]:

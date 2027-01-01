@@ -14,6 +14,9 @@
 #             (default medium) and `max_per_day: 8` (default 3) = what it
 #             starts on its own; `release: true` (default false) offers the
 #             switch "selbst ausrollen", never where a live repo exists
+#   evidence_chats: research chats whose candidates a test bench takes over
+#             (docs/AUTOPILOT.md, "Mit Prüfstand"): `{<chat id>: 12}` locks the
+#             latest 12 months, a date that moves by itself
 projects:
   webapp:
     name: My Webapp

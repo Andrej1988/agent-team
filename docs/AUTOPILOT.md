@@ -23,7 +23,8 @@ Im Ordner `<data>/chat/<channel>/autopilot/` (vor dem ersten Einschalten anlegen
   Bewertungsmaßstab, Vorwissen. Der Agent liest ihn jede Runde. Bei
   Widerspruch gelten die festen Regeln unten.
 - `HOLDOUT`: ein ISO-Datum, ab dem der Testzeitraum beginnt. Fehlt die Datei,
-  gilt heute − 365 Tage. Wird nur beim ersten Einschalten gelesen.
+  gilt heute − 365 Tage. Wird nur beim ersten Einschalten gelesen, mit
+  Prüfstand gar nicht (siehe unten).
 
 ## Runden
 
@@ -73,3 +74,31 @@ Fest im Runden-Prompt (`AUTOPILOT_PROMPT`), der Agent kann sie nicht ändern:
 Journal und Versuche liegen pro Chat unter `<data>/chat/<channel>/autopilot/`.
 Der Holdout ist eine Regel für den Agenten, keine technische Datensperre: wer
 direkten DB-Zugriff hat, könnte sie brechen. Das Journal macht es prüfbar.
+
+## Mit Prüfstand: die Grenze wandert
+
+Prüft ein eigenes Programm die Kandidaten, braucht der Chat keinen eigenen
+Holdout-Test und damit auch kein festes Datum. In `projects.yaml`:
+
+```yaml
+projects:
+  myproject:
+    evidence_chats: {c-myproject-research: 12}   # Chat-Id: gesperrte Monate (1 bis 60)
+```
+
+Für diese Chats gilt statt der beiden Holdout-Regeln:
+
+- Gesperrt sind die jüngsten N Monate: ab dem Ersten des Monats, der N Monate
+  zurückliegt (UTC). Das Datum wird in jeder Runde neu berechnet und rückt am
+  Monatsanfang von selbst weiter, so lernt die Suche aus immer neueren Daten.
+  Nennt der im Brief beschriebene Prüfstand ein früheres Datum, gilt das frühere.
+- Der Agent testet nie selbst auf den gesperrten Monaten. Er übergibt einen
+  Kandidaten, der alle Suchkriterien besteht, unverändert an den Prüfstand und
+  sucht weiter. Wie es dem Kandidaten dort geht, fragt, berechnet und
+  erschließt er nicht.
+- Ein Kandidat beendet die Suche nicht: `AUTOPILOT_FOUND` gibt es hier nicht,
+  `AUTOPILOT_STOP` schon.
+
+Wie Kandidaten übergeben werden, steht im `BRIEF.md`. Eine falsche Chat-Id ändert
+nichts, der Chat behält dann sein festes Datum. Fällt der Eintrag weg, gilt das
+Datum vom ersten Einschalten.

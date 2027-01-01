@@ -1,11 +1,14 @@
 """Chat autopilot: rounds start while the budget allows, stop on markers,
-errors or the stop button; the holdout date is fixed once set."""
+errors or the stop button; the holdout date is fixed once set, or moves by
+itself in a chat whose candidates go to a test bench."""
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import time
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -169,6 +172,122 @@ def test_sleep_marker_delays_next_round(rt):
     rt.answers = ["AUTOPILOT_SLEEP: 9999"]
     run_round(rt)
     assert rt.state.autopilot["sleep_until"] < _t.time() + runtime.AUTOPILOT_MAX_SLEEP_MIN * 60 + 5
+
+
+# ---- chats with a test bench (projects.yaml, evidence_chats) -------------------
+
+def day(monkeypatch, iso):
+    monkeypatch.setattr(runtime, "_today", lambda: date.fromisoformat(iso))
+
+
+def bench_months(monkeypatch, *chats):
+    monkeypatch.setitem(projects._registry, "demo",
+                        dataclasses.replace(projects.get("demo"), evidence_chats=chats))
+
+
+@pytest.fixture()
+def bench(rt, monkeypatch):
+    bench_months(monkeypatch, ("demo-research", 12))
+    day(monkeypatch, "2027-01-01")
+    return rt
+
+
+@pytest.mark.parametrize("today,months,first", [
+    ("2027-01-01", 12, "2026-01-01"), ("2027-01-31", 12, "2026-01-01"), ("2027-02-01", 12, "2026-02-01"),
+    ("2027-12-31", 12, "2026-12-01"), ("2027-01-15", 1, "2026-12-01"), ("2027-06-15", 5, "2027-01-01"),
+    ("2027-06-15", 6, "2026-12-01"), ("2027-03-31", 60, "2022-03-01")])
+def test_locked_months_move_at_the_start_of_a_month(bench, monkeypatch, today, months, first):
+    bench.set_autopilot(True)              # switched on earlier: the date of that day must not stick
+    bench_months(monkeypatch, ("demo-research", months))
+    day(monkeypatch, today)
+    assert bench.autopilot_info()["holdout_from"] == first
+    prompt = bench.autopilot_prompt(1)
+    assert f"from {first} onward" in prompt and f"on or after {first}" in prompt
+
+
+def test_the_month_changes_in_utc(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    try:
+        monkeypatch.setattr(time, "time", lambda: 1801438200.0)       # 2027-01-31 23:30 UTC, already February in Berlin
+        assert runtime._today() == date(2027, 1, 31)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a_bench_chat_does_not_use_the_fixed_date(bench):
+    d = bench.autopilot_dir()
+    d.mkdir(parents=True)
+    (d / "HOLDOUT").write_text("2020-01-01")
+    bench.state.autopilot["holdout_from"] = "2025-03-01"              # from the time before the test bench
+    assert bench.set_autopilot(True)["holdout_from"] == "2026-01-01"
+    prompt = bench.autopilot_prompt(1)
+    assert "2026-01-01" in prompt and "2025-03-01" not in prompt and "2020-01-01" not in prompt
+    assert bench.state.autopilot["holdout_from"] == "2025-03-01"      # kept for the day the setting goes
+
+
+def test_when_the_setting_goes_the_chat_keeps_a_locked_period(bench, monkeypatch):
+    (bench.autopilot_dir()).mkdir(parents=True)
+    (bench.autopilot_dir() / "HOLDOUT").write_text("2026-12-31")      # not read while the test bench is there
+    bench.set_autopilot(True)
+    bench_months(monkeypatch)
+    day(monkeypatch, "2027-06-01")
+    assert bench.autopilot_info()["holdout_from"] == "2026-01-01"     # the date of its first start, as in other chats
+    assert "from 2026-01-01 onward" in bench.autopilot_prompt(1)
+
+
+def test_a_bench_chat_hands_over_and_goes_on(bench):
+    bench.set_autopilot(True)
+    for n in (1, runtime.AUTOPILOT_SCOUT_EVERY):
+        prompt = bench.autopilot_prompt(n)
+        assert "AUTOPILOT_FOUND" not in prompt and "AUTOPILOT_STOP: <reason>" in prompt
+        assert "One-shot" not in prompt and "handed to the test bench" in prompt
+        assert "names an earlier date, the earlier date applies" in prompt
+    bench.answers = ["Kandidat übergeben.\nAUTOPILOT_FOUND: Idee A", "Nächste Idee.",
+                     "AUTOPILOT_FOUND: Idee B\nAUTOPILOT_STOP: kein Zugriff auf die Kurse"]
+    assert run_round(bench) == "round" and bench.state.autopilot["on"]
+    assert run_round(bench) == "round" and bench.state.autopilot["on"]
+    assert not [e for e in chatlog.read_events(bench.ch.id) if e["type"] == "alert"]
+    assert run_round(bench) == "round" and not bench.state.autopilot["on"]
+    alerts = [e for e in chatlog.read_events(bench.ch.id) if e["type"] == "alert"]
+    assert [(a["title"], a["text"]) for a in alerts] == [("Autopilot wartet auf dich", "kein Zugriff auf die Kurse")]
+
+
+def test_journal_and_note_of_a_bench_chat(bench):
+    bench.set_autopilot(True)
+    head = (bench.autopilot_dir() / "JOURNAL.md").read_text()
+    assert "jüngsten 12 Monate" in head and "2026-01-01" not in head and "fest" not in head
+    note = [e["text"] for e in chatlog.read_events(bench.ch.id) if e["type"] == "system"][-1]
+    assert "derzeit ab 2026-01-01" in note and "rückt jeden Monat" in note
+
+
+def test_other_chats_of_the_project_keep_the_fixed_date(rt, monkeypatch):
+    bench_months(monkeypatch, ("demo-other", 12))
+    day(monkeypatch, "2027-01-01")
+    rt.autopilot_dir().mkdir(parents=True)
+    (rt.autopilot_dir() / "HOLDOUT").write_text("2024-05-06")
+    assert rt.set_autopilot(True)["holdout_from"] == "2024-05-06"
+    prompt = rt.autopilot_prompt(1)
+    assert "from 2024-05-06 onward" in prompt and "One-shot holdout" in prompt
+    assert "AUTOPILOT_FOUND" in prompt and "test bench" not in prompt
+    assert "fest seit" in (rt.autopilot_dir() / "JOURNAL.md").read_text()
+
+
+def test_the_setting_in_projects_yaml(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "_registry", {})
+    cfg = tmp_path / "projects.yaml"
+
+    def load(value):
+        cfg.write_text(f"projects:\n  shop:\n    tasks: false\n    evidence_chats: {value}\n")
+        return projects.load(cfg)["shop"]
+    p = load("{c-shop-lab: 12, shop-b: 60}")
+    assert [p.evidence_months(c) for c in ("c-shop-lab", "shop-b", "shop-c")] == [12, 60, 0]
+    assert load("").evidence_months("c-shop-lab") == 0
+    for bad in ("12", "false", "[]", "[c-shop-lab]", "{C-Shop: 12}", "{7: 12}", "{c-shop-lab: 0}", "{c-shop-lab: 61}",
+                "{c-shop-lab: true}", "{c-shop-lab: '12'}", "{c-shop-lab: 12.0}", "{c-shop-lab: }"):
+        with pytest.raises(ValueError, match="evidence_chats"):
+            load(bad)
 
 
 NOTICE = ("You've hit your monthly spend limit · raise it at https://example.invalid/usage"
