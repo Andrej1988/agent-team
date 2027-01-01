@@ -381,7 +381,7 @@ export interface LeadAutopilot {
   answers?: { same: number; different: number; unclear: number; open: number; void: number; left: number
     log: { ts: number; task: number; title: string; guess: string; did: string | null; same: boolean | null }[] }
   log: { ts: number; event: 'closed' | 'failed' | 'reopened' | 'switch' | 'retest' | 'started' | 'start_failed' | 'start_switch'
-    | 'releasing' | 'released' | 'release_failed' | 'release_switch' | 'stuck'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
+    | 'releasing' | 'released' | 'release_failed' | 'release_held' | 'release_switch' | 'stuck'; n?: number; task?: number; title?: string; on?: boolean; error?: string }[]
 }
 
 export interface ChatLive {

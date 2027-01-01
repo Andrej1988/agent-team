@@ -15,6 +15,7 @@ function entry(e: State['log'][number]): string {
   if (e.event === 'releasing') return `#${e.task} ${e.title ?? ''}: Rollout selbst gestartet`
   if (e.event === 'released') return `#${e.task} ${e.title ?? ''} ausgerollt, alle Dienste laufen`
   if (e.event === 'release_failed') return `#${e.task} Rollout nicht geklappt: ${e.error ?? 'Fehler'}`
+  if (e.event === 'release_held') return `#${e.task} ${e.title ?? ''}: Rollout verschoben, wird erst noch einmal geprüft`
   if (e.event === 'release_switch') return e.on ? 'Selbst ausrollen eingeschaltet' : 'Selbst ausrollen ausgeschaltet'
   if (e.event === 'stuck') return `Stillstand gemeldet: ${e.title ?? ''}`
   return `#${e.task} ${e.title ?? ''} abgeschlossen`

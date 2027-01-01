@@ -543,7 +543,7 @@ def status() -> dict:
             record("objection", task=t)   # the chat may move on, the objection stays
     objections = sorted(known)
     shown = [r for r in rows if r.get("event") in ("closed", "failed", "reopened", "switch", "retest", "started", "start_failed",
-                                                "start_switch", "releasing", "released", "release_failed", "release_switch", "stuck")]
+                                                "start_switch", "releasing", "released", "release_failed", "release_held", "release_switch", "stuck")]
     return {"on": cfg["on"], "note": cfg["note"], "max_closes": MAX_CLOSES,
             "trial": {"cases": len(first), "needed": TRIAL_CASES, "objections": objections},
             "answers": decide.status(rows), "start": autostart.status(cfg, rows),

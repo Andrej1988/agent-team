@@ -206,6 +206,7 @@ def test_a_postponed_release_does_not_use_up_the_day(on):
     db.fail_stage(tid, 3, 1, f"{stage_result.MERGED_ANEW} {REPO}: src/export.py")
     autorelease.tick()
     assert autoclose.status()["release"]["today"] == 0 and autoclose.status()["release"]["hold"] == ""
+    assert [e["event"] for e in autoclose.status()["log"][:2]] == ["release_held", "releasing"]
     db.request_next_stage(tid)
     db.complete_stage(tid, 4, 1, '# Stage result\n```json\n{"verdict": "pass", "summary": "ok"}\n```', {})
     sql("UPDATE tasks SET updated_at=? WHERE id=?", iso(1), tid)
