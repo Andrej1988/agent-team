@@ -27,6 +27,8 @@ case ":$PATH:" in
   *) export PATH="$NPM_CONFIG_PREFIX/bin:$PATH" ;;
 esac
 
+_cli_version() { "$1" --version 2>/dev/null | head -n1; }
+
 _cli_upgrade_all() {
   local spec bin pkg cur new ok=0 fail=0
   if ! command -v npm >/dev/null 2>&1; then
@@ -34,18 +36,26 @@ _cli_upgrade_all() {
     return 1
   fi
   for spec in claude:@anthropic-ai/claude-code codex:@openai/codex; do
-    bin="${spec%%:*}"; pkg="${spec#*:}"
-    cur="$("$bin" --version 2>/dev/null | head -n1)"
-    if npm install -g --no-fund --no-audit --silent "${pkg}@latest" >/dev/null 2>&1; then
-      new="$("$bin" --version 2>/dev/null | head -n1)"
+    bin="${spec%%:*}"; pkg="${spec#*:}"; new=""
+    cur="$(_cli_version "$bin")"
+    # npm exits 0 even when the optional package that holds the binary did not
+    # arrive, and such an install hides the CLI of the image: once more, then out.
+    for _ in 1 2; do
+      npm install -g --no-fund --no-audit --silent "${pkg}@latest" >/dev/null 2>&1 || break
+      new="$(_cli_version "$bin")"
+      [ -z "$new" ] || break
+    done
+    if [ -n "$new" ]; then
       if [ "$new" = "$cur" ]; then
-        echo "[cli-upgrade] $bin CLI unchanged at ${new:-unknown} (user prefix)" >&2
+        echo "[cli-upgrade] $bin CLI unchanged at $new (user prefix)" >&2
       else
-        echo "[cli-upgrade] $bin CLI ${cur:-unknown} → ${new:-unknown} (user prefix)" >&2
+        echo "[cli-upgrade] $bin CLI ${cur:-unknown} → $new (user prefix)" >&2
       fi
       ok=$((ok + 1))
     else
-      echo "[cli-upgrade] $bin CLI upgrade failed — continuing with ${cur:-the image-baked CLI}" >&2
+      [ -n "$(_cli_version "$bin")" ] || npm uninstall -g --silent "$pkg" >/dev/null 2>&1
+      cur="$(_cli_version "$bin")"
+      echo "[cli-upgrade] $bin CLI upgrade failed — continuing with ${cur:-none that runs}" >&2
       fail=$((fail + 1))
     fi
   done
