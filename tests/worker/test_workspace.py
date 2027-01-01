@@ -448,6 +448,19 @@ def test_done_cleanup_keeps_a_worktree_with_unsaved_work(system):
     assert not ws.exists() and workspace.task_ids(system) == []
 
 
+def test_cleanup_takes_the_comparison_folder_of_a_worker_that_died(system):
+    """It holds a copy of the .env files, which must not outlive the task."""
+    workspace.ensure(system, 7, ["swing"])
+    main = system.main_root / "swing"
+    left, others = system.wt_root / ".vorher-7-swing", system.wt_root / ".vorher-70-swing"
+    for p in (left, others):
+        git(main, "worktree", "add", "--quiet", "--detach", str(p), "main")
+        (p / ".env").write_text("SECRET=1\n")
+    assert workspace.cleanup(system, 7) is True
+    assert not left.exists() and (others / ".env").exists()
+    assert ".vorher-7-" not in git(main, "worktree", "list")
+
+
 def _second_worktree(system, task: int, *args: str) -> Path:
     """What a stage does for a second branch of a repo: a worktree of its own name."""
     ws = workspace.ensure(system, task, ["swing"])

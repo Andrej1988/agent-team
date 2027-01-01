@@ -716,6 +716,32 @@ def test_new_test_green_without_the_change_is_vacuous(system):
     assert not list(system.wt_root.glob(".vorher-*"))                       # temp tree gone
 
 
+def test_a_new_test_that_only_misses_the_settings_proves_nothing(system):
+    """Red before the task because the .env file was not there, not because of the code."""
+    (system.main_root / "app" / ".env").write_text("A=1\n")
+    ws = workspace.ensure(system, 23, ["app"])
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_new.py").write_text("test -f .env\n")
+    workspace.commit(system, 23, "code + test of the settings", ENV)
+    assert "app" in test_gate.end_gate(system, 23, SEL)["tests"]["vacuous"]
+
+
+def test_settings_that_cannot_be_copied_are_a_note_and_no_crash(system, monkeypatch):
+    ws = workspace.ensure(system, 24, ["app"])
+    (ws / "app" / "new.py").write_text("y = 1\n")
+    (ws / "app" / "tests").mkdir()
+    (ws / "app" / "tests" / "test_new.py").write_text("test -f new.py\n")
+    workspace.commit(system, 24, "code + real test", ENV)
+
+    def refuse(repo, dst, live=None):
+        raise PermissionError(13, "Permission denied", str(repo / ".env"))
+    monkeypatch.setattr(workspace, "_copy_env_files", refuse)
+    ev = test_gate.end_gate(system, 24, SEL)
+    assert "Gegenprobe nicht möglich" in ev["tests"]["notes"].get("app", "") and "Permission denied" in ev["tests"]["notes"]["app"]
+    assert not list(system.wt_root.glob(".vorher-*"))
+
+
 def test_end_gate_runs_changed_repos_only(system):
     ws = workspace.ensure(system, 5, ["app", "lib"])
     ev = test_gate.end_gate(system, 5, CFG)                    # nothing changed: said, not silent

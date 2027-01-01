@@ -544,17 +544,20 @@ def classify(files: list[str]) -> tuple[list[str], list[str]]:
 
 @contextmanager
 def _checkout(lay: workspace.Layout, tid: int, key: str, commit: str) -> Iterator[Path]:
-    """A throwaway worktree of the repo at ``commit``, next to the tasks'."""
+    """A throwaway worktree of the repo at ``commit``, next to the tasks' and
+    with the .env files of this one: only the code differs, so a test that is
+    red because of a setting is red there as well."""
     main = workspace._main_repo(lay, "" if key == "." else key)
     tmp = lay.wt_root / f".vorher-{tid}-{suites._SLUG_RE.sub('-', key.lower()).strip('-') or 'root'}"
     workspace._git(main, "worktree", "remove", "--force", str(tmp), check=False)
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         workspace._git(main, "worktree", "add", "--quiet", "--detach", str(tmp), commit)
+        workspace._copy_env_files(lay.ws(tid) / key, tmp, live=main)
         yield tmp
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)      # before git, which may hang: it holds secrets
         workspace._git(main, "worktree", "remove", "--force", str(tmp), check=False)
-        shutil.rmtree(tmp, ignore_errors=True)
         workspace.forget_gone(lay, main)
 
 
@@ -725,6 +728,11 @@ def _measure(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite], path
             slow[key] = []
         return res
 
+    for key, p in paths.items():        # a worktree a stage added itself has no .env files yet
+        try:
+            workspace._copy_env_files(workspace._main_repo(lay, "" if key == "." else key), p)
+        except (workspace.GitError, OSError) as e:
+            log.warning("[task %s] %s: .env files not completed: %s", tid, key, e)
     results = {k: one(k, coverage) for k in sorted(paths)}
     again = [k for k, r in results.items() if suites.abnormal(r)]
     if not again or any(not r.ok and not suites.abnormal(r) for r in results.values()):
@@ -774,7 +782,7 @@ def coverage_check(lay: workspace.Layout, tid: int, cfg: dict[str, suites.Suite]
             continue
         try:
             res = red_first(lay, tid, key, p, cfg[key], tests, env)
-        except workspace.GitError as e:
+        except (workspace.GitError, OSError) as e:
             notes[key] = f"Gegenprobe nicht möglich: {e}"
             continue
         if res is not None and res.ok and "passed" in (res.summary or ""):

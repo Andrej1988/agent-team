@@ -662,7 +662,10 @@ Titel mit `[INFO]` geht nur in den Kanal.
 - **Test-Suiten** (`TEAMS.md`, Abschnitt „Test-Suiten“): Der Worker fährt die
   ganzen Suiten am Ende der letzten Umsetzungs-Stufe (vor Review und Release) und
   noch einmal beim Übernehmen. Tests, die mit demselben Fehler schon auf dem
-  Live-Stand rot sind, halten einen Task nicht auf, werden aber genannt.
+  Live-Stand rot sind, halten einen Task nicht auf, werden aber genannt. Der
+  Vergleichsordner bekommt die `.env`-Dateien, mit denen der Task angefangen hat
+  (hat er eine selbst geändert, gilt dafür die aus dem Live-Ordner). Fehlt im
+  Arbeitsordner eine, wird sie vor dem Testlauf ergänzt.
 - **Scheitert „Übernehmen“**, kommt immer eine Meldung mit den Knöpfen „Erneut
   übernehmen“ und „Lead soll das klären“. Sie unterscheidet rote Tests, Tests
   ohne Ergebnis, einen Konflikt und einen Abbruch, nach dem der Stand des

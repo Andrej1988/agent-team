@@ -123,6 +123,81 @@ def test_a_cut_error_line_is_named_as_the_reason(system):
     assert not rec["ok"] and rec["known"] == [] and "COLUMNS=250" in rec["compare"]
 
 
+def test_the_live_branch_is_measured_with_the_settings_a_task_gets(system):
+    """Every task works with a copy of the ignored .env files. Without them next
+    to the live commit, what such a file turns red counted as the task's fault."""
+    main = system.main_root / "app"
+    (main / "tests/test_level.py").write_text(
+        "import pathlib\ndef test_level():\n"
+        "    env = pathlib.Path(__file__).parents[1] / '.env'\n"
+        "    assert (env.read_text() if env.exists() else 'LEVEL=critical') == 'LEVEL=critical'\n")
+    git(main, "add", "-A")
+    git(main, "commit", "-qm", "level")
+    (main / ".env").write_text("LEVEL=warning")
+    change(system, 10, {"app.py": FILES["app.py"] + "x = 1\n"})
+    rec = test_gate.end_gate(system, 10, CFG)["repos"]["app"]
+    assert rec["ok"] and sorted(rec["known"]) == ["tests/test_level.py::test_level", "tests/test_old.py::test_old"]
+    assert not list(system.wt_root.glob(".vorher-*"))       # no copy of a secret stays behind
+
+
+@pytest.mark.parametrize("who, old", [("the user", True), ("the task", False), ("the task, by a link", False)])
+def test_settings_changed_since_the_task_began(system, who, old):
+    """Changed in the live folder: the comparison keeps what the task began with,
+    only the code differs. Changed by the task: that is its own doing."""
+    main = system.main_root / "app"
+    (main / "tests/test_level.py").write_text(
+        "import pathlib\ndef test_level():\n"
+        "    assert (pathlib.Path(__file__).parents[1] / '.env').read_text() == 'LEVEL=critical'\n")
+    git(main, "add", "-A")
+    git(main, "commit", "-qm", "level")
+    (main / ".env").write_text("LEVEL=warning" if old else "LEVEL=critical")
+    (older := system.main_root / "older").write_text("LEVEL=warning")
+    ws = change(system, 11, {"app.py": FILES["app.py"] + "x = 1\n"})
+    if who == "the user":
+        (main / ".env").write_text("LEVEL=critical")
+    elif who == "the task":
+        (ws / ".env").write_text("LEVEL=warning")
+    else:
+        (ws / ".env").unlink()
+        (ws / ".env").symlink_to(older)
+    rec = test_gate.end_gate(system, 11, CFG)["repos"]["app"]
+    assert rec["ok"] is old and ("tests/test_level.py::test_level" in rec["known"]) is old
+
+
+def test_a_folder_a_stage_added_itself_gets_the_settings_first(system):
+    """Without them a test was red on both sides, and that hid what the task broke."""
+    main = system.main_root / "app"
+    (main / "app.py").write_text(FILES["app.py"] + "def fee():\n    return 1\n")
+    (main / "tests/test_fee.py").write_text(
+        "import pathlib, app\ndef test_fee():\n"
+        "    assert (pathlib.Path(__file__).parents[1] / '.env').exists()\n    assert app.fee() == 1\n")
+    git(main, "add", "-A")
+    git(main, "commit", "-qm", "fee")
+    (main / ".env").write_text("A=1")
+    ws = workspace.ensure(system, 12, ["lib"]) / "app"
+    ws.unlink()                                     # the link to the live checkout
+    git(main, "worktree", "add", "-q", "-b", workspace.branch(12), str(ws))
+    (ws / "app.py").write_text(FILES["app.py"] + "def fee():\n    return 7\n")
+    workspace.commit(system, 12, "work", ENV)
+    rec = test_gate.end_gate(system, 12, CFG)["repos"]["app"]
+    assert not rec["ok"] and rec["known"] == ["tests/test_old.py::test_old"]
+
+
+def test_a_git_that_hangs_leaves_no_copy_of_the_settings(system, monkeypatch):
+    (system.main_root / "app/.env").write_text("SECRET=1")
+    workspace.ensure(system, 1, ["app"])
+    real = workspace._git
+
+    def hangs(repo, *args, **kw):
+        if args[:2] == ("worktree", "remove"):
+            raise workspace.GitTimeout("cut off")
+        return real(repo, *args, **kw)
+    with pytest.raises(workspace.GitTimeout), test_gate._checkout(system, 1, "app", "HEAD") as tmp:
+        assert (tmp / ".env").is_file()
+        monkeypatch.setattr(workspace, "_git", hangs)
+    assert not tmp.exists()
+
+
 def test_a_repair_waiting_on_the_live_branch_is_pointed_out(system):
     change(system, 8, {"app.py": FILES["app.py"] + "x = 1\n"})
     main = system.main_root / "app"

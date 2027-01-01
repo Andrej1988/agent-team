@@ -155,13 +155,18 @@ def live_branch(repo: Path) -> str:
     return b
 
 
-def _copy_env_files(repo: Path, dst: Path) -> None:
+def _copy_env_files(repo: Path, dst: Path, live: Optional[Path] = None) -> None:
+    """The ignored .env files of a checkout. ``live`` (``repo`` is a task's folder): one the
+    task has changed since it got its copy is its own doing, the live one goes instead."""
+    got = (repo / ".git").stat().st_mtime if live else 0.0     # a copy keeps the older time of its source
     out = _git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", check=False)
     for rel in out.splitlines():
         if rel.endswith("/"):
             continue
         name = rel.rsplit("/", 1)[-1]
         src = repo / rel
+        if live and src.is_file() and (src.is_symlink() or src.stat().st_mtime > got):
+            src = live / rel
         if (name == ".env" or name.endswith(".env")) and src.is_file() and not (dst / rel).exists():
             (dst / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst / rel)
@@ -836,6 +841,8 @@ def cleanup(lay: Layout, task_id: int, drop_branch: bool = False, force: bool = 
     shutil.rmtree(lay.ws(task_id), ignore_errors=True)
     if lay.ws(task_id).exists():
         log.warning("task %s: workspace folder kept files it could not delete (%s)", task_id, lay.ws(task_id))
+    for left in lay.wt_root.glob(f".vorher-{task_id}-*"):     # test_gate._checkout in a worker that died
+        shutil.rmtree(left, ignore_errors=True)
     for name in [""] + sub_repos(lay.main_root):
         if _is_repo(_main_repo(lay, name)):
             forget_gone(lay, _main_repo(lay, name))
